@@ -619,6 +619,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                 } else if (reg == GPIO_CTRL_OFFSET) {
                     /* Store full CTRL (FUNCSEL + overrides) */
                     gpio_state.pins[pin].ctrl = val;
+                    PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
                 }
             }
             return;
@@ -672,6 +673,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     gpio_state.pads[pin_idx] &= ~val;  /* Clear bits where val=1 */
                     break;
             }
+            PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
         } else if (offset == 0) {
             /* L5: VOLTAGE_SELECT register (bit0 only) with alias ops */
             switch (alias_offset) {
@@ -830,4 +832,5 @@ void gpio_set_function(uint8_t pin, uint8_t func) {
     if (pin >= NUM_GPIO_PINS) return;
 
     gpio_state.pins[pin].ctrl = (gpio_state.pins[pin].ctrl & ~0x1F) | (func & 0x1F);
+    PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
 }

@@ -57,15 +57,46 @@ static uint32_t picoemu_gpio_event_head = 0;
 static uint32_t picoemu_gpio_event_tail = 0;
 static uint32_t picoemu_gpio_event_overflows = 0;
 static double picoemu_gpio_last_event_cycle = 0;
+static int host_buses = 0, servicing_bus = 0;
+static uint32_t host_pad_out = 0, host_pad_oe = 0;
 
 static void picoemu_gpio_event_clear(void) {
     picoemu_gpio_event_head = picoemu_gpio_event_tail = 0;
     picoemu_gpio_event_overflows = 0;
     picoemu_gpio_last_event_cycle = 0;
+    host_pad_out = host_pad_oe = 0;
 }
 
 void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
                                  uint32_t new_out, uint32_t new_oe) {
+    if (host_buses && !membus_rp2350_mode) {
+        old_out = host_pad_out;
+        old_oe = host_pad_oe;
+        new_out = new_oe = 0;
+        for (unsigned pin = 0; pin < 30; ++pin) {
+            uint32_t ctrl = gpio_state.pins[pin].ctrl;
+            uint32_t bit = 1u << pin;
+            unsigned fn = ctrl & 31u;
+            /* Upstream PIO uses the shared GPIO latch. Preserve that existing
+             * path; separate PIO and SIO source latches need further work. */
+            int routed = fn == 5 || fn == 6 || fn == 7;
+            int out = routed && !!(gpio_state.gpio_out & bit);
+            int oe = routed && !!(gpio_state.gpio_oe & bit);
+            unsigned outover = (ctrl >> 8) & 3u;
+            unsigned oeover = (ctrl >> 12) & 3u;
+            if (outover == 1) out = !out;
+            else if (outover >= 2) out = outover == 3;
+            if (oeover == 1) oe = !oe;
+            else if (oeover >= 2) oe = oeover == 3;
+            if (gpio_state.pads[pin] & 128u) oe = 0;
+            if (oe) {
+                new_oe |= bit;
+                if (out) new_out |= bit;
+            }
+        }
+        host_pad_out = new_out;
+        host_pad_oe = new_oe;
+    }
     uint32_t changed = (old_out ^ new_out) | (old_oe ^ new_oe);
     while (changed) {
         uint32_t pin = (uint32_t)__builtin_ctz(changed);
@@ -118,7 +149,6 @@ EM_JS(int, picoemu_js_spi, (int bus, int mosi, double cycles), {
 /* Opt-in product bridge. Defer guest DATA_CMD / SSPDR until the host
  * circuit has reached this instruction's time. Legacy browser clients
  * retain the immediate, registered-device API. */
-static int host_buses = 0, servicing_bus = 0;
 typedef struct { int kind, bus; uint32_t offset, value; } host_bus_op_t;
 #define HOST_BUS_CAP 1024
 static host_bus_op_t host_bus_ops[HOST_BUS_CAP];
@@ -126,6 +156,7 @@ static unsigned int host_bus_count = 0, host_bus_drops = 0;
 void picoemu_bridge_deferred_buses(int enabled) {
     host_buses = enabled != 0;
     host_bus_count = host_bus_drops = 0;
+    host_pad_out = host_pad_oe = 0;
 }
 int picoemu_bridge_dynamic_i2c(void) { return host_buses; }
 int picoemu_bridge_i2c_transaction(int bus, int address, int op, int value) {
@@ -477,6 +508,7 @@ static int port_saw_cr[2] = {0, 0};
 void picoemu_write_uart_port(int uart_num, int ch) {
     if (uart_num < 0 || uart_num > 1) return;
     uint8_t b = (uint8_t)ch;
+    if (host_buses) { uart_rx_push(uart_num, b); return; }
     if (b == '\r') {
         uart_rx_push(uart_num, (uint8_t)'\n');
         port_saw_cr[uart_num] = 1;
