@@ -5,8 +5,7 @@
  * Writes to DATA_CMD execute immediately through attached device callbacks.
  * Read commands (CMD bit set) query the device and push response to RX FIFO.
  *
- * When no device is attached at the target address, writes are acknowledged
- * and reads return 0xFF (matching open-drain pull-up behavior).
+ * A missing target raises TX_ABRT and STOP_DET (address NACK).
  */
 
 #include <string.h>
@@ -174,9 +173,11 @@ uint32_t i2c_read32(int i2c_num, uint32_t offset) {
         return 0;
 
     case I2C_ENABLE:        return c->enable;
+    case I2C_ENABLE_STATUS: return c->enable & 1u;
 
     case I2C_STATUS: {
         uint32_t sr = I2C_STATUS_TFE | I2C_STATUS_TFNF;  /* TX always ready */
+        if (transaction_active[i2c_num]) sr |= I2C_STATUS_ACTIVITY | I2C_STATUS_MST_ACT;
         if (c->rx_count > 0)              sr |= I2C_STATUS_RFNE;
         if (c->rx_count >= I2C_FIFO_SIZE) sr |= I2C_STATUS_RFF;
         return sr;
@@ -205,7 +206,7 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
     i2c_state_t *c = &i2c_state[i2c_num];
 
     switch (offset) {
-    case I2C_CON:           c->con = val & 0x7F; break;
+    case I2C_CON:           c->con = val & 0x7FF; break;
     case I2C_TAR:           c->tar = val & 0x3FF; break;
     case I2C_SAR:           c->sar = val & 0x3FF; break;
 
@@ -213,10 +214,14 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
 #ifdef __EMSCRIPTEN__
         if (picoemu_bridge_bus_defer(0, i2c_num, offset, val)) return;
         if (picoemu_bridge_dynamic_i2c()) {
+            /* A disabled controller holds its FIFOs empty. Do not send a
+             * transaction merely because firmware writes DATA_CMD. */
+            if (!(c->enable & 1u)) break;
             uint8_t addr = (uint8_t)(c->tar & 0x7F);
             int read = !!(val & I2C_DATA_CMD_READ);
             uint32_t abort = 0;
             if (!transaction_active[i2c_num] || (val & I2C_DATA_CMD_RESTART)) {
+                c->raw_intr_stat |= I2C_INT_START_DET;
                 if (picoemu_bridge_i2c_transaction(i2c_num, addr, 0, read))
                     abort = I2C_TX_ABRT_7B_ADDR_NOACK;
                 else transaction_active[i2c_num] = 1;
@@ -312,10 +317,14 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
         if (!(val & 1u) && transaction_active[i2c_num] && picoemu_bridge_dynamic_i2c()) {
             if (picoemu_bridge_bus_defer(0, i2c_num, offset, val)) return;
             picoemu_bridge_i2c_transaction(i2c_num, c->tar & 0x7F, 3, 0);
+            c->raw_intr_stat |= I2C_INT_STOP_DET;
         }
 #endif
         c->enable = val & 0x03;
-        if (!(val & 1u)) transaction_active[i2c_num] = 0;
+        if (!(val & 1u)) {
+            transaction_active[i2c_num] = 0;
+            c->rx_head = c->rx_tail = c->rx_count = 0;
+        }
         break;
     case I2C_SDA_HOLD:      c->sda_hold = val & 0xFFFF; break;
     case I2C_DMA_CR:        c->dma_cr = val & 0x03; break;

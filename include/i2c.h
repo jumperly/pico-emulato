@@ -51,6 +51,7 @@
 #define I2C_DMA_CR          0x088
 #define I2C_DMA_TDLR        0x08C
 #define I2C_DMA_RDLR        0x090
+#define I2C_ENABLE_STATUS   0x09C
 #define I2C_FS_SPKLEN       0x0A0
 #define I2C_CLR_RESTART_DET 0x0A8
 #define I2C_COMP_PARAM_1    0x0F4
