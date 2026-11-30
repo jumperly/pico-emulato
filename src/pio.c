@@ -53,9 +53,9 @@ static uint32_t pio_compute_intr(pio_block_t *p) {
 static void pio_check_irq(int pio_num) {
     pio_block_t *p = &pio_state[pio_num];
     uint32_t intr = pio_compute_intr(p);
-    if ((intr | p->irq0_intf) & p->irq0_inte)
+    if ((intr & p->irq0_inte) | p->irq0_intf)
         nvic_signal_rp2350_irq(pio_num == 0 ? IRQ_PIO0_IRQ_0 : IRQ_PIO1_IRQ_0);
-    if ((intr | p->irq1_intf) & p->irq1_inte)
+    if ((intr & p->irq1_inte) | p->irq1_intf)
         nvic_signal_rp2350_irq(pio_num == 0 ? IRQ_PIO0_IRQ_1 : IRQ_PIO1_IRQ_1);
 }
 
@@ -64,9 +64,9 @@ static void pio_check_irq(int pio_num) {
  * ======================================================================== */
 
 static int fifo_push(pio_fifo_t *f, uint32_t val) {
-    if (f->count >= PIO_FIFO_DEPTH) return 0;
+    if (f->count >= f->capacity) return 0;
     f->data[f->wr] = val;
-    f->wr = (f->wr + 1) % PIO_FIFO_DEPTH;
+    f->wr = (f->wr + 1) & 7;
     f->count++;
     return 1;
 }
@@ -74,13 +74,27 @@ static int fifo_push(pio_fifo_t *f, uint32_t val) {
 static int fifo_pop(pio_fifo_t *f, uint32_t *val) {
     if (f->count == 0) return 0;
     *val = f->data[f->rd];
-    f->rd = (f->rd + 1) % PIO_FIFO_DEPTH;
+    f->rd = (f->rd + 1) & 7;
     f->count--;
     return 1;
 }
 
 static int fifo_empty(pio_fifo_t *f) { return f->count == 0; }
-static int fifo_full(pio_fifo_t *f)  { return f->count >= PIO_FIFO_DEPTH; }
+static int fifo_full(pio_fifo_t *f)  { return f->count >= f->capacity; }
+
+static void sm_clear_fifos(pio_sm_t *s) {
+    memset(&s->tx_fifo, 0, sizeof(s->tx_fifo));
+    memset(&s->rx_fifo, 0, sizeof(s->rx_fifo));
+    unsigned join = s->shiftctrl >> 30;
+    s->tx_fifo.capacity = join == 0 ? 4 : join == 1 ? 8 : 0;
+    s->rx_fifo.capacity = join == 0 ? 4 : join == 2 ? 8 : 0;
+}
+
+int pio_dreq(unsigned request) {
+    if (request >= 16) return 0;
+    pio_sm_t *s = &pio_state[request / 8].sm[request & 3];
+    return (request & 4) ? !fifo_empty(&s->rx_fifo) : !fifo_full(&s->tx_fifo);
+}
 
 /* ========================================================================
  * EXECCTRL / SHIFTCTRL field extraction helpers
@@ -211,14 +225,14 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         if (ss_count > 0) {
             if (side_en) {
                 if (ds & 0x10) {
-                    int n = (ss_count > 4) ? 4 : ss_count;
+                    int n = ss_count - 1; /* SDK count includes optional enable bit */
                     uint8_t data = (ds >> (4 - n)) & (n == 4 ? 0xF : ((1u << n) - 1));
                     uint8_t base = (s->pinctrl >> 10) & 0x1F;
                     if (side_pindir) write_pindirs(base, n, data);
                     else write_pins(base, n, data);
                     delay = ds & ((4 - n) > 0 ? ((1u << (4 - n)) - 1) : 0);
                 } else {
-                    delay = ds & 0x0F;
+                    delay = ds & ((1u << (5 - ss_count)) - 1);
                 }
             } else {
                 uint8_t data = (ds >> (5 - ss_count)) & ((1u << ss_count) - 1);
@@ -284,7 +298,8 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
             condition_met = (gpio_get_pin((sm_in_base(s) + index) % 30) == polarity);
             break;
         case 2: /* IRQ flag */
-            condition_met = ((p->irq >> (index & 0x07)) & 1) == polarity;
+            index = (index & 0x10) ? ((index & 4) | ((index + sm_num) & 3)) : (index & 7);
+            condition_met = ((p->irq >> index) & 1) == polarity;
             if (condition_met && polarity) {
                 p->irq &= ~(1u << (index & 0x07));  /* Auto-clear on wait */
             }
@@ -310,6 +325,13 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         uint8_t bit_count = arg & 0x1F;
         if (bit_count == 0) bit_count = 32;
 
+        /* A full RX FIFO stalls IN before committing the shift, so a
+         * retry does not shift the same bits twice or lose a word. */
+        if (sm_autopush(s) && s->isr_count + bit_count >= sm_push_thresh(s) && fifo_full(&s->rx_fifo)) {
+            p->fdebug |= 1u << sm_num;
+            s->stalled = 1;
+            return;
+        }
         uint32_t data = 0;
         switch (source) {
         case 0: data = read_pins(sm_in_base(s), bit_count); break;  /* PINS */
@@ -325,7 +347,9 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         if (bit_count < 32) data &= (1u << bit_count) - 1;
 
         /* Shift into ISR */
-        if (sm_in_shift_right(s)) {
+        if (bit_count == 32) {
+            s->isr = data;
+        } else if (sm_in_shift_right(s)) {
             s->isr >>= bit_count;
             s->isr |= data << (32 - bit_count);
         } else {
@@ -361,6 +385,7 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
                 s->osr = val;
                 s->osr_count = 0;
             } else {
+                p->fdebug |= 1u << (24 + sm_num);
                 s->stalled = 1;
                 return;
             }
@@ -371,12 +396,12 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         if (sm_out_shift_right(s)) {
             data = s->osr;
             if (bit_count < 32) data &= (1u << bit_count) - 1;
-            s->osr >>= bit_count;
+            s->osr = bit_count == 32 ? 0 : s->osr >> bit_count;
         } else {
             data = s->osr >> (32 - bit_count);
-            s->osr <<= bit_count;
+            s->osr = bit_count == 32 ? 0 : s->osr << bit_count;
         }
-        s->osr_count += bit_count;
+        s->osr_count = s->osr_count + bit_count > 32 ? 32 : s->osr_count + bit_count;
 
         /* Route data to destination */
         switch (dest) {
@@ -418,6 +443,7 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
                 s->osr = val;
                 s->osr_count = 0;
             } else if (block) {
+                p->fdebug |= 1u << (24 + sm_num);
                 s->stalled = 1;
                 return;
             } else {
@@ -435,6 +461,7 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
                 s->isr = 0;
                 s->isr_count = 0;
             } else if (block) {
+                p->fdebug |= 1u << sm_num;
                 s->stalled = 1;
                 return;
             }
@@ -488,8 +515,8 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
             pio_sm_exec(pio_num, sm_num, (uint16_t)val);
             return;
         case 5: s->pc = val & 0x1F; return;  /* PC */
-        case 6: s->isr = val; break;
-        case 7: s->osr = val; break;
+        case 6: s->isr = val; s->isr_count = 0; break;
+        case 7: s->osr = val; s->osr_count = 0; break;
         default: break;
         }
         break;
@@ -507,20 +534,20 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
         /* Relative IRQ: bit 4 set means index = (irq_num + sm_num) % 4 */
         uint8_t irq_num = index & 0x07;
         if (index & 0x10) {
-            irq_num = ((index & 0x03) + sm_num) & 0x03;
+            irq_num = (index & 4) | (((index & 3) + sm_num) & 3);
         }
 
         if (clr) {
             p->irq &= ~(1u << irq_num);
-        } else {
-            p->irq |= (1u << irq_num);
-            if (wait) {
-                /* Wait for IRQ to be cleared */
-                if (p->irq & (1u << irq_num)) {
-                    s->stalled = 1;
-                    return;
-                }
+        } else if (wait) {
+            if (!s->irq_waiting) {
+                p->irq |= 1u << irq_num;
+                s->irq_waiting = 1;
             }
+            if (p->irq & (1u << irq_num)) { s->stalled = 1; return; }
+            s->irq_waiting = 0;
+        } else {
+            p->irq |= 1u << irq_num;
         }
         break;
     }
@@ -553,19 +580,39 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
  * PIO Step: execute one cycle for all enabled SMs
  * ======================================================================== */
 
+static void sm_forced_step(int b, int sm) {
+    pio_sm_t *s = &pio_state[b].sm[sm];
+    uint8_t pc = s->pc;
+    pio_sm_exec(b, sm, s->instr & 0xFFFF);
+    s->exec_pending = s->stalled;
+    unsigned opcode = s->instr >> 13, dest = (s->instr >> 5) & 7;
+    if (opcode != PIO_OP_JMP && !((opcode == PIO_OP_OUT || opcode == PIO_OP_MOV) && dest == 5)) s->pc = pc;
+}
+
+int pio_has_work(void) {
+    for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
+        if (pio_state[b].ctrl) return 1;
+        for (int sm = 0; sm < PIO_NUM_SM; ++sm)
+            if (pio_state[b].sm[sm].exec_pending) return 1;
+    }
+    return 0;
+}
+
+void pio_forced_step(void) {
+    for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b)
+        for (int sm = 0; sm < PIO_NUM_SM; ++sm)
+            if (pio_state[b].sm[sm].exec_pending) sm_forced_step(b, sm);
+}
+
 void pio_step(void) {
-    for (int b = 0; b < PIO_NUM_BLOCKS; b++) {
+    for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); b++) {
         pio_block_t *p = &pio_state[b];
         for (int sm = 0; sm < PIO_NUM_SM; sm++) {
             pio_sm_t *s = &p->sm[sm];
 
             /* Check for forced execution (SM_INSTR write) — bypasses clock divider */
             if (s->exec_pending) {
-                s->exec_pending = 0;
-                uint8_t pc = s->pc;
-                pio_sm_exec(b, sm, s->instr & 0xFFFF);
-                /* Forced SET does not fetch/advance the program counter. */
-                if ((s->instr >> 13) == PIO_OP_SET) s->pc = pc;
+                sm_forced_step(b, sm);
                 continue;
             }
             if (!(p->ctrl & (1u << sm))) continue;  /* SM not enabled */
@@ -625,6 +672,8 @@ void pio_init(void) {
             pio_state[b].sm[sm].execctrl = (31u << 12);  /* wrap_top=31 */
             /* Default SHIFTCTRL: PULL_THRESH=0, PUSH_THRESH=0, both autopush/pull off */
             pio_state[b].sm[sm].shiftctrl = (1u << 18) | (1u << 19);  /* IN/OUT shift right */
+            pio_state[b].sm[sm].osr_count = 32;
+            sm_clear_fifos(&pio_state[b].sm[sm]);
         }
     }
 }
@@ -639,7 +688,7 @@ int pio_match(uint32_t addr) {
         return 0;
     if (base >= PIO1_BASE && base < PIO1_BASE + PIO_BLOCK_SIZE)
         return 1;
-    if (base >= PIO2_BASE && base < PIO2_BASE + PIO_BLOCK_SIZE)
+    if (membus_rp2350_mode && base >= PIO2_BASE && base < PIO2_BASE + PIO_BLOCK_SIZE)
         return 2;  /* PIO2: RP2350 only */
     return -1;
 }
@@ -757,7 +806,7 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
                 return w6300_pio_rx_read(pio_num, sm);
         }
         uint32_t val = 0;
-        fifo_pop(&p->sm[sm].rx_fifo, &val);
+        if (!fifo_pop(&p->sm[sm].rx_fifo, &val)) p->fdebug |= 1u << (8 + sm);
         return val;
     }
 
@@ -787,13 +836,13 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
     case PIO_IRQ0_INTF:
         return p->irq0_intf;
     case PIO_IRQ0_INTS:
-        return (pio_compute_intr(p) | p->irq0_intf) & p->irq0_inte;
+        return (pio_compute_intr(p) & p->irq0_inte) | p->irq0_intf;
     case PIO_IRQ1_INTE:
         return p->irq1_inte;
     case PIO_IRQ1_INTF:
         return p->irq1_intf;
     case PIO_IRQ1_INTS:
-        return (pio_compute_intr(p) | p->irq1_intf) & p->irq1_inte;
+        return (pio_compute_intr(p) & p->irq1_inte) | p->irq1_intf;
 
     default:
         break;
@@ -813,7 +862,7 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
 
         switch (reg) {
         case 0x00: return s->clkdiv;
-        case 0x04: return s->execctrl;
+        case 0x04: return (s->execctrl & 0x7fffffffu) | (s->exec_pending && s->stalled ? 0x80000000u : 0);
         case 0x08: return s->shiftctrl;
         case 0x0C: return s->pc;  /* ADDR = current PC */
         case 0x10: return s->instr;
@@ -844,18 +893,13 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
         for (int sm = 0; sm < PIO_NUM_SM; sm++) {
             if (restart & (1u << sm)) {
                 pio_sm_t *s = &p->sm[sm];
-                s->pc = 0;
                 s->stalled = 0;
-                s->x = 0;
-                s->y = 0;
                 s->isr = 0;
-                s->osr = 0;
                 s->isr_count = 0;
-                s->osr_count = 0;
+                s->osr_count = 32;
                 s->exec_pending = 0;
-                s->clk_frac_acc = 0;
-                memset(&s->tx_fifo, 0, sizeof(pio_fifo_t));
-                memset(&s->rx_fifo, 0, sizeof(pio_fifo_t));
+                s->delay_count = 0;
+                s->irq_waiting = 0;
                 /* Notify CYW43 intercept of SM restart */
                 if (cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm)
                     cyw43_pio_sm_restart();
@@ -909,7 +953,7 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
             extern void w6300_pio_tx_write(int pio_num, int sm, uint32_t val);
             w6300_pio_tx_write(pio_num, sm, val);
         }
-        fifo_push(&p->sm[sm].tx_fifo, val);
+        if (!fifo_push(&p->sm[sm].tx_fifo, val)) p->fdebug |= 1u << (16 + sm);
         break;
     }
 
@@ -959,7 +1003,12 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
         switch (reg) {
         case 0x00: s->clkdiv = val; break;
         case 0x04: s->execctrl = val; break;
-        case 0x08: s->shiftctrl = val; break;
+        case 0x08:
+            if ((s->shiftctrl ^ val) & 0xc0000000u) {
+                s->shiftctrl = val;
+                sm_clear_fifos(s);
+            } else s->shiftctrl = val;
+            break;
         case 0x0C: /* ADDR is read-only */ break;
         case 0x10:
             /* Writing SM_INSTR triggers forced execution.
@@ -973,7 +1022,8 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
             if (((val >> 13) & 0x07) == PIO_OP_OUT) {
                 uint8_t dest = (val >> 5) & 0x07;
                 uint8_t bc = val & 0x1F;
-                if ((dest == 1 || dest == 2) && (bc == 0)) {
+                extern int w6300_pio_is_armed(int pio_num, int sm);
+                if (w6300_pio_is_armed(pio_num, sm) && (dest == 1 || dest == 2) && (bc == 0)) {
                     uint32_t drop = 0;
                     /* Consume from the HW TX FIFO first (real SM-exec
                      * pio_sm_put ordering: TXF push, then OUT exec pops

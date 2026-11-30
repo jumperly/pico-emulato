@@ -1,9 +1,8 @@
 /*
  * RP2040 DMA Controller Emulation
  *
- * Implements 12 DMA channels with immediate (synchronous) transfers.
- * When a channel is triggered (CTRL_TRIG written with EN=1, or via alias
- * trigger registers), the transfer executes immediately within the write call.
+ * The legacy native path runs synchronous transfers. The product RP2040
+ * bridge opts into shared-clock DMA beats and PIO FIFO DREQ backpressure.
  *
  * Supports:
  * - READ_ADDR / WRITE_ADDR with optional increment
@@ -24,6 +23,12 @@
 #include "pio.h"
 
 dma_state_t dma_state;
+static int paced;
+static unsigned next_channel;
+static uint32_t busy_channels;
+static unsigned channel_count(void) { return membus_rp2350_mode ? 16 : 12; }
+void dma_set_paced(int enabled) { paced = enabled; }
+int dma_has_work(void) { return busy_channels != 0; }
 
 /* ========================================================================
  * Initialization
@@ -31,6 +36,7 @@ dma_state_t dma_state;
 
 void dma_init(void) {
     memset(&dma_state, 0, sizeof(dma_state));
+    busy_channels = next_channel = 0;
     /* Default CHAIN_TO = self (no chaining) for each channel */
     int rp2350 = membus_rp2350_mode;
     for (int i = 0; i < DMA_NUM_CHANNELS; i++) {
@@ -57,6 +63,14 @@ int dma_match(uint32_t addr) {
 
 static void dma_do_transfer(int ch_idx) {
     dma_channel_t *c = &dma_state.ch[ch_idx];
+    if (paced && !membus_rp2350_mode) {
+        if (ch_idx >= 12 || !(c->ctrl & DMA_CTRL_EN) || (busy_channels & (1u << ch_idx))) return;
+        c->trans_count = c->reload_count;
+        if (!c->trans_count) return;
+        c->ctrl |= DMA_CTRL_BUSY;
+        busy_channels |= 1u << ch_idx;
+        return;
+    }
 
     if (!(c->ctrl & DMA_CTRL_EN))
         return;
@@ -152,6 +166,54 @@ static void dma_do_transfer(int ch_idx) {
     }
 }
 
+/* Product RP2040: one granted bus beat per system tick. FIFO DREQ is a
+ * level request, not permission to drain the whole block synchronously.
+ * Other peripheral DREQs remain stalled until their models expose them. */
+void dma_tick(void) {
+    if (!busy_channels) return;
+    for (unsigned i = 0; i < 12; ++i) {
+        unsigned ch = (next_channel + i) % 12;
+        dma_channel_t *c = &dma_state.ch[ch];
+        if (!(busy_channels & (1u << ch)) || !(c->ctrl & DMA_CTRL_EN)) continue;
+        unsigned req = (c->ctrl >> DMA_CTRL_TREQ_SEL_SHIFT) & 63;
+        if (req != 63 && (req >= 16 || !pio_dreq(req))) continue;
+        unsigned size = (c->ctrl >> DMA_CTRL_DATA_SIZE_SHIFT) & 3;
+        unsigned step = 1u << (size > 2 ? 2 : size);
+        uint32_t v = step == 1 ? mem_read8(c->read_addr) : step == 2 ? mem_read16(c->read_addr) : mem_read32(c->read_addr);
+        if (c->ctrl & DMA_CTRL_BSWAP) {
+            if (step == 2) v = __builtin_bswap16(v);
+            if (step == 4) v = __builtin_bswap32(v);
+        }
+        if (step == 1) mem_write8(c->write_addr, v);
+        else if (step == 2) mem_write16(c->write_addr, v);
+        else mem_write32(c->write_addr, v);
+        unsigned ring = (c->ctrl >> DMA_CTRL_RING_SIZE_SHIFT) & 15;
+        uint32_t mask = ring ? (1u << ring) - 1 : 0xffffffffu;
+        if (c->ctrl & DMA_CTRL_INCR_READ) {
+            uint32_t m = (c->ctrl & DMA_CTRL_RING_SEL) ? 0xffffffffu : mask;
+            c->read_addr = (c->read_addr & ~m) | ((c->read_addr + step) & m);
+        }
+        if (c->ctrl & DMA_CTRL_INCR_WRITE) {
+            uint32_t m = (c->ctrl & DMA_CTRL_RING_SEL) ? mask : 0xffffffffu;
+            c->write_addr = (c->write_addr & ~m) | ((c->write_addr + step) & m);
+        }
+        if (--c->trans_count == 0) {
+            c->ctrl &= ~DMA_CTRL_BUSY;
+            busy_channels &= ~(1u << ch);
+            if (!(c->ctrl & DMA_CTRL_IRQ_QUIET)) dma_state.intr |= 1u << ch;
+            unsigned chain = (c->ctrl >> DMA_CTRL_CHAIN_TO_SHIFT) & 15;
+            if (chain != ch && chain < 12) dma_do_transfer(chain);
+        }
+        next_channel = (ch + 1) % 12;
+        break;
+    }
+}
+
+static void dma_check_irq(void) {
+    if ((dma_state.intr & dma_state.inte0) | dma_state.intf0) nvic_signal_rp2350_irq(IRQ_DMA_IRQ_0);
+    if ((dma_state.intr & dma_state.inte1) | dma_state.intf1) nvic_signal_rp2350_irq(IRQ_DMA_IRQ_1);
+}
+void dma_refresh_irq(void) { dma_check_irq(); }
 /* ========================================================================
  * Channel Register Access Helpers
  *
@@ -188,10 +250,15 @@ static void ch_field_write(int ch, enum dma_field f, uint32_t val, int trigger) 
         break;
     case F_READ:  c->read_addr = val; break;
     case F_WRITE: c->write_addr = val; break;
-    case F_COUNT: c->trans_count = val; break;
+    case F_COUNT:
+        c->reload_count = val;
+        if (!(paced && (busy_channels & (1u << ch)))) c->trans_count = val;
+        break;
     }
     if (trigger) {
-        dma_do_transfer(ch);
+        if (paced && !membus_rp2350_mode && f != F_CTRL && !val) {
+            if (c->ctrl & DMA_CTRL_IRQ_QUIET) dma_state.intr |= 1u << ch;
+        } else dma_do_transfer(ch);
     }
 }
 
@@ -220,7 +287,7 @@ static const enum dma_field alias_layout[4][4] = {
 
 uint32_t dma_read32(uint32_t offset) {
     /* Per-channel registers: 12 channels * 0x40 = 0x300 */
-    if (offset < DMA_NUM_CHANNELS * DMA_CH_STRIDE) {
+    if (offset < channel_count() * DMA_CH_STRIDE) {
         int ch = offset / DMA_CH_STRIDE;
         int reg = offset % DMA_CH_STRIDE;
         int alias = reg / 0x10;         /* 0-3 */
@@ -233,10 +300,10 @@ uint32_t dma_read32(uint32_t offset) {
     case DMA_INTR:  return dma_state.intr;
     case DMA_INTE0: return dma_state.inte0;
     case DMA_INTF0: return dma_state.intf0;
-    case DMA_INTS0: return (dma_state.intr | dma_state.intf0) & dma_state.inte0;
+    case DMA_INTS0: return (dma_state.intr & dma_state.inte0) | dma_state.intf0;
     case DMA_INTE1: return dma_state.inte1;
     case DMA_INTF1: return dma_state.intf1;
-    case DMA_INTS1: return (dma_state.intr | dma_state.intf1) & dma_state.inte1;
+    case DMA_INTS1: return (dma_state.intr & dma_state.inte1) | dma_state.intf1;
     case DMA_TIMER0: return dma_state.timer[0];
     case DMA_TIMER1: return dma_state.timer[1];
     case DMA_TIMER2: return dma_state.timer[2];
@@ -246,7 +313,7 @@ uint32_t dma_read32(uint32_t offset) {
     case DMA_SNIFF_DATA: return dma_state.sniff_data;
     case DMA_FIFO_LEVELS: return 0;  /* All FIFOs empty */
     case DMA_CHAN_ABORT: return 0;    /* Write-only */
-    case DMA_N_CHANNELS: return DMA_NUM_CHANNELS;
+    case DMA_N_CHANNELS: return channel_count();
     default: return 0;
     }
 }
@@ -257,7 +324,7 @@ uint32_t dma_read32(uint32_t offset) {
 
 void dma_write32(uint32_t offset, uint32_t val) {
     /* Per-channel registers */
-    if (offset < DMA_NUM_CHANNELS * DMA_CH_STRIDE) {
+    if (offset < channel_count() * DMA_CH_STRIDE) {
         int ch = offset / DMA_CH_STRIDE;
         int reg = offset % DMA_CH_STRIDE;
         int alias = reg / 0x10;
@@ -271,20 +338,22 @@ void dma_write32(uint32_t offset, uint32_t val) {
     /* Global registers */
     switch (offset) {
     case DMA_INTR:
+    case DMA_INTS0:
+    case DMA_INTS1:
         /* Write-1-to-clear */
         dma_state.intr &= ~val;
         break;
     case DMA_INTE0:
-        dma_state.inte0 = val & ((1u << DMA_NUM_CHANNELS) - 1);
+        dma_state.inte0 = val & ((1u << channel_count()) - 1);
         break;
     case DMA_INTF0:
-        dma_state.intf0 = val & ((1u << DMA_NUM_CHANNELS) - 1);
+        dma_state.intf0 = val & ((1u << channel_count()) - 1);
         break;
     case DMA_INTE1:
-        dma_state.inte1 = val & ((1u << DMA_NUM_CHANNELS) - 1);
+        dma_state.inte1 = val & ((1u << channel_count()) - 1);
         break;
     case DMA_INTF1:
-        dma_state.intf1 = val & ((1u << DMA_NUM_CHANNELS) - 1);
+        dma_state.intf1 = val & ((1u << channel_count()) - 1);
         break;
     case DMA_TIMER0: dma_state.timer[0] = val; break;
     case DMA_TIMER1: dma_state.timer[1] = val; break;
@@ -292,7 +361,7 @@ void dma_write32(uint32_t offset, uint32_t val) {
     case DMA_TIMER3: dma_state.timer[3] = val; break;
     case DMA_MULTI_CHAN_TRIGGER:
         /* Trigger all channels indicated by set bits */
-        for (int i = 0; i < DMA_NUM_CHANNELS; i++) {
+        for (int i = 0; i < channel_count(); i++) {
             if (val & (1u << i)) {
                 dma_do_transfer(i);
             }
@@ -307,13 +376,16 @@ void dma_write32(uint32_t offset, uint32_t val) {
     case DMA_CHAN_ABORT:
         /* Abort channels - for our synchronous model, transfers are already complete.
          * Just clear trans_count for indicated channels. */
-        for (int i = 0; i < DMA_NUM_CHANNELS; i++) {
+        for (int i = 0; i < channel_count(); i++) {
             if (val & (1u << i)) {
                 dma_state.ch[i].trans_count = 0;
+                dma_state.ch[i].ctrl &= ~DMA_CTRL_BUSY;
+                busy_channels &= ~(1u << i);
             }
         }
         break;
     default:
         break;
     }
+    if (paced && !membus_rp2350_mode) dma_check_irq();
 }

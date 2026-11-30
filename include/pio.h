@@ -8,9 +8,8 @@
  * - Per-SM: TX/RX FIFOs (4-deep each)
  * - Global: CTRL, FSTAT, FDEBUG, FLEVEL, IRQ, IRQ_FORCE
  *
- * This is a register-level implementation that allows SDK code to
- * configure PIO without crashing. Actual PIO instruction execution
- * is not emulated — FIFOs accept writes and return 0 on reads.
+ * Instruction execution, FIFO joins and DREQ levels are modeled.
+ * Timing/IO are approximations, not a complete silicon PIO model.
  */
 
 #ifndef PIO_H
@@ -111,10 +110,11 @@
  * ======================================================================== */
 
 typedef struct {
-    uint32_t data[PIO_FIFO_DEPTH];
+    uint32_t data[8];
     uint8_t  rd;
     uint8_t  wr;
     uint8_t  count;
+    uint8_t  capacity;
 } pio_fifo_t;
 
 /* ========================================================================
@@ -136,11 +136,12 @@ typedef struct {
     uint32_t isr;           /* Input shift register */
     uint32_t osr;           /* Output shift register */
     uint8_t  isr_count;     /* Bits shifted into ISR */
-    uint8_t  osr_count;     /* Bits remaining in OSR */
+    uint8_t  osr_count;     /* Bits shifted out of OSR */
     uint8_t  pc;             /* Program counter (0-31) */
     uint8_t  stalled;        /* SM is stalled (waiting) */
     uint8_t  exec_pending;   /* Force-exec instruction pending */
     uint8_t  delay_count;    /* Delay cycles remaining (delay/side-set field) */
+    uint8_t  irq_waiting;
 
     /* FIFOs */
     pio_fifo_t tx_fifo;     /* TX: CPU writes, SM pulls */
@@ -187,6 +188,9 @@ void     pio_write32(int pio_num, uint32_t offset, uint32_t val);
 
 /* Step all enabled state machines in all PIO blocks (call from main loop) */
 void     pio_step(void);
+int      pio_dreq(unsigned request);
+void     pio_forced_step(void);
+int      pio_has_work(void);
 
 /* JS taps: FIFO observe/inject + state readback for PIO cells
  * (I2S audio, WS2812, sensors). Any out-param may be NULL.

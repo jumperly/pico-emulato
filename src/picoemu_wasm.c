@@ -57,6 +57,8 @@ static uint32_t picoemu_gpio_event_head = 0;
 static uint32_t picoemu_gpio_event_tail = 0;
 static uint32_t picoemu_gpio_event_overflows = 0;
 static double picoemu_gpio_last_event_cycle = 0;
+static uint64_t host_peripheral_cycle;
+static int host_peripheral_tick;
 static int host_buses = 0, servicing_bus = 0;
 static unsigned host_next_core = 0;
 static uint32_t host_retired_offset[2];
@@ -124,7 +126,7 @@ void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
         uint32_t bit = 1u << pin;
         picoemu_gpio_events[picoemu_gpio_event_head].token =
             pin | ((new_out & bit) ? 32u : 0u) | ((new_oe & bit) ? 64u : 0u);
-        picoemu_gpio_events[picoemu_gpio_event_head].cycle = (double)global_cycle_count;
+        picoemu_gpio_events[picoemu_gpio_event_head].cycle = (double)(host_peripheral_tick ? host_peripheral_cycle : global_cycle_count);
         picoemu_gpio_event_head = next;
     }
 }
@@ -170,6 +172,7 @@ static host_bus_op_t host_bus_ops[HOST_BUS_CAP];
 static unsigned int host_bus_count = 0, host_bus_drops = 0;
 void picoemu_bridge_deferred_buses(int enabled) {
     host_buses = enabled != 0;
+    dma_set_paced(host_buses && !membus_rp2350_mode);
     host_bus_count = host_bus_drops = 0;
     host_pad_out = host_pad_oe = 0;
     host_next_core = 0;
@@ -898,7 +901,7 @@ int picoemu_step(int n_instructions) {
              * deadline instead of spinning. Skipped cycles count against
              * the budget so picoemu_step(n) keeps its contract. */
             extern cpu_state_dual_t cores[2];
-            int c0sleep = cores[0].is_wfi;
+            int c0sleep = cores[0].is_wfi || cpu_is_halted_core(0);
             int c1gone = (ncores <= 1 || cpu_is_halted_core(1) || cores[1].is_wfi);
             if (c0sleep && c1gone) {
                 uint32_t chunk_us = timer_next_wakeup_us();
@@ -917,10 +920,19 @@ int picoemu_step(int n_instructions) {
                 if (chunk_us == 0) chunk_us = 1;
                 uint32_t cpus = timing_config.cycles_per_us ?
                     timing_config.cycles_per_us : 1;
-                systick_tick_for_core(0, chunk_us * cpus);
-                if (ncores > 1) systick_tick_for_core(1, chunk_us * cpus);
-                timer_tick(chunk_us);
-                rtc_tick(chunk_us);
+                uint32_t sleep_cycles = chunk_us * cpus;
+                /* Do not fast-forward past a PIO edge or a DMA completion
+                 * while both cores sleep. The same shared clock is used. */
+                if (host_buses && (pio_has_work() || dma_has_work())) sleep_cycles = 1;
+                systick_tick_for_core(0, sleep_cycles);
+                if (ncores > 1) systick_tick_for_core(1, sleep_cycles);
+                uint32_t acc = timing_config.cycle_accumulator + sleep_cycles;
+                chunk_us = acc / cpus;
+                timing_config.cycle_accumulator = acc % cpus;
+                if (chunk_us) {
+                    timer_tick(chunk_us);
+                    rtc_tick(chunk_us);
+                }
                 if (membus_rp2350_mode && membus_rp2350_periph) {
                     rp2350_timer1_tick((rp2350_periph_state_t *)membus_rp2350_periph,
                                        chunk_us);
@@ -946,9 +958,9 @@ int picoemu_step(int n_instructions) {
                     wasm_wfe_acc_us = 0;
                     cores[0].is_wfi = 0;
                 }
-                total += chunk_us * cpus;
-                global_cycle_count += (uint64_t)chunk_us * cpus;
-                pwm_tick(chunk_us * cpus);
+                total += sleep_cycles;
+                global_cycle_count += sleep_cycles;
+                pwm_tick(sleep_cycles);
             } else if (host_buses) {
                 /* In the product the two cores must not execute a second
                  * instruction across an outstanding circuit GPIO/bus edge.
@@ -974,17 +986,25 @@ int picoemu_step(int n_instructions) {
                  * cycles elapses before returning to the circuit. */
                 uint64_t cycles = global_cycle_count - before_cycles;
                 watchdog_advance_rp2040(cycles, timing_config.cycles_per_us);
-                if (pio_state[0].ctrl || pio_state[1].ctrl) {
-                    for (uint64_t c = 0; c < cycles; ++c) pio_step();
-                } else {
-                    /* A disabled SM still accepts a forced instruction. */
-                    for (int b = 0; b < 2; ++b)
-                        for (int s = 0; s < PIO_NUM_SM; ++s)
-                            if (pio_state[b].sm[s].exec_pending) {
-                                pio_step();
-                                b = 2;
-                                break;
-                            }
+                if (pio_has_work() || dma_has_work()) {
+                    if (!cycles) pio_forced_step();
+                    for (uint64_t c = 0; c < cycles; ++c) {
+                        host_peripheral_tick = 1;
+                        host_peripheral_cycle = before_cycles + c + 1;
+                        pio_step();
+                        dma_tick();
+                    }
+                    host_peripheral_tick = 0;
+                }
+                dma_refresh_irq();
+                /* Peripheral interrupts can become pending during a WFI
+                 * advance, not just during timer_tick above. */
+                for (int c = 0; c < ncores; ++c) {
+                    if (!cores[c].is_wfi) continue;
+                    int saved = get_active_core();
+                    set_active_core(c);
+                    if (nvic_get_pending_irq() != 0xffffffffu) cores[c].is_wfi = 0;
+                    set_active_core(saved);
                 }
             } else pio_step();
             usb_step();

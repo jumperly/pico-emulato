@@ -4,7 +4,7 @@
  * 12 independent DMA channels with:
  * - READ_ADDR, WRITE_ADDR, TRANS_COUNT, CTRL_TRIG per channel
  * - 4 alias register blocks per channel (AL1-AL3 reorder fields)
- * - Immediate (synchronous) transfer on trigger
+ * - Shared-clock paced transfers on product RP2040; legacy synchronous mode
  * - INCR_READ / INCR_WRITE address increment
  * - DATA_SIZE: byte / halfword / word
  * - CHAIN_TO for channel chaining
@@ -132,6 +132,7 @@ typedef struct {
     uint32_t write_addr;
     uint32_t trans_count;
     uint32_t ctrl;          /* CTRL_TRIG minus the read-only bits */
+    uint32_t reload_count;
 } dma_channel_t;
 
 /* ========================================================================
@@ -161,6 +162,10 @@ extern dma_state_t dma_state;
  * ======================================================================== */
 
 void     dma_init(void);
+void     dma_set_paced(int enabled);
+int      dma_has_work(void);
+void     dma_tick(void);
+void     dma_refresh_irq(void);
 int      dma_match(uint32_t addr);   /* Returns 1 if addr is in DMA range */
 uint32_t dma_read32(uint32_t offset);
 void     dma_write32(uint32_t offset, uint32_t val);
