@@ -173,6 +173,7 @@ static unsigned int host_bus_count = 0, host_bus_drops = 0;
 void picoemu_bridge_deferred_buses(int enabled) {
     host_buses = enabled != 0;
     dma_set_paced(host_buses && !membus_rp2350_mode);
+    adc_set_timed(host_buses && !membus_rp2350_mode);
     host_bus_count = host_bus_drops = 0;
     host_pad_out = host_pad_oe = 0;
     host_next_core = 0;
@@ -928,7 +929,7 @@ int picoemu_step(int n_instructions) {
                 uint32_t sleep_cycles = chunk_us * cpus;
                 /* Do not fast-forward past a PIO edge or a DMA completion
                  * while both cores sleep. The same shared clock is used. */
-                if (host_buses && (pio_has_work() || dma_has_work())) sleep_cycles = 1;
+                if (host_buses && (pio_has_work() || dma_has_work() || adc_has_work())) sleep_cycles = 1;
                 systick_tick_for_core(0, sleep_cycles);
                 if (ncores > 1) systick_tick_for_core(1, sleep_cycles);
                 uint32_t acc = timing_config.cycle_accumulator + sleep_cycles;
@@ -991,17 +992,19 @@ int picoemu_step(int n_instructions) {
                  * cycles elapses before returning to the circuit. */
                 uint64_t cycles = global_cycle_count - before_cycles;
                 watchdog_advance_rp2040(cycles, timing_config.cycles_per_us);
-                if (pio_has_work() || dma_has_work()) {
+                if (pio_has_work() || dma_has_work() || adc_has_work()) {
                     if (!cycles) pio_forced_step();
                     for (uint64_t c = 0; c < cycles; ++c) {
                         host_peripheral_tick = 1;
                         host_peripheral_cycle = before_cycles + c + 1;
                         pio_step();
+                        adc_tick(timing_config.cycles_per_us);
                         dma_tick();
                     }
                     host_peripheral_tick = 0;
                 }
                 dma_refresh_irq();
+                adc_refresh_irq();
                 /* Peripheral interrupts can become pending during a WFI
                  * advance, not just during timer_tick above. */
                 for (int c = 0; c < ncores; ++c) {

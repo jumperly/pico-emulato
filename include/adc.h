@@ -87,6 +87,8 @@ typedef struct {
     uint32_t div;               /* Clock divider */
     uint32_t intr;              /* Raw interrupts */
     uint32_t inte;              /* Interrupt enable */
+    uint32_t intf;
+    uint16_t result;
     uint16_t channel_values[ADC_NUM_CHANNELS]; /* Per-channel values (12-bit) */
 
     /* Effective FIFO depth for FULL reporting (4 on RP2040, 8 on RP2350).
@@ -118,6 +120,12 @@ int picoemu_adc_get(int channel);
 
 /* Perform one ADC conversion (called when START_ONCE or free-running) */
 void adc_do_conversion(void);
+/* Product RP2040 mode: nominal 48 MHz ADC, advanced by shared sysclk. */
+void adc_set_timed(int enabled);
+int adc_has_work(void);
+void adc_tick(uint32_t sys_mhz);
+int adc_dreq(void);
+void adc_refresh_irq(void);
 
 extern adc_state_t adc_state;
 

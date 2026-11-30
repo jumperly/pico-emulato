@@ -6,6 +6,70 @@
 
 /* Global ADC state */
 adc_state_t adc_state;
+static int timed, converting;
+static uint32_t remaining;
+static uint64_t phase;
+#define CONVERSION_TICKS (96u * 256u)
+
+static void adc_cancel(void) {
+    converting = 0;
+    remaining = 0;
+    phase = 0;
+}
+
+void adc_set_timed(int enabled) {
+    timed = enabled;
+    adc_cancel();
+}
+
+static unsigned fifo_threshold(void) {
+    return (adc_state.fcs & ADC_FCS_THRESH_MASK) >> ADC_FCS_THRESH_SHIFT;
+}
+
+int adc_dreq(void) {
+    return timed && (adc_state.fcs & (ADC_FCS_EN | ADC_FCS_DREQ_EN)) ==
+        (ADC_FCS_EN | ADC_FCS_DREQ_EN) && adc_state.fifo_count >= fifo_threshold();
+}
+
+void adc_refresh_irq(void) {
+    if (!timed) return;
+    adc_state.intr = adc_state.fifo_count >= fifo_threshold();
+    if ((adc_state.intr & adc_state.inte) | adc_state.intf)
+        nvic_signal_rp2350_irq(IRQ_ADC_IRQ_FIFO);
+}
+
+static void adc_begin(void) {
+    converting = 1;
+    remaining = CONVERSION_TICKS;
+}
+
+int adc_has_work(void) { return timed && remaining != 0; }
+
+/* Keep the fractional divider in integer 1/256 ADC-clock ticks.
+ * The first conversion takes 96 ADC clocks, subsequent starts are
+ * separated by max(96, 1 + DIV.INT + DIV.FRAC/256). */
+void adc_tick(uint32_t sys_mhz) {
+    if (!adc_has_work() || !sys_mhz) return;
+    phase += 48u * 256u;
+    while (remaining && phase >= (uint64_t)remaining * sys_mhz) {
+        phase -= (uint64_t)remaining * sys_mhz;
+        if (converting) {
+            adc_do_conversion();
+            converting = 0;
+            if (!(adc_state.cs & ADC_CS_START_MANY)) {
+                adc_cancel();
+                break;
+            }
+            uint32_t period = (adc_state.div & 0xffffffu) + 256u;
+            remaining = period > CONVERSION_TICKS ? period - CONVERSION_TICKS : 0;
+            if (!remaining) adc_begin();
+        } else if (adc_state.cs & ADC_CS_START_MANY) {
+            adc_begin();
+        } else {
+            adc_cancel();
+        }
+    }
+}
 
 /* Initialize ADC */
 void adc_init(void) {
@@ -15,6 +79,7 @@ void adc_init(void) {
 /* Reset ADC to power-on defaults */
 void adc_reset(void) {
     memset(&adc_state, 0, sizeof(adc_state_t));
+    adc_cancel();
 
     /* Default channel values: 0 for GPIO channels */
     for (int i = 0; i < ADC_NUM_CHANNELS; i++) {
@@ -82,6 +147,7 @@ static uint16_t adc_fifo_pop(void) {
     uint16_t val = adc_state.fifo[adc_state.fifo_rd];
     adc_state.fifo_rd = (adc_state.fifo_rd + 1) % ADC_FIFO_DEPTH;
     adc_state.fifo_count--;
+    adc_refresh_irq();
     return val;
 }
 
@@ -112,9 +178,10 @@ void adc_do_conversion(void) {
     uint32_t ainsel = (adc_state.cs & ADC_CS_AINSEL_MASK) >> ADC_CS_AINSEL_SHIFT;
     uint16_t result = 0;
 
-    if (ainsel < ADC_NUM_CHANNELS) {
+    if (ainsel < (timed ? ADC_NUM_CHANNELS_RP2040 : ADC_NUM_CHANNELS)) {
         result = adc_state.channel_values[ainsel] & 0x0FFF;
     }
+    adc_state.result = result;
 
     /* Push to FIFO if enabled */
     if (adc_state.fcs & ADC_FCS_EN) {
@@ -131,7 +198,9 @@ void adc_do_conversion(void) {
     uint32_t thresh = (adc_state.fcs & ADC_FCS_THRESH_MASK) >> ADC_FCS_THRESH_SHIFT;
     if (thresh == 0)
         thresh = (adc_state.fcs & ADC_FCS_THRESH_MASK_RP2350) >> ADC_FCS_THRESH_SHIFT_RP2350;
-    if (adc_state.fifo_count >= thresh && thresh > 0) {
+    if (timed) {
+        adc_refresh_irq();
+    } else if (adc_state.fifo_count >= thresh && thresh > 0) {
         adc_state.intr |= 1;  /* FIFO interrupt */
         if (adc_state.inte & 1)
             nvic_signal_rp2350_irq(IRQ_ADC_IRQ_FIFO);
@@ -150,10 +219,13 @@ uint32_t adc_read32(uint32_t addr) {
 
     switch (offset) {
         case 0x00: /* CS */
+            if (timed) return adc_state.cs |
+                (((adc_state.cs & ADC_CS_EN) && !converting) ? ADC_CS_READY : 0);
             /* Always report READY when not actively converting */
             return (adc_state.cs & ~ADC_CS_READY) | ADC_CS_READY;
 
         case 0x04: { /* RESULT */
+            if (timed) return adc_state.result;
             uint32_t ainsel = (adc_state.cs & ADC_CS_AINSEL_MASK)
                                >> ADC_CS_AINSEL_SHIFT;
             if (ainsel < ADC_NUM_CHANNELS) {
@@ -198,10 +270,10 @@ uint32_t adc_read32(uint32_t addr) {
             return adc_state.inte;
 
         case 0x1C: /* INTF */
-            return 0;
+            return timed ? adc_state.intf : 0;
 
         case 0x20: /* INTS */
-            return adc_state.intr & adc_state.inte;
+            return (adc_state.intr & adc_state.inte) | (timed ? adc_state.intf : 0);
 
         default:
             return 0;
@@ -231,8 +303,16 @@ void adc_write32(uint32_t addr, uint32_t val) {
             adc_state.cs = new_cs & (ADC_CS_EN | ADC_CS_TS_EN |
                                      ADC_CS_START_ONCE | ADC_CS_START_MANY |
                                      ADC_CS_AINSEL_MASK | ADC_CS_RROBIN_MASK);
-            /* START_ONCE: trigger one conversion, then auto-clear */
-            if (adc_state.cs & ADC_CS_START_ONCE) {
+            if (timed) {
+                adc_state.cs &= ~( (8u << ADC_CS_AINSEL_SHIFT) | (0x1e0u << ADC_CS_RROBIN_SHIFT));
+                if (!(adc_state.cs & ADC_CS_EN)) adc_cancel();
+                else if (!remaining && (adc_state.cs & (ADC_CS_START_MANY | ADC_CS_START_ONCE))) adc_begin();
+                else if (!converting && !(adc_state.cs & ADC_CS_START_MANY)) {
+                    adc_cancel();
+                    if (adc_state.cs & ADC_CS_START_ONCE) adc_begin();
+                }
+                adc_state.cs &= ~ADC_CS_START_ONCE;
+            } else if (adc_state.cs & ADC_CS_START_ONCE) {
                 adc_do_conversion();
                 adc_state.cs &= ~ADC_CS_START_ONCE;
             }
@@ -257,6 +337,7 @@ void adc_write32(uint32_t addr, uint32_t val) {
             /* UNDER and OVER are W1C */
             if (val & ADC_FCS_UNDER) adc_state.fifo_under = 0;
             if (val & ADC_FCS_OVER) adc_state.fifo_over = 0;
+            if (timed) adc_state.fcs &= 0x0f00000fu;
             break;
         }
 
@@ -267,6 +348,7 @@ void adc_write32(uint32_t addr, uint32_t val) {
                 case 2: adc_state.div |= val; break;
                 case 3: adc_state.div &= ~val; break;
             }
+            if (timed) adc_state.div &= 0xffffffu;
             break;
 
         case 0x18: /* INTE */
@@ -278,7 +360,19 @@ void adc_write32(uint32_t addr, uint32_t val) {
             }
             break;
 
+        case 0x1C: /* INTF */
+            if (timed) {
+                switch (alias) {
+                    case 0: adc_state.intf = val & 1u; break;
+                    case 1: adc_state.intf ^= val & 1u; break;
+                    case 2: adc_state.intf |= val & 1u; break;
+                    case 3: adc_state.intf &= ~(val & 1u); break;
+                }
+            }
+            break;
+
         default:
             break;
     }
+    adc_refresh_irq();
 }

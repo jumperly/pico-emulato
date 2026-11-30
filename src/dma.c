@@ -21,6 +21,7 @@
 #include "emulator.h"
 #include "nvic.h"
 #include "pio.h"
+#include "adc.h"
 
 dma_state_t dma_state;
 static int paced;
@@ -176,7 +177,7 @@ void dma_tick(void) {
         dma_channel_t *c = &dma_state.ch[ch];
         if (!(busy_channels & (1u << ch)) || !(c->ctrl & DMA_CTRL_EN)) continue;
         unsigned req = (c->ctrl >> DMA_CTRL_TREQ_SEL_SHIFT) & 63;
-        if (req != 63 && (req >= 16 || !pio_dreq(req))) continue;
+        if (!(req == 63 || (req < 16 && pio_dreq(req)) || (req == 36 && adc_dreq()))) continue;
         unsigned size = (c->ctrl >> DMA_CTRL_DATA_SIZE_SHIFT) & 3;
         unsigned step = 1u << (size > 2 ? 2 : size);
         uint32_t v = step == 1 ? mem_read8(c->read_addr) : step == 2 ? mem_read16(c->read_addr) : mem_read32(c->read_addr);
