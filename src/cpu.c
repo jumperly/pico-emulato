@@ -2299,6 +2299,17 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         return 0;
     }
 
+    /* The launch protocol begins with 0, 0, 1. Unexpected prefix words
+     * restart the handshake; do not jump to arbitrary mailbox contents. */
+    static const uint32_t prefix[3] = {0, 0, 1};
+    if (core1_bootrom.launch_count < 3 &&
+        val != prefix[core1_bootrom.launch_count]) {
+        core1_bootrom.launch_count = 0;
+        if (val != 0) {
+            fifo_try_push(CORE0, 0);
+            return 1;
+        }
+    }
     fifo_try_push(CORE0, val);
 
     if (core1_bootrom.launch_count < 6) {
@@ -2340,6 +2351,7 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
  * handshake, microseconds apart) never trip the gate. */
 void sio_bootrom_poll(void) {
     if (!core1_bootrom.waiting_for_launch) return;
+    if (core1_bootrom.launch_count != 0) return;
     if (fifo[CORE0].count != 0) return;
     uint64_t now = timer_state.time_us;
     if (now - bootrom_last_push_us < 1000) return;
