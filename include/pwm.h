@@ -18,7 +18,7 @@
 #define PWM_CH_CSR      0x00    /* Control and status */
 #define PWM_CH_DIV      0x04    /* Clock divider (8.4 fixed point) */
 #define PWM_CH_CTR      0x08    /* Counter */
-#define PWM_CH_CC       0x0C    /* Compare values (A high, B low) */
+#define PWM_CH_CC       0x0C    /* Compare values (A low, B high) */
 #define PWM_CH_TOP      0x10    /* Wrap value */
 
 /* Global PWM registers (RP2040 positions; RP2350 adds +0x50) */
@@ -50,7 +50,7 @@ typedef struct {
     uint32_t csr;   /* Control/status */
     uint32_t div;   /* Clock divider */
     uint32_t ctr;   /* Counter value */
-    uint32_t cc;    /* Compare A (high 16) | Compare B (low 16) */
+    uint32_t cc;    /* Compare B (high 16) | Compare A (low 16) */
     uint32_t top;   /* Wrap value */
 } pwm_slice_t;
 
@@ -69,6 +69,7 @@ extern pwm_state_t pwm_state;
 void pwm_init(void);
 uint32_t pwm_read32(uint32_t offset);
 void pwm_write32(uint32_t offset, uint32_t val);
+void pwm_tick(uint32_t cycles);
 int pwm_match(uint32_t addr);
 
 /* JS tap: frequency/duty readback for servo/LED/buzzer cells.

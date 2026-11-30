@@ -5,6 +5,15 @@
 #include "rp2350_rv/rp2350_memmap.h"
 
 pwm_state_t pwm_state;
+static uint32_t pwm_div_acc[PWM_NUM_SLICES];
+static uint8_t pwm_down[PWM_NUM_SLICES];
+
+static void pwm_changed(void) {
+#ifdef __EMSCRIPTEN__
+    extern void picoemu_bridge_pwm_changed(void);
+    picoemu_bridge_pwm_changed();
+#endif
+}
 
 /* Slice count follows the chip: 8 on RP2040 (globals at 0xA0 block),
  * 12 on RP2350 (globals at 0xF0 block). The two layouts overlap at
@@ -16,6 +25,8 @@ static inline int pwm_nslices(void) {
 
 void pwm_init(void) {
     memset(&pwm_state, 0, sizeof(pwm_state));
+    memset(pwm_div_acc, 0, sizeof(pwm_div_acc));
+    memset(pwm_down, 0, sizeof(pwm_down));
     /* Default TOP = 0xFFFF for all slices */
     for (int i = 0; i < PWM_NUM_SLICES; i++) {
         pwm_state.slice[i].top = 0xFFFF;
@@ -107,12 +118,13 @@ void pwm_write32(uint32_t offset, uint32_t val) {
             if (s->csr & PWM_CSR_EN) pwm_state.en |= (1u << (uint32_t)slice);
             else pwm_state.en &= ~(1u << (uint32_t)slice);
             break;
-        case PWM_CH_DIV: s->div = val & 0x0FFF; break;
-        case PWM_CH_CTR: s->ctr = val & 0xFFFF; break;
+        case PWM_CH_DIV: s->div = val & 0x0FFF; pwm_div_acc[slice] = 0; break;
+        case PWM_CH_CTR: s->ctr = val & 0xFFFF; pwm_down[slice] = 0; break;
         case PWM_CH_CC:  s->cc  = val; break;
         case PWM_CH_TOP: s->top = val & 0xFFFF; break;
         default: break;
         }
+        pwm_changed();
         return;
     }
 
@@ -167,6 +179,39 @@ void pwm_write32(uint32_t offset, uint32_t val) {
     if (((pwm_state.intr | pwm_state.intf) & pwm_state.inte) ||
         ((pwm_state.intr | pwm_state.intf1) & pwm_state.inte1))
         nvic_signal_rp2350_irq(IRQ_PWM_IRQ_WRAP);
+    pwm_changed();
+}
+
+/* Counter progression from shared system-clock cycles. Gated B input
+ * modes and hardware double-buffering of CC/TOP remain separate work. */
+void pwm_tick(uint32_t cycles) {
+    if (!pwm_state.en || !cycles) return;
+    for (int i = 0; i < pwm_nslices(); ++i) {
+        pwm_slice_t *s = &pwm_state.slice[i];
+        if (!(s->csr & PWM_CSR_EN) || ((s->csr >> 4) & 3u)) continue;
+        uint32_t div = s->div & 0xfffu;
+        if (div < 16) continue;
+        uint64_t acc = (uint64_t)pwm_div_acc[i] + (uint64_t)cycles * 16;
+        uint64_t ticks = acc / div;
+        pwm_div_acc[i] = acc % div;
+        if (!ticks) continue;
+        uint32_t top = s->top;
+        if ((s->csr & PWM_CSR_PH_CORRECT) && top) {
+            uint32_t period = top * 2;
+            uint32_t ctr = s->ctr > top ? top : s->ctr;
+            uint64_t phase = (pwm_down[i] ? period - ctr : ctr) + ticks;
+            if (phase >= period) pwm_state.intr |= 1u << i;
+            phase %= period;
+            pwm_down[i] = phase >= top;
+            s->ctr = pwm_down[i] ? period - phase : phase;
+        } else {
+            uint64_t next = (uint64_t)s->ctr + ticks;
+            if (next > top) pwm_state.intr |= 1u << i;
+            s->ctr = next % (top + 1u);
+        }
+    }
+    if ((pwm_state.intr | pwm_state.intf) & pwm_state.inte)
+        nvic_signal_rp2350_irq(IRQ_PWM_IRQ_WRAP);
 }
 
 /* JS tap: frequency/duty readback (see pwm.h). DIV is 8.4 fixed-point:
@@ -183,8 +228,8 @@ int picoemu_pwm_read(int slice, uint32_t *freq_hz, uint32_t *duty_a,
         freq = (sysclk * 16ull) / ((uint64_t)div_raw * (uint64_t)(top + 1u));
     }
     uint32_t denom = top + 1u;
-    uint32_t cca = (s->cc >> 16) & 0xFFFFu;
-    uint32_t ccb = s->cc & 0xFFFFu;
+    uint32_t cca = s->cc & 0xFFFFu;
+    uint32_t ccb = (s->cc >> 16) & 0xFFFFu;
     uint32_t da = denom ? (uint32_t)(((uint64_t)cca * 10000ull) / denom) : 0;
     uint32_t db = denom ? (uint32_t)(((uint64_t)ccb * 10000ull) / denom) : 0;
     if (da > 10000u) da = 10000u;

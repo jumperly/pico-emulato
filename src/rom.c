@@ -476,10 +476,14 @@ static int rom_intercept_double(int idx) {
 }
 
 static int rom_intercept_flash(uint32_t pc) {
+    /* RP2040 XIP is backed by the SC0915's 2 MiB NOR, not the
+     * maximum allocation reserved for RP2350. */
+    const uint32_t limit = membus_rp2350_mode ? FLASH_SIZE_MAX : FLASH_SIZE_2MB;
     if (pc == ROM_FLASH_RANGE_ERASE_ADDR) {
         uint32_t offs = cpu.r[0];
         uint32_t count = cpu.r[1];
-        if (offs < FLASH_SIZE_MAX && count <= FLASH_SIZE_MAX - offs) {
+        if (offs < limit && count <= limit - offs &&
+            !(offs & 4095u) && !(count & 4095u)) {
             pthread_mutex_lock(&fuse_flash_mutex);
             memset(&cpu.flash[offs], 0xFF, count);
             flash_persist_sync(offs, count);
@@ -492,10 +496,12 @@ static int rom_intercept_flash(uint32_t pc) {
         uint32_t offs = cpu.r[0];
         uint32_t src = cpu.r[1];
         uint32_t count = cpu.r[2];
-        if (offs < FLASH_SIZE_MAX && count <= FLASH_SIZE_MAX - offs) {
+        if (offs < limit && count <= limit - offs &&
+            !(offs & 255u) && !(count & 255u)) {
             pthread_mutex_lock(&fuse_flash_mutex);
             for (uint32_t i = 0; i < count; i++) {
-                cpu.flash[offs + i] = mem_read8(src + i);
+                /* NOR programming can only clear bits; erase restores ones. */
+                cpu.flash[offs + i] &= mem_read8(src + i);
             }
             flash_persist_sync(offs, count);
             pthread_mutex_unlock(&fuse_flash_mutex);

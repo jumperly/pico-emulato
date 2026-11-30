@@ -20,6 +20,7 @@
 #include "nvic.h"
 #include "rom.h"
 #include "rtc.h"
+#include "pwm.h"
 #include "corepool.h"
 #include "devtools.h"
 #include "rp2350_rv/rp2350_periph.h"
@@ -1358,6 +1359,7 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
         /* This is the emulated RP2040 master-clock timeline, not a tracing
          * counter. Keep it live even when IRQ latency profiling is off. */
         global_cycle_count += (uint64_t)cycles;
+        pwm_tick(cycles);
         uint32_t acc = timing_config.cycle_accumulator + cycles;
         uint32_t cpus = timing_config.cycles_per_us;
         if (acc >= cpus) {

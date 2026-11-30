@@ -58,6 +58,14 @@ static uint32_t picoemu_gpio_event_tail = 0;
 static uint32_t picoemu_gpio_event_overflows = 0;
 static double picoemu_gpio_last_event_cycle = 0;
 static int host_buses = 0, servicing_bus = 0;
+static unsigned host_next_core = 0;
+static int host_pwm_dirty = 1;
+void picoemu_bridge_pwm_changed(void) { if (host_buses) host_pwm_dirty = 1; }
+int picoemu_bridge_pwm_take_dirty(void) {
+    int dirty = host_pwm_dirty;
+    host_pwm_dirty = 0;
+    return dirty;
+}
 static uint32_t host_pad_out = 0, host_pad_oe = 0;
 
 static void picoemu_gpio_event_clear(void) {
@@ -157,6 +165,8 @@ void picoemu_bridge_deferred_buses(int enabled) {
     host_buses = enabled != 0;
     host_bus_count = host_bus_drops = 0;
     host_pad_out = host_pad_oe = 0;
+    host_next_core = 0;
+    host_pwm_dirty = 1;
 }
 int picoemu_bridge_dynamic_i2c(void) { return host_buses; }
 int picoemu_bridge_i2c_transaction(int bus, int address, int op, int value) {
@@ -451,6 +461,18 @@ void picoemu_reset(void) {
         cpu_reset_core(CORE0);
         cpu_reset_core(CORE1);
     }
+}
+
+/* Product reset releases peripheral state and FIFO/spinlocks as well as CPU
+ * registers. Flash is deliberately not reloaded; a cold reset clears SRAM
+ * deterministically. Legacy clients keep their existing reset ABI. */
+void picoemu_bridge_reset(int cold) {
+    if (cold) memset(cpu.ram, 0, RAM_SIZE);
+    reset_runtime_peripherals();
+    dual_core_init();
+    picoemu_reset();
+    host_next_core = 0;
+    host_pwm_dirty = 1;
 }
 
 void picoemu_set_clock(int freq_mhz) {
@@ -842,6 +864,7 @@ int picoemu_step(int n_instructions) {
             if (cpu_is_halted_core(0) &&
                 (ncores <= 1 || cpu_is_halted_core(1)))
                 break;
+            uint64_t before_cycles = global_cycle_count;
             /* WFI fast-forward (native dual_core_step mirror): when every
              * active core is asleep, jump guest time to the next timer
              * deadline instead of spinning. Skipped cycles count against
@@ -861,6 +884,7 @@ int picoemu_step(int n_instructions) {
                         (rp2350_periph_state_t *)membus_rp2350_periph);
                     if (t1 < chunk_us) chunk_us = t1;
                 }
+                if (host_buses && chunk_us > 1) chunk_us = 1;
                 if (chunk_us > 10000) chunk_us = 10000;
                 if (chunk_us == 0) chunk_us = 1;
                 uint32_t cpus = timing_config.cycles_per_us ?
@@ -896,13 +920,44 @@ int picoemu_step(int n_instructions) {
                 }
                 total += chunk_us * cpus;
                 global_cycle_count += (uint64_t)chunk_us * cpus;
+                pwm_tick(chunk_us * cpus);
+            } else if (host_buses) {
+                /* In the product the two cores must not execute a second
+                 * instruction across an outstanding circuit GPIO/bus edge.
+                 * Round-robin one runnable core per host step; shared time is
+                 * still advanced by the clock owner in timing_tick. */
+                unsigned c = host_next_core;
+                if (c >= (unsigned)ncores || cores[c].is_wfi || cpu_is_halted_core(c))
+                    c ^= 1u;
+                if (c < (unsigned)ncores && !cores[c].is_wfi && !cpu_is_halted_core(c)) {
+                    cpu_step_core(c);
+                    host_next_core = c ^ 1u;
+                }
+                total++;
             } else {
                 if (!cores[0].is_wfi && !cpu_is_halted_core(0)) cpu_step_core(0);
                 total++;
                 if (!host_bus_count && ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi)
                     cpu_step_core(1);
             }
-            pio_step();
+            if (host_buses) {
+                /* PIO follows the shared system clock, not the number of
+                 * runnable CPU cores. At most an instruction's worth of
+                 * cycles elapses before returning to the circuit. */
+                uint64_t cycles = global_cycle_count - before_cycles;
+                if (pio_state[0].ctrl || pio_state[1].ctrl) {
+                    for (uint64_t c = 0; c < cycles; ++c) pio_step();
+                } else {
+                    /* A disabled SM still accepts a forced instruction. */
+                    for (int b = 0; b < 2; ++b)
+                        for (int s = 0; s < PIO_NUM_SM; ++s)
+                            if (pio_state[b].sm[s].exec_pending) {
+                                pio_step();
+                                b = 2;
+                                break;
+                            }
+                }
+            } else pio_step();
             usb_step();
             uart_tick();
             if ((total & 0x3FF) == 0) {
@@ -932,7 +987,7 @@ int picoemu_step(int n_instructions) {
                 if (wasm_emmc_on) emmc_flush(&wasm_emmc);
             }
             if (watchdog_reboot_pending) picoemu_watchdog_reboot();
-            if (host_bus_count || total >= n_instructions)
+            if (host_bus_count || (host_buses && (picoemu_gpio_events_pending() || host_pwm_dirty)) || total >= n_instructions)
                 break;
         }
         feed_uart_rx();

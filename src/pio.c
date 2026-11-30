@@ -535,9 +535,9 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
 
         switch (dest) {
         case 0: write_pins(sm_set_base(s), sm_set_count(s), data); break;    /* PINS */
-        case 1: write_pindirs(sm_set_base(s), sm_set_count(s), data); break; /* PINDIRS */
-        case 5: s->x = data; break;
-        case 6: s->y = data; break;
+        case 1: s->x = data; break;
+        case 2: s->y = data; break;
+        case 4: write_pindirs(sm_set_base(s), sm_set_count(s), data); break; /* PINDIRS */
         default: break;
         }
         break;
@@ -557,15 +557,18 @@ void pio_step(void) {
     for (int b = 0; b < PIO_NUM_BLOCKS; b++) {
         pio_block_t *p = &pio_state[b];
         for (int sm = 0; sm < PIO_NUM_SM; sm++) {
-            if (!(p->ctrl & (1u << sm))) continue;  /* SM not enabled */
             pio_sm_t *s = &p->sm[sm];
 
             /* Check for forced execution (SM_INSTR write) — bypasses clock divider */
             if (s->exec_pending) {
                 s->exec_pending = 0;
+                uint8_t pc = s->pc;
                 pio_sm_exec(b, sm, s->instr & 0xFFFF);
+                /* Forced SET does not fetch/advance the program counter. */
+                if ((s->instr >> 13) == PIO_OP_SET) s->pc = pc;
                 continue;
             }
+            if (!(p->ctrl & (1u << sm))) continue;  /* SM not enabled */
 
             /* Clock division: CLKDIV register is INT[31:16].FRAC[15:8] */
             uint16_t clk_int = (s->clkdiv >> 16) & 0xFFFF;
