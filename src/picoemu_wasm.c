@@ -40,6 +40,154 @@
 #include "rp2350_rv/picobin.h"
 #include "rp2350_arm/m33_cpu.h"
 
+/* Jumperly: deterministic browser-worker host bridge. No threads, Node or
+ * network services are required; all host callbacks are synchronous. */
+extern uint64_t global_cycle_count;
+
+/* GPIO events carry the level and output-enable *after* each guest write.
+ * One event can be timestamped at the instruction's start cycle; the
+ * emulator's timing_tick increments the master timeline after execution. */
+#define PICOEMU_GPIO_EVENT_CAP 8192u
+typedef struct {
+    uint32_t token;
+    double cycle;
+} picoemu_gpio_event_t;
+static picoemu_gpio_event_t picoemu_gpio_events[PICOEMU_GPIO_EVENT_CAP];
+static uint32_t picoemu_gpio_event_head = 0;
+static uint32_t picoemu_gpio_event_tail = 0;
+static uint32_t picoemu_gpio_event_overflows = 0;
+static double picoemu_gpio_last_event_cycle = 0;
+
+static void picoemu_gpio_event_clear(void) {
+    picoemu_gpio_event_head = picoemu_gpio_event_tail = 0;
+    picoemu_gpio_event_overflows = 0;
+    picoemu_gpio_last_event_cycle = 0;
+}
+
+void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
+                                 uint32_t new_out, uint32_t new_oe) {
+    uint32_t changed = (old_out ^ new_out) | (old_oe ^ new_oe);
+    while (changed) {
+        uint32_t pin = (uint32_t)__builtin_ctz(changed);
+        uint32_t next = (picoemu_gpio_event_head + 1u) % PICOEMU_GPIO_EVENT_CAP;
+        changed &= changed - 1u;
+        if (next == picoemu_gpio_event_tail) {
+            picoemu_gpio_event_overflows++;
+            continue;
+        }
+        uint32_t bit = 1u << pin;
+        picoemu_gpio_events[picoemu_gpio_event_head].token =
+            pin | ((new_out & bit) ? 32u : 0u) | ((new_oe & bit) ? 64u : 0u);
+        picoemu_gpio_events[picoemu_gpio_event_head].cycle = (double)global_cycle_count;
+        picoemu_gpio_event_head = next;
+    }
+}
+
+int picoemu_gpio_events_pending(void) {
+    return (int)((picoemu_gpio_event_head + PICOEMU_GPIO_EVENT_CAP -
+                  picoemu_gpio_event_tail) % PICOEMU_GPIO_EVENT_CAP);
+}
+
+int picoemu_gpio_event_pop(void) {
+    if (picoemu_gpio_event_head == picoemu_gpio_event_tail) return -1;
+    picoemu_gpio_event_t event = picoemu_gpio_events[picoemu_gpio_event_tail];
+    picoemu_gpio_event_tail = (picoemu_gpio_event_tail + 1u) % PICOEMU_GPIO_EVENT_CAP;
+    picoemu_gpio_last_event_cycle = event.cycle;
+    return (int)event.token;
+}
+
+double picoemu_gpio_event_cycle(void) { return picoemu_gpio_last_event_cycle; }
+uint32_t picoemu_gpio_event_drops(void) { return picoemu_gpio_event_overflows; }
+
+/* JS callback signatures (all synchronous within the same DedicatedWorker):
+ * i2c(bus, addr, op, value, cycle) where 0=START, 1=WRITE,
+ * 2=READ, 3=STOP. WRITE returns 0 ACK / nonzero NACK;
+ * READ returns 0..255. SPI returns MISO byte for each MOSI byte. */
+EM_JS(int, picoemu_js_i2c, (int bus, int addr, int op, int value, double cycles), {
+    var fn = Module['picoemuI2cCallback'];
+    if (typeof fn !== 'function') return op === 2 ? 255 : (op === 1 ? 1 : 0);
+    return fn(bus, addr, op, value, cycles) | 0;
+});
+
+EM_JS(int, picoemu_js_spi, (int bus, int mosi, double cycles), {
+    var fn = Module['picoemuSpiCallback'];
+    if (typeof fn !== 'function') return 255;
+    return fn(bus, mosi, cycles) & 255;
+});
+
+typedef struct { uint8_t bus; uint8_t addr; } picoemu_host_i2c_ctx_t;
+static picoemu_host_i2c_ctx_t picoemu_host_i2c_contexts[2][I2C_MAX_DEVICES];
+static unsigned int picoemu_host_i2c_counts[2] = {0, 0};
+static int picoemu_host_i2c_write(void *ctx, uint8_t data) {
+    picoemu_host_i2c_ctx_t *c = (picoemu_host_i2c_ctx_t *)ctx;
+    return picoemu_js_i2c(c->bus, c->addr, 1, data, (double)global_cycle_count);
+}
+static uint8_t picoemu_host_i2c_read(void *ctx) {
+    picoemu_host_i2c_ctx_t *c = (picoemu_host_i2c_ctx_t *)ctx;
+    return (uint8_t)picoemu_js_i2c(c->bus, c->addr, 2, 0,
+                                   (double)global_cycle_count);
+}
+static void picoemu_host_i2c_start(void *ctx) {
+    picoemu_host_i2c_ctx_t *c = (picoemu_host_i2c_ctx_t *)ctx;
+    (void)picoemu_js_i2c(c->bus, c->addr, 0, 0, (double)global_cycle_count);
+}
+static void picoemu_host_i2c_stop(void *ctx) {
+    picoemu_host_i2c_ctx_t *c = (picoemu_host_i2c_ctx_t *)ctx;
+    (void)picoemu_js_i2c(c->bus, c->addr, 3, 0, (double)global_cycle_count);
+}
+
+/* Register a known 7-bit address; uses upstream's I2C device registry,
+ * avoiding phantom ACKs for unconnected circuit components. */
+int picoemu_bridge_i2c_attach(int bus, int address) {
+    if (bus < 0 || bus > 1 || address < 0 || address > 0x7f) return 0;
+    for (unsigned int i = 0; i < picoemu_host_i2c_counts[bus]; ++i)
+        if (picoemu_host_i2c_contexts[bus][i].addr == address) return 1;
+    unsigned int n = picoemu_host_i2c_counts[bus];
+    if (n >= I2C_MAX_DEVICES) return 0;
+    picoemu_host_i2c_ctx_t *ctx = &picoemu_host_i2c_contexts[bus][n];
+    ctx->bus = (uint8_t)bus;
+    ctx->addr = (uint8_t)address;
+    if (i2c_attach_device(bus, (uint8_t)address,
+                          picoemu_host_i2c_write, picoemu_host_i2c_read,
+                          picoemu_host_i2c_start, picoemu_host_i2c_stop, ctx) != 0)
+        return 0;
+    picoemu_host_i2c_counts[bus]++;
+    return 1;
+}
+
+/* Circuit topology can be replaced while the simulation is stopped. */
+void picoemu_bridge_i2c_clear(void) {
+    i2c_detach_all_devices();
+    picoemu_host_i2c_counts[0] = picoemu_host_i2c_counts[1] = 0;
+}
+
+static void picoemu_bridge_i2c_restore_after_watchdog(void) {
+    for (int bus = 0; bus < 2; ++bus)
+        for (unsigned int i = 0; i < picoemu_host_i2c_counts[bus]; ++i) {
+            picoemu_host_i2c_ctx_t *ctx = &picoemu_host_i2c_contexts[bus][i];
+            i2c_attach_device(bus, ctx->addr,
+                              picoemu_host_i2c_write, picoemu_host_i2c_read,
+                              picoemu_host_i2c_start, picoemu_host_i2c_stop, ctx);
+        }
+}
+
+static uint8_t picoemu_host_spi_transfer(void *ctx, uint8_t mosi) {
+    int bus = (int)(intptr_t)ctx - 1;
+    return (uint8_t)picoemu_js_spi(bus, mosi, (double)global_cycle_count);
+}
+int picoemu_bridge_spi_attach(int bus) {
+    if (bus < 0 || bus > 1) return 0;
+    spi_attach_device(bus, picoemu_host_spi_transfer, NULL,
+                      (void *)(intptr_t)(bus + 1));
+    return 1;
+}
+
+int picoemu_bridge_spi_detach(int bus) {
+    if (bus < 0 || bus > 1) return 0;
+    spi_attach_device(bus, NULL, NULL, NULL);
+    return 1;
+}
+
 /* Cooperative corepool + net shims implemented in wasm_net.c */
 extern int wasm_corepool_num_cores(void);
 extern void wasm_corepool_set_num_cores(int n);
@@ -126,6 +274,9 @@ int __attribute__((used)) putchar(int c) {
 }
 
 int picoemu_init(int arch) {
+    global_cycle_count = 0;
+    picoemu_gpio_event_clear();
+    picoemu_host_i2c_counts[0] = picoemu_host_i2c_counts[1] = 0;
     current_arch = arch;
     cpu_init();
     memset(cpu.flash, 0xFF, FLASH_SIZE_MAX);
@@ -200,6 +351,9 @@ int picoemu_load_elf(const uint8_t *data, int len) {
 }
 
 void picoemu_reset(void) {
+    global_cycle_count = 0;
+    timing_config.cycle_accumulator = 0;
+    picoemu_gpio_event_clear();
     /* Observation rings are synchronous state: a reset clears pending
      * events without detaching devices (cross-cutting lockstep rule). */
     jsmirror_reset();
@@ -364,10 +518,34 @@ void picoemu_set_gpio(int pin, int val) {
     gpio_set_pin((uint8_t)pin, (uint8_t)val);
 }
 
+void picoemu_set_gpio_input(int pin, int val) {
+    if (pin >= 0 && pin < 30) gpio_set_input_pin((uint8_t)pin, val ? 1u : 0u);
+}
+
 uint32_t picoemu_mem_read32(uint32_t addr) {
     if (current_arch == ARCH_RV32)
         return rv_mem_read32(&rv_bus, addr);
     return mem_read32(addr);
+}
+
+/* Additive host probes. The TS adapter can keep using the existing 32-bit
+ * exports; the narrow forms expose real ARM LDRB/LDRH/STRB/STRH decode for
+ * firmware regression tests and 8/16-bit device-register adapters. */
+uint32_t picoemu_mem_read16(uint32_t addr) {
+    if (current_arch == ARCH_RV32) return rv_mem_read16(&rv_bus, addr);
+    return mem_read16(addr);
+}
+uint32_t picoemu_mem_read8(uint32_t addr) {
+    if (current_arch == ARCH_RV32) return rv_mem_read8(&rv_bus, addr);
+    return mem_read8(addr);
+}
+void picoemu_mem_write16(uint32_t addr, uint32_t val) {
+    if (current_arch == ARCH_RV32) rv_mem_write16(&rv_bus, addr, (uint16_t)val);
+    else mem_write16(addr, (uint16_t)val);
+}
+void picoemu_mem_write8(uint32_t addr, uint32_t val) {
+    if (current_arch == ARCH_RV32) rv_mem_write8(&rv_bus, addr, (uint8_t)val);
+    else mem_write8(addr, (uint8_t)val);
 }
 
 void picoemu_mem_write32(uint32_t addr, uint32_t val) {
@@ -383,6 +561,7 @@ static void picoemu_watchdog_reboot(void) {
     watchdog_reboot_pending = 0;
     clocks_state.wdog_ctrl &= ~(1u << 31);
     reset_runtime_peripherals();
+    picoemu_bridge_i2c_restore_after_watchdog();
     w5500_board_reattach();  /* spi_init cleared slots; board keeps state */
     w6300_board_reattach();
     dual_core_init();
@@ -576,7 +755,8 @@ int picoemu_step(int n_instructions) {
                 }
                 if (stop) break;
             }
-            if (cpu_is_halted_core(0))
+            if (cpu_is_halted_core(0) &&
+                (ncores <= 1 || cpu_is_halted_core(1)))
                 break;
             /* WFI fast-forward (native dual_core_step mirror): when every
              * active core is asleep, jump guest time to the next timer
@@ -631,8 +811,9 @@ int picoemu_step(int n_instructions) {
                     cores[0].is_wfi = 0;
                 }
                 total += chunk_us * cpus;
+                global_cycle_count += (uint64_t)chunk_us * cpus;
             } else {
-                if (!cores[0].is_wfi) cpu_step_core(0);
+                if (!cores[0].is_wfi && !cpu_is_halted_core(0)) cpu_step_core(0);
                 total++;
                 if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi)
                     cpu_step_core(1);
@@ -679,6 +860,12 @@ int picoemu_is_halted(void) {
     if (current_arch == ARCH_RV32)
         return rv_cpu_is_halted(&rv_cores[0]);
     return cpu_is_halted_core(0);
+}
+
+int picoemu_core_halted(int core) {
+    if (core < 0 || core > 1) return 1;
+    if (current_arch == ARCH_RV32) return rv_cpu_is_halted(&rv_cores[core]);
+    return cpu_is_halted_core(core);
 }
 
 void picoemu_get_core_state(int core, uint32_t *pc, uint32_t *sp) {

@@ -1355,6 +1355,9 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
     }
 
     if (advance_shared_time) {
+        /* This is the emulated RP2040 master-clock timeline, not a tracing
+         * counter. Keep it live even when IRQ latency profiling is off. */
+        global_cycle_count += (uint64_t)cycles;
         uint32_t acc = timing_config.cycle_accumulator + cycles;
         uint32_t cpus = timing_config.cycles_per_us;
         if (acc >= cpus) {
@@ -1607,8 +1610,7 @@ pc_valid:
     if (__builtin_expect(profile_enabled, 0))   profile_record(pc, cycles);
     if (__builtin_expect(stack_check_enabled, 0))
         stack_check_record(get_active_core(), cpu.r[13]);
-    if (__builtin_expect(irq_latency_enabled, 0))
-        global_cycle_count += cycles;
+    /* Global cycles are updated by timing_tick() for the clock owner. */
 }
 
 /* ========================================================================

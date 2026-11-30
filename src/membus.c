@@ -1143,6 +1143,14 @@ static uint32_t sio_read32(uint32_t offset) {
     }
 }
 
+/* Bramble 6cfac64: SIO regs in the first 0x100 bytes support sub-word
+ * accesses. Spinlocks at 0x100..0x17c remain 32-bit only. In this fork,
+ * gpio_bus_match claims SIO, so the 8/16-bit handlers must check this
+ * region *before* the GPIO route. */
+static inline int sio_subword_match(uint32_t addr) {
+    return addr >= SIO_BASE && addr < SIO_BASE + 0x100u;
+}
+
 /* ========================================================================
  * Single-Core Memory Access Functions
  * ======================================================================== */
@@ -1602,6 +1610,17 @@ void mem_write16(uint32_t addr, uint16_t val) {
         return;
     }
 
+    /* SIO byte-addressable registers; preserve all other bits in the word. */
+    if (sio_subword_match(addr)) {
+        uint32_t off = addr - SIO_BASE;
+        uint32_t base = off & ~3u;
+        uint32_t shift = (off & 2u) * 8u;
+        uint32_t mask = 0xFFFFu << shift;
+        uint32_t before = sio_read32(base);
+        sio_write32(base, (before & ~mask) | (((uint32_t)val << shift) & mask));
+        return;
+    }
+
     /* GPIO (H7: read-modify-write for subword, don't clobber) */
     if (gpio_bus_match(addr)) {
         uint32_t a32 = addr & ~0x3u;
@@ -1727,6 +1746,17 @@ void mem_write8(uint32_t addr, uint8_t val) {
         uint32_t mask = 0xFF << (offset * 8);
         uint32_t new_val = (current & ~mask) | ((uint32_t)val << (offset * 8));
         nvic_write_register(addr32, new_val);
+        return;
+    }
+
+    /* SIO byte-addressable registers, before gpio_bus_match. */
+    if (sio_subword_match(addr)) {
+        uint32_t off = addr - SIO_BASE;
+        uint32_t base = off & ~3u;
+        uint32_t shift = (off & 3u) * 8u;
+        uint32_t mask = 0xFFu << shift;
+        uint32_t before = sio_read32(base);
+        sio_write32(base, (before & ~mask) | (((uint32_t)val << shift) & mask));
         return;
     }
 
@@ -2104,6 +2134,13 @@ uint16_t mem_read16(uint32_t addr) {
         return (uint16_t)((val32 >> (offset * 8)) & 0xFFFF);
     }
 
+    /* Bramble 6cfac64: SIO 16-bit reads through the core-local decoder. */
+    if (sio_subword_match(addr)) {
+        uint32_t off = addr - SIO_BASE;
+        uint32_t v = sio_read32(off & ~3u);
+        return (uint16_t)((v >> ((off & 2u) * 8u)) & 0xFFFFu);
+    }
+
     /* GPIO (H8: respect halfword offset; use full addr&3 shift so odd
      * halves read right — word-align-and-shift drops bit0 like
      * mem_read16_dual did before its fix). */
@@ -2148,8 +2185,11 @@ uint16_t mem_read16(uint32_t addr) {
         }
     }
 
-    /* No 16-bit peripheral emulation yet. */
-    return 0;
+    /* Bramble 8a3a9c2: known 32-bit bus devices are also readable with
+     * LDRH. Do not blanket-convert subword *writes* into register RMW: FIFO
+     * DATA and W1C registers are not side-effect-free on read. */
+    uint32_t word = mem_read32(addr & ~3u);
+    return (uint16_t)((word >> ((addr & 2u) * 8u)) & 0xFFFFu);
 }
 
 uint8_t mem_read8(uint32_t addr) {
@@ -2184,6 +2224,13 @@ uint8_t mem_read8(uint32_t addr) {
         uint32_t val32 = nvic_read_register(addr32);
         uint8_t offset = addr & 0x3;
         return (uint8_t)((val32 >> (offset * 8)) & 0xFF);
+    }
+
+    /* Bramble 6cfac64: SIO 8-bit reads through the core-local decoder. */
+    if (sio_subword_match(addr)) {
+        uint32_t off = addr - SIO_BASE;
+        uint32_t v = sio_read32(off & ~3u);
+        return (uint8_t)((v >> ((off & 3u) * 8u)) & 0xFFu);
     }
 
     /* GPIO */
@@ -2227,7 +2274,11 @@ uint8_t mem_read8(uint32_t addr) {
         }
     }
 
-    return 0xFF;  /* Unmapped reads return 0xFF */
+    /* Bramble 8a3a9c2: 8-bit reads of clocks/timer/SYSCFG/TBMAN etc.
+     * must not report 0xff merely because only the 32-bit route decodes
+     * their addresses. A single aligned read preserves FIFO pop counts. */
+    uint32_t word = mem_read32(addr & ~3u);
+    return (uint8_t)((word >> ((addr & 3u) * 8u)) & 0xFFu);
 }
 
 /* ========================================================================

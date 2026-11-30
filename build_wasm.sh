@@ -56,6 +56,7 @@ EXPORTS='[
   "_picoemu_uart_active","_picoemu_usb_active",
   "_picoemu_get_gpio","_picoemu_get_gpio_raw","_picoemu_get_gpio_out","_picoemu_get_gpio_oe","_picoemu_set_gpio",
   "_picoemu_mem_read32","_picoemu_mem_write32",
+  "_picoemu_mem_read16","_picoemu_mem_write16","_picoemu_mem_read8","_picoemu_mem_write8",
   "_picoemu_is_halted","_picoemu_get_core_state",
   "_picoemu_usb_state32",
   "_picoemu_get_flash_ptr","_picoemu_get_sram_ptr",
@@ -68,6 +69,10 @@ EXPORTS='[
   "_picoemu_spimirror_pending","_picoemu_spimirror_drops","_picoemu_spimirror_pop",
   "_picoemu_spimirror_inject",
   "_picoemu_adc_set","_picoemu_adc_get","_picoemu_pwm_read","_picoemu_cycle_count",
+  "_picoemu_set_gpio_input","_picoemu_core_halted",
+  "_picoemu_gpio_events_pending","_picoemu_gpio_event_pop",
+  "_picoemu_gpio_event_cycle","_picoemu_gpio_event_drops",
+  "_picoemu_bridge_i2c_attach","_picoemu_bridge_i2c_clear","_picoemu_bridge_spi_attach","_picoemu_bridge_spi_detach",
   "_picoemu_pio_tx_push","_picoemu_pio_rx_pop","_picoemu_pio_state",
   "_picoemu_eth_pop_tx","_picoemu_eth_set_uplink","_picoemu_wifi_enable","_picoemu_board_eth",
   "_picoemu_bt_hci_enable","_picoemu_bt_hci_pop_tx","_picoemu_bt_hci_push_rx",
@@ -117,7 +122,7 @@ emcc \
   -s MAXIMUM_MEMORY=268435456 \
   -s STACK_SIZE=1048576 \
   -s NO_EXIT_RUNTIME=1 \
-  -s ENVIRONMENT='web,node' \
+  -s ENVIRONMENT='worker' \
   -s EXPORT_ES6=1 \
   -o web/picoemu.wasm.js
 

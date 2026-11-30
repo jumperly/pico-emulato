@@ -8,6 +8,18 @@
 #include "i2c.h"
 #include "i2c_bitbang.h"
 
+#ifdef __EMSCRIPTEN__
+/* A host-side ring captures every SIO/PIO output or output-enable edge in
+ * emulated-cycle order. Input stimulus is deliberately not emitted. */
+extern void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
+                                         uint32_t new_out, uint32_t new_oe);
+#define PICOEMU_BRIDGE_GPIO(old_out, old_oe) \
+    picoemu_bridge_gpio_changed((old_out), (old_oe), \
+                                gpio_state.gpio_out, gpio_state.gpio_oe)
+#else
+#define PICOEMU_BRIDGE_GPIO(old_out, old_oe) ((void)0)
+#endif
+
 /* pico-eth (W5500-EVB-Pico) GPIO hook. w5500.c is always linked into
  * every target (native, tests, WASM), so declare the real functions
  * directly — no weak fallback (which would shadow the board when the
@@ -360,6 +372,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
     /* SIO GPIO registers (fast access with atomic operations) */
     if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
         uint32_t old_pins = gpio_effective_pins();
+        uint32_t old_out = gpio_state.gpio_out;
         uint32_t old_oe = gpio_state.gpio_oe;
         uint32_t old_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
                           (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
@@ -511,6 +524,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             w6300_board_gpio_write(16, (eff >> 16) & 1u);
             w6300_board_gpio_write(22, (eff >> 22) & 1u);
         }
+        PICOEMU_BRIDGE_GPIO(old_out, old_oe);
         return;
     }
 
@@ -677,6 +691,8 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
     if (pin >= NUM_GPIO_PINS) return;
     if (pin < 32) {
         uint32_t old_pins = gpio_effective_pins();
+        uint32_t old_out = gpio_state.gpio_out;
+        uint32_t old_oe = gpio_state.gpio_oe;
         uint32_t mask = 1u << (uint32_t)pin;
         if (value) {
             gpio_state.gpio_out |= mask;
@@ -684,6 +700,7 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
             gpio_state.gpio_out &= ~mask;
         }
         gpio_detect_events(old_pins, gpio_effective_pins());
+        PICOEMU_BRIDGE_GPIO(old_out, old_oe);
         /* pico-eth CSn/RSTn watch (PIO writes land here). */
         if ((pin == 17 || pin == 20) && w5500_board_enabled()) {
             uint32_t eff = gpio_effective_pins();
@@ -789,6 +806,8 @@ void gpio_set_input_pin(uint8_t pin, uint8_t value) {
 void gpio_set_direction(uint8_t pin, uint8_t output) {
     if (pin >= NUM_GPIO_PINS) return;
     if (pin < 32) {
+        uint32_t old_out = gpio_state.gpio_out;
+        uint32_t old_oe = gpio_state.gpio_oe;
         uint32_t mask = 1u << (uint32_t)pin;
         if (output) {
             gpio_state.gpio_oe |= mask;
@@ -796,6 +815,7 @@ void gpio_set_direction(uint8_t pin, uint8_t output) {
         } else {
             gpio_state.gpio_oe &= ~mask;
         }
+        PICOEMU_BRIDGE_GPIO(old_out, old_oe);
     } else {
         uint32_t mask = 1u << ((uint32_t)pin - 32u);
         if (output) {

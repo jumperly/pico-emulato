@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "emulator.h"
 #include "devtools.h"
+#include "rp2350_rv/rp2350_memmap.h"
 #include "nvic.h"
 
 /* ========================================================================
@@ -415,7 +416,9 @@ static uint32_t syscfg_regs[SYSCFG_SIZE / 4];
 
 int syscfg_match(uint32_t addr) {
     uint32_t base = addr & ~0x3000u;
-    return (base >= SYSCFG_BASE && base < SYSCFG_BASE + SYSCFG_SIZE);
+    /* Bramble 77f2083: 0x40004000 on RP2040; 0x40008000 on RP2350. */
+    uint32_t chip_base = membus_rp2350_mode ? RP2350_SYSCFG_BASE : SYSCFG_BASE;
+    return base >= chip_base && base < chip_base + SYSCFG_SIZE;
 }
 
 uint32_t syscfg_read(uint32_t offset) {
@@ -448,7 +451,9 @@ void syscfg_write(uint32_t offset, uint32_t val) {
 
 int tbman_match(uint32_t addr) {
     uint32_t base = addr & ~0x3000u;
-    return (base >= TBMAN_BASE && base < TBMAN_BASE + TBMAN_SIZE);
+    /* Bramble 77f2083: RP2350 PLATFORM must answer at 0x40160000. */
+    uint32_t chip_base = membus_rp2350_mode ? RP2350_TBMAN_BASE : TBMAN_BASE;
+    return base >= chip_base && base < chip_base + TBMAN_SIZE;
 }
 
 uint32_t tbman_read(uint32_t offset) {

@@ -15,6 +15,7 @@
 #include "nvic.h"
 
 i2c_state_t i2c_state[2];
+static uint8_t transaction_active[2] = {0, 0};
 
 static void i2c_reset_instance(i2c_state_t *c) {
     /* Save device registrations across reset */
@@ -40,6 +41,7 @@ static void i2c_reset_instance(i2c_state_t *c) {
 
 void i2c_init(void) {
     for (int i = 0; i < 2; i++) {
+        transaction_active[i] = 0;
         i2c_state[i].device_count = 0;
         i2c_reset_instance(&i2c_state[i]);
     }
@@ -213,14 +215,19 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
          * to tell live addresses from empty ones; previously every
          * address silently "succeeded" and TX_ABRT_SOURCE hard-read 0. */
         if (!dev) {
+            transaction_active[i2c_num] = 0;
             c->tx_abrt_source |= I2C_TX_ABRT_7B_ADDR_NOACK;
             c->raw_intr_stat |= I2C_INT_TX_ABRT | I2C_INT_STOP_DET;
             c->rx_head = c->rx_tail = c->rx_count = 0;
             break;
         }
 
-        if (val & I2C_DATA_CMD_RESTART) {
+        /* First DATA_CMD after enable is a START, not only explicit
+         * repeated-START. Host bridges need this to issue device.onStart
+         * before the first write or read byte. */
+        if (!transaction_active[i2c_num] || (val & I2C_DATA_CMD_RESTART)) {
             if (dev && dev->start_fn) dev->start_fn(dev->ctx);
+            transaction_active[i2c_num] = 1;
         }
 
         if (val & I2C_DATA_CMD_READ) {
@@ -239,12 +246,17 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
                     c->tx_abrt_source |= I2C_TX_ABRT_TXDATA_NOACK;
                     c->raw_intr_stat |= I2C_INT_TX_ABRT | I2C_INT_STOP_DET;
                     c->rx_head = c->rx_tail = c->rx_count = 0;
+                    /* Hardware abort ends the transaction. Inform the host
+                     * callback even when the guest omitted a STOP bit. */
+                    transaction_active[i2c_num] = 0;
+                    if (dev->stop_fn) dev->stop_fn(dev->ctx);
                     break;
                 }
             }
         }
 
         if (val & I2C_DATA_CMD_STOP) {
+            transaction_active[i2c_num] = 0;
             c->raw_intr_stat |= I2C_INT_STOP_DET;
             if (dev && dev->stop_fn) dev->stop_fn(dev->ctx);
         }
@@ -260,7 +272,10 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
     case I2C_TX_TL:         c->tx_tl = val & 0xFF; break;
     case I2C_CLR_INTR:      c->raw_intr_stat = 0; break;
     case I2C_CLR_TX_ABRT:   c->raw_intr_stat &= ~I2C_INT_TX_ABRT; c->tx_abrt_source = 0; break;
-    case I2C_ENABLE:        c->enable = val & 0x03; break;
+    case I2C_ENABLE:
+        c->enable = val & 0x03;
+        if (!(val & 1u)) transaction_active[i2c_num] = 0;
+        break;
     case I2C_SDA_HOLD:      c->sda_hold = val & 0xFFFF; break;
     case I2C_DMA_CR:        c->dma_cr = val & 0x03; break;
     case I2C_DMA_TDLR:      c->dma_tdlr = val & 0x1F; break;
