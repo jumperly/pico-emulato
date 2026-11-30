@@ -233,9 +233,10 @@ static int wasm_vnet_on = 0;
 
 /* UART TX buffer: firmware → browser */
 #define UART_TX_BUF_SIZE 4096
-static uint8_t uart_tx_buf[UART_TX_BUF_SIZE];
+static uint16_t uart_tx_buf[UART_TX_BUF_SIZE];
 static int uart_tx_head = 0;
 static int uart_tx_tail = 0;
+static uint32_t serial_drops = 0;
 
 /* UART RX buffer: browser → firmware */
 static uint8_t uart_rx_buf[256];
@@ -263,13 +264,16 @@ static void reset_runtime_peripherals(void) {
 }
 
 /* Override putchar to capture UART TX output from emulator */
-int __attribute__((used)) putchar(int c) {
-    uint8_t ch = (uint8_t)c;
+void picoemu_bridge_serial_tx(int port, int c) {
     int next = (uart_tx_head + 1) % UART_TX_BUF_SIZE;
     if (next != uart_tx_tail) {
-        uart_tx_buf[uart_tx_head] = ch;
+        uart_tx_buf[uart_tx_head] = (uint16_t)((port << 8) | (uint8_t)c);
         uart_tx_head = next;
-    }
+    } else serial_drops++;
+}
+
+int __attribute__((used)) putchar(int c) {
+    picoemu_bridge_serial_tx(0, c);
     return c;
 }
 
@@ -325,6 +329,7 @@ int picoemu_init(int arch) {
 
     uart_tx_head = 0;
     uart_tx_tail = 0;
+    serial_drops = 0;
     uart_rx_head = 0;
     uart_rx_tail = 0;
 
@@ -352,6 +357,8 @@ int picoemu_load_elf(const uint8_t *data, int len) {
 
 void picoemu_reset(void) {
     global_cycle_count = 0;
+    uart_tx_head = uart_tx_tail = 0;
+    serial_drops = 0;
     timing_config.cycle_accumulator = 0;
     picoemu_gpio_event_clear();
     /* Observation rings are synchronous state: a reset clears pending
@@ -388,7 +395,7 @@ void picoemu_set_clock(int freq_mhz) {
 }
 
 /* Read one byte from UART TX buffer (firmware output). Returns -1 if empty. */
-int picoemu_read_uart(void) {
+int picoemu_serial_pop(void) {
     if (uart_tx_tail != uart_tx_head) {
         int ch = uart_tx_buf[uart_tx_tail];
         uart_tx_tail = (uart_tx_tail + 1) % UART_TX_BUF_SIZE;
@@ -397,11 +404,18 @@ int picoemu_read_uart(void) {
     return -1;
 }
 
+uint32_t picoemu_serial_drops(void) { return serial_drops; }
+
+int picoemu_read_uart(void) {
+    int token = picoemu_serial_pop();
+    return token < 0 ? -1 : token & 255;
+}
+
 /* Read up to max_len bytes from UART TX buffer. Returns bytes read. */
 int picoemu_read_uart_bulk(uint8_t *dest, int max_len) {
     int count = 0;
     while (count < max_len && uart_tx_tail != uart_tx_head) {
-        dest[count++] = uart_tx_buf[uart_tx_tail];
+        dest[count++] = (uint8_t)uart_tx_buf[uart_tx_tail];
         uart_tx_tail = (uart_tx_tail + 1) % UART_TX_BUF_SIZE;
     }
     return count;
@@ -887,6 +901,13 @@ double picoemu_cycle_count(void) {
     if (current_arch == ARCH_RV32)
         return (double)rv_cores[0].cycle_count;
     return (double)global_cycle_count;
+}
+
+uint32_t picoemu_instruction_count(int core) {
+    if (core < 0 || core > 1) return 0;
+    if (current_arch == ARCH_RV32) return rv_cores[core].step_count;
+    extern cpu_state_dual_t cores[2];
+    return cores[core].step_count;
 }
 
 uint8_t *picoemu_get_flash_ptr(void) {

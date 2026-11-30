@@ -229,7 +229,12 @@ void uart_write32(int uart_num, uint32_t offset, uint32_t val) {
                  * target only; gating output on usb_cdc_stdout_enabled muted
                  * UART-shell firmwares (e.g. littleOS) entirely whenever
                  * -stdin was passed. USB CDC output has its own path. */
+#ifdef __EMSCRIPTEN__
+                extern void picoemu_bridge_serial_tx(int port, int c);
+                picoemu_bridge_serial_tx(uart_num, ch);
+#else
                 putchar((char)ch);
+#endif
                 /* H11: batch flushes - only on newline or every 64 bytes */
                 static int uart_flush_ctr = 0;
                 if (ch == '\n' || (++uart_flush_ctr & 63) == 0) fflush(stdout);

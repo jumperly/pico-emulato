@@ -560,7 +560,8 @@ static void usb_handle_cdc(void) {
 #ifdef __EMSCRIPTEN__
                 /* WASM: route via putchar so browser serial monitor (uart_tx_buf)
                  * captures USB CDC too; fwrite would bypass it to console.log. */
-                for (int i = 0; i < len; i++) putchar((int)usb_state.dpram[buf_addr + i]);
+                extern void picoemu_bridge_serial_tx(int port, int c);
+                for (int i = 0; i < len; i++) picoemu_bridge_serial_tx(3, usb_state.dpram[buf_addr + i]);
 #else
                 fwrite(&usb_state.dpram[buf_addr], 1, (size_t)len, stdout);
                 /* M23: batch flush, not per-write */
