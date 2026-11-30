@@ -227,6 +227,10 @@ void spi_write32(int spi_num, uint32_t offset, uint32_t val) {
          * push the low halfword (mask to 16 bits so a word store carrying
          * garbage above bit 15 cannot corrupt the wire frame). */
         if (s->cr1 & SPI_CR1_SSE) {
+#ifdef __EMSCRIPTEN__
+            extern int picoemu_bridge_bus_defer(int kind, int bus, uint32_t offset, uint32_t value);
+            if (picoemu_bridge_bus_defer(1, spi_num, offset, val)) return;
+#endif
             int wide = ((s->cr0 & 0xF) >= 8);
             tx_push(s, wide ? (uint16_t)(val & 0xFFFF) : (uint16_t)(val & 0xFF));
             spi_execute_transfers(s);

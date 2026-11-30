@@ -115,6 +115,41 @@ EM_JS(int, picoemu_js_spi, (int bus, int mosi, double cycles), {
     return fn(bus, mosi, cycles) & 255;
 });
 
+/* Opt-in product bridge. Defer guest DATA_CMD / SSPDR until the host
+ * circuit has reached this instruction's time. Legacy browser clients
+ * retain the immediate, registered-device API. */
+static int host_buses = 0, servicing_bus = 0;
+typedef struct { int kind, bus; uint32_t offset, value; } host_bus_op_t;
+#define HOST_BUS_CAP 1024
+static host_bus_op_t host_bus_ops[HOST_BUS_CAP];
+static unsigned int host_bus_count = 0, host_bus_drops = 0;
+void picoemu_bridge_deferred_buses(int enabled) {
+    host_buses = enabled != 0;
+    host_bus_count = host_bus_drops = 0;
+}
+int picoemu_bridge_dynamic_i2c(void) { return host_buses; }
+int picoemu_bridge_i2c_transaction(int bus, int address, int op, int value) {
+    return picoemu_js_i2c(bus, address, op, value, (double)global_cycle_count);
+}
+int picoemu_bridge_bus_defer(int kind, int bus, uint32_t offset, uint32_t value) {
+    if (!host_buses || servicing_bus) return 0;
+    if (host_bus_count == HOST_BUS_CAP) host_bus_drops++;
+    else host_bus_ops[host_bus_count++] = (host_bus_op_t){kind, bus, offset, value};
+    return 1;
+}
+int picoemu_bridge_bus_pending(void) { return (int)host_bus_count; }
+unsigned int picoemu_bridge_bus_drops(void) { return host_bus_drops; }
+void picoemu_bridge_bus_service(void) {
+    servicing_bus = 1;
+    for (unsigned int i = 0; i < host_bus_count; ++i) {
+        host_bus_op_t op = host_bus_ops[i];
+        if (op.kind == 0) i2c_write32(op.bus, op.offset, op.value);
+        else spi_write32(op.bus, op.offset, op.value);
+    }
+    host_bus_count = 0;
+    servicing_bus = 0;
+}
+
 typedef struct { uint8_t bus; uint8_t addr; } picoemu_host_i2c_ctx_t;
 static picoemu_host_i2c_ctx_t picoemu_host_i2c_contexts[2][I2C_MAX_DEVICES];
 static unsigned int picoemu_host_i2c_counts[2] = {0, 0};
@@ -279,6 +314,7 @@ int __attribute__((used)) putchar(int c) {
 
 int picoemu_init(int arch) {
     global_cycle_count = 0;
+    picoemu_bridge_deferred_buses(0);
     picoemu_gpio_event_clear();
     picoemu_host_i2c_counts[0] = picoemu_host_i2c_counts[1] = 0;
     current_arch = arch;
@@ -357,6 +393,7 @@ int picoemu_load_elf(const uint8_t *data, int len) {
 
 void picoemu_reset(void) {
     global_cycle_count = 0;
+    host_bus_count = host_bus_drops = 0;
     uart_tx_head = uart_tx_tail = 0;
     serial_drops = 0;
     timing_config.cycle_accumulator = 0;
@@ -625,6 +662,7 @@ static int picoemu_gdb_service_stopped(void) {
 }
 
 int picoemu_step(int n_instructions) {
+    if (host_bus_count) return 0;
     if (timing_config.cycles_per_us == 0)
         timing_set_clock_mhz(1);
     int ncores = wasm_corepool_num_cores();
@@ -829,7 +867,7 @@ int picoemu_step(int n_instructions) {
             } else {
                 if (!cores[0].is_wfi && !cpu_is_halted_core(0)) cpu_step_core(0);
                 total++;
-                if (ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi)
+                if (!host_bus_count && ncores > 1 && !cpu_is_halted_core(1) && !cores[1].is_wfi)
                     cpu_step_core(1);
             }
             pio_step();
@@ -862,7 +900,7 @@ int picoemu_step(int n_instructions) {
                 if (wasm_emmc_on) emmc_flush(&wasm_emmc);
             }
             if (watchdog_reboot_pending) picoemu_watchdog_reboot();
-            if (total >= n_instructions)
+            if (host_bus_count || total >= n_instructions)
                 break;
         }
         feed_uart_rx();

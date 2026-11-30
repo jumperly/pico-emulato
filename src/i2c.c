@@ -14,6 +14,12 @@
 #include "i2c_bitbang.h"
 #include "nvic.h"
 
+#ifdef __EMSCRIPTEN__
+extern int picoemu_bridge_bus_defer(int kind, int bus, uint32_t offset, uint32_t value);
+extern int picoemu_bridge_dynamic_i2c(void);
+extern int picoemu_bridge_i2c_transaction(int bus, int address, int op, int value);
+#endif
+
 i2c_state_t i2c_state[2];
 static uint8_t transaction_active[2] = {0, 0};
 
@@ -204,6 +210,35 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
     case I2C_SAR:           c->sar = val & 0x3FF; break;
 
     case I2C_DATA_CMD: {
+#ifdef __EMSCRIPTEN__
+        if (picoemu_bridge_bus_defer(0, i2c_num, offset, val)) return;
+        if (picoemu_bridge_dynamic_i2c()) {
+            uint8_t addr = (uint8_t)(c->tar & 0x7F);
+            int read = !!(val & I2C_DATA_CMD_READ);
+            uint32_t abort = 0;
+            if (!transaction_active[i2c_num] || (val & I2C_DATA_CMD_RESTART)) {
+                if (picoemu_bridge_i2c_transaction(i2c_num, addr, 0, read))
+                    abort = I2C_TX_ABRT_7B_ADDR_NOACK;
+                else transaction_active[i2c_num] = 1;
+            }
+            if (!abort) {
+                if (read) rx_push(c, (uint8_t)picoemu_bridge_i2c_transaction(i2c_num, addr, 2, 0));
+                else if (picoemu_bridge_i2c_transaction(i2c_num, addr, 1, val & 255))
+                    abort = I2C_TX_ABRT_TXDATA_NOACK;
+            }
+            if (abort || (val & I2C_DATA_CMD_STOP)) {
+                picoemu_bridge_i2c_transaction(i2c_num, addr, 3, 0);
+                transaction_active[i2c_num] = 0;
+                c->raw_intr_stat |= I2C_INT_STOP_DET;
+            }
+            if (abort) {
+                c->tx_abrt_source |= abort;
+                c->raw_intr_stat |= I2C_INT_TX_ABRT;
+                c->rx_head = c->rx_tail = c->rx_count = 0;
+            }
+            break;
+        }
+#endif
         /* Execute I2C transaction immediately */
         uint8_t addr = (uint8_t)(c->tar & 0x7F);
         i2c_device_entry_t *dev = find_device(c, addr);
@@ -273,6 +308,12 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
     case I2C_CLR_INTR:      c->raw_intr_stat = 0; break;
     case I2C_CLR_TX_ABRT:   c->raw_intr_stat &= ~I2C_INT_TX_ABRT; c->tx_abrt_source = 0; break;
     case I2C_ENABLE:
+#ifdef __EMSCRIPTEN__
+        if (!(val & 1u) && transaction_active[i2c_num] && picoemu_bridge_dynamic_i2c()) {
+            if (picoemu_bridge_bus_defer(0, i2c_num, offset, val)) return;
+            picoemu_bridge_i2c_transaction(i2c_num, c->tar & 0x7F, 3, 0);
+        }
+#endif
         c->enable = val & 0x03;
         if (!(val & 1u)) transaction_active[i2c_num] = 0;
         break;
