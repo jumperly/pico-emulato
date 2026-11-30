@@ -73,7 +73,7 @@ EXPORTS='[
   "_picoemu_set_gpio_input","_picoemu_core_halted",
   "_picoemu_gpio_events_pending","_picoemu_gpio_event_pop",
   "_picoemu_gpio_event_cycle","_picoemu_gpio_event_drops",
-  "_picoemu_bridge_reset","_picoemu_bridge_pwm_take_dirty",
+  "_picoemu_bridge_reset","_picoemu_bridge_pwm_take_dirty","_picoemu_bridge_take_watchdog_reset",
   "_picoemu_bridge_i2c_attach","_picoemu_bridge_i2c_clear","_picoemu_bridge_spi_attach","_picoemu_bridge_spi_detach",
   "_picoemu_pio_tx_push","_picoemu_pio_rx_pop","_picoemu_pio_state",
   "_picoemu_eth_pop_tx","_picoemu_eth_set_uplink","_picoemu_wifi_enable","_picoemu_board_eth",

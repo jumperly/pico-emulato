@@ -59,6 +59,13 @@ static uint32_t picoemu_gpio_event_overflows = 0;
 static double picoemu_gpio_last_event_cycle = 0;
 static int host_buses = 0, servicing_bus = 0;
 static unsigned host_next_core = 0;
+static uint32_t host_retired_offset[2];
+static int host_watchdog_reset = 0;
+int picoemu_bridge_take_watchdog_reset(void) {
+    int reset = host_watchdog_reset;
+    host_watchdog_reset = 0;
+    return reset;
+}
 static int host_pwm_dirty = 1;
 void picoemu_bridge_pwm_changed(void) { if (host_buses) host_pwm_dirty = 1; }
 int picoemu_bridge_pwm_take_dirty(void) {
@@ -434,6 +441,9 @@ int picoemu_load_elf(const uint8_t *data, int len) {
 
 void picoemu_reset(void) {
     global_cycle_count = 0;
+    host_retired_offset[0] = host_retired_offset[1] = 0;
+    host_watchdog_reset = 0;
+    watchdog_reboot_pending = 0;
     host_bus_count = host_bus_drops = 0;
     uart_tx_head = uart_tx_tail = 0;
     serial_drops = 0;
@@ -664,8 +674,26 @@ void picoemu_mem_write32(uint32_t addr, uint32_t val) {
 /* WASM watchdog reboot (mirrors main.c reboot_from_watchdog, minus CLI paths) */
 static void picoemu_watchdog_reboot(void) {
     watchdog_reboot_pending = 0;
+    uint32_t scratch[WATCHDOG_NUM_SCRATCH];
+    memcpy(scratch, clocks_state.wdog_scratch, sizeof(scratch));
+    uint32_t reason = clocks_state.wdog_reason;
+    extern cpu_state_dual_t cores[2];
+    if (host_buses && !membus_rp2350_mode) {
+        host_retired_offset[0] += cores[0].step_count;
+        host_retired_offset[1] += cores[1].step_count;
+    }
     clocks_state.wdog_ctrl &= ~(1u << 31);
     reset_runtime_peripherals();
+    if (host_buses && !membus_rp2350_mode) {
+        memcpy(clocks_state.wdog_scratch, scratch, sizeof(scratch));
+        clocks_state.wdog_reason = reason;
+        host_bus_count = 0;
+        host_next_core = 0;
+        host_pwm_dirty = 1;
+        host_watchdog_reset = 1;
+        uart_rx_head = uart_rx_tail = 0;
+        picoemu_bridge_gpio_changed(0, 0, 0, 0);
+    }
     picoemu_bridge_i2c_restore_after_watchdog();
     w5500_board_reattach();  /* spi_init cleared slots; board keeps state */
     w6300_board_reattach();
@@ -945,6 +973,7 @@ int picoemu_step(int n_instructions) {
                  * runnable CPU cores. At most an instruction's worth of
                  * cycles elapses before returning to the circuit. */
                 uint64_t cycles = global_cycle_count - before_cycles;
+                watchdog_advance_rp2040(cycles, timing_config.cycles_per_us);
                 if (pio_state[0].ctrl || pio_state[1].ctrl) {
                     for (uint64_t c = 0; c < cycles; ++c) pio_step();
                 } else {
@@ -1032,7 +1061,7 @@ uint32_t picoemu_instruction_count(int core) {
     if (core < 0 || core > 1) return 0;
     if (current_arch == ARCH_RV32) return rv_cores[core].step_count;
     extern cpu_state_dual_t cores[2];
-    return cores[core].step_count;
+    return cores[core].step_count + host_retired_offset[core];
 }
 
 uint8_t *picoemu_get_flash_ptr(void) {

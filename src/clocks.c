@@ -301,11 +301,12 @@ uint32_t watchdog_read(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
     switch (offset) {
         case 0x00: /* CTRL */
-            return clocks_state.wdog_ctrl;
+            return membus_rp2350_mode ? clocks_state.wdog_ctrl :
+                (clocks_state.wdog_ctrl | clocks_state.wdog_load);
         case 0x04: /* LOAD - write-only */
             return 0;
         case 0x08: /* REASON */
-            return 0; /* Clean boot - no watchdog reset */
+            return clocks_state.wdog_reason;
         case 0x2C: /* TICK */
             /* Return stored value with RUNNING bit set if ENABLE is set */
             if (clocks_state.wdog_tick & WATCHDOG_TICK_ENABLE) {
@@ -329,15 +330,17 @@ void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
         case 0x00: /* CTRL */ {
             uint32_t new_ctrl = apply_alias_write(
                 clocks_state.wdog_ctrl, val, alias);
-            clocks_state.wdog_ctrl = new_ctrl;
+            clocks_state.wdog_ctrl = membus_rp2350_mode ? new_ctrl : (new_ctrl & 0x47000000u);
             /* Bit 31 = TRIGGER: request system reboot */
             if (new_ctrl & (1u << 31)) {
+                clocks_state.wdog_reason = 2;
                 watchdog_reboot_pending = 1;
             }
             break;
         }
         case 0x04: /* LOAD */
-            clocks_state.wdog_load = val; /* Reload value, always direct write */
+            clocks_state.wdog_load = membus_rp2350_mode ? val : (val & 0xffffffu);
+            clocks_state.wdog_remaining = clocks_state.wdog_load;
             break;
         case 0x2C: /* TICK */
             clocks_state.wdog_tick = apply_alias_write(
@@ -354,6 +357,29 @@ void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
             }
             break;
     }
+}
+
+/* Product RP2040 watchdog, nominal 12 MHz clk_ref. The SDK compensates
+ * for RP2040-E1 by loading two counts per watchdog tick. CTRL.TIME
+ * reports the last LOAD value, not the internally decreasing count.
+ * Debug pause and arbitrary clock-tree changes are outside this model. */
+void watchdog_advance_rp2040(uint64_t sys_cycles, uint32_t sys_mhz) {
+    if (membus_rp2350_mode || watchdog_reboot_pending ||
+        !(clocks_state.wdog_ctrl & (1u << 30)) ||
+        !(clocks_state.wdog_tick & WATCHDOG_TICK_ENABLE) || !sys_mhz)
+        return;
+    uint32_t divider = clocks_state.wdog_tick & 0x1ffu;
+    if (!divider) return;
+    uint64_t period = (uint64_t)divider * sys_mhz;
+    clocks_state.wdog_ref_phase += sys_cycles * 12u;
+    uint64_t ticks = clocks_state.wdog_ref_phase / period;
+    clocks_state.wdog_ref_phase %= period;
+    if (!ticks) return;
+    if (ticks * 2u >= clocks_state.wdog_remaining) {
+        clocks_state.wdog_remaining = 0;
+        clocks_state.wdog_reason = 1;
+        watchdog_reboot_pending = 1;
+    } else clocks_state.wdog_remaining -= (uint32_t)(ticks * 2u);
 }
 
 /* ========================================================================

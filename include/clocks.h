@@ -174,6 +174,9 @@ typedef struct {
     /* Watchdog */
     uint32_t wdog_ctrl;
     uint32_t wdog_load;
+    uint32_t wdog_remaining;
+    uint32_t wdog_reason;
+    uint64_t wdog_ref_phase;
     uint32_t wdog_scratch[WATCHDOG_NUM_SCRATCH];
     uint32_t wdog_tick;
 
@@ -208,6 +211,7 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias);
  * PLL_USB). addr is canonical (offset = addr & 0xFFF). */
 uint32_t watchdog_read(uint32_t addr);
 void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias);
+void watchdog_advance_rp2040(uint64_t sys_cycles, uint32_t sys_mhz);
 
 extern clocks_state_t clocks_state;
 
