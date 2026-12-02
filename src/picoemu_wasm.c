@@ -491,8 +491,9 @@ void picoemu_bridge_reset(int cold) {
     dual_core_init();
     picoemu_reset();
     /* Boot ROM parks Core1 in the FIFO launch protocol before jumping
-     * to the flash application. SDK launch_core1 does not first reset it. */
-    if (current_arch != ARCH_RV32 && !membus_rp2350_mode)
+     * to the flash application. SDK launch_core1 does not first reset it.
+     * The RP2350 ARM boot ROM does the same (same 0, 0, 1, VTOR, SP, PC). */
+    if (current_arch != ARCH_RV32)
         sio_set_core1_reset(0);
     host_next_core = 0;
     host_pwm_dirty = 1;
@@ -720,7 +721,7 @@ static void picoemu_watchdog_reboot(void) {
     } else {
         cpu_reset_core(CORE0);
         if (wasm_corepool_num_cores() > 1) cpu_reset_core(CORE1);
-        if (host_buses && !membus_rp2350_mode) sio_set_core1_reset(0);
+        if (host_buses) sio_set_core1_reset(0);
     }
 }
 
