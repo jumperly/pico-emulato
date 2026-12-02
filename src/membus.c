@@ -79,12 +79,14 @@ static inline rp2350_periph_state_t *get_rp2350_periph(void) {
 #define SYSINFO_PLATFORM    0x04
 #define SYSINFO_GITREF      0x40  /* ROM version git hash */
 
-/* RP2040-B2: REVISION=2, PART=0x0002, MANUFACTURER=Raspberry Pi (0x927) */
-#define RP2040_CHIP_ID      ((2u << 28) | (0x0002u << 12) | (0x927u << 1) | 1u)
+/* JEDEC JEP-106 CHIP_ID: REVISION[31:28], PART[27:12], MANUFACTURER[11:1] = 0x493
+ * (Raspberry Pi), STOP_BIT[0] = 1. RP2040-B2: 0x20002927 (RP2040 datasheet SYSINFO). */
+#define RP2040_CHIP_ID      ((2u << 28) | (0x0002u << 12) | (0x493u << 1) | 1u)
 #define RP2040_PLATFORM     0x00000002  /* ASIC=1, FPGA=0 */
 
-/* RP2350 SYSINFO values */
-#define RP2350_CHIP_ID_VAL  ((1u << 28) | (0x0002u << 12) | (0x927u << 1) | 1u)
+/* RP2350: PART 0x0004 (RP2350 datasheet Table 1425); REVISION 3 is stepping A3/A4
+ * (Appendix C), the steppings without the A2 errata, which are not modelled. */
+#define RP2350_CHIP_ID_VAL  ((3u << 28) | (0x0004u << 12) | (0x493u << 1) | 1u)
 
 static uint32_t sysinfo_read(uint32_t offset) {
     switch (offset) {
