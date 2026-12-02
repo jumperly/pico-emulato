@@ -86,7 +86,7 @@ static void picoemu_gpio_event_clear(void) {
 
 void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
                                  uint32_t new_out, uint32_t new_oe) {
-    if (host_buses && !membus_rp2350_mode) {
+    if (host_buses) {
         old_out = host_pad_out;
         old_oe = host_pad_oe;
         new_out = new_oe = 0;
@@ -95,8 +95,10 @@ void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
             uint32_t bit = 1u << pin;
             unsigned fn = ctrl & 31u;
             /* Upstream PIO uses the shared GPIO latch. Preserve that existing
-             * path; separate PIO and SIO source latches need further work. */
-            int routed = fn == 5 || fn == 6 || fn == 7;
+             * path; separate PIO and SIO source latches need further work.
+             * RP2040 and RP2350 share SIO = 5, PIO0 = 6, PIO1 = 7; RP2350
+             * adds PIO2 = 8 (on RP2040, 8 is a clock output). */
+            int routed = fn == 5 || fn == 6 || fn == 7 || (membus_rp2350_mode && fn == 8);
             int out = routed && !!(gpio_state.gpio_out & bit);
             int oe = routed && !!(gpio_state.gpio_oe & bit);
             unsigned outover = (ctrl >> 8) & 3u;
@@ -106,6 +108,9 @@ void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
             if (oeover == 1) oe = !oe;
             else if (oeover >= 2) oe = oeover == 3;
             if (gpio_state.pads[pin] & 128u) oe = 0;
+            /* RP2350 PADS ISO (bit 8): an isolated pad (the reset state, until
+             * the SDK configures it) drives nothing. */
+            if (membus_rp2350_mode && (gpio_state.pads[pin] & 256u)) oe = 0;
             if (oe) {
                 new_oe |= bit;
                 if (out) new_out |= bit;
@@ -686,13 +691,15 @@ static void picoemu_watchdog_reboot(void) {
     memcpy(scratch, clocks_state.wdog_scratch, sizeof(scratch));
     uint32_t reason = clocks_state.wdog_reason;
     extern cpu_state_dual_t cores[2];
-    if (host_buses && !membus_rp2350_mode) {
+    /* The product bridge's watchdog accounting holds for the RP2350 ARM
+     * cores too (same scratch, reason and host-visible reset). */
+    if (host_buses) {
         host_retired_offset[0] += cores[0].step_count;
         host_retired_offset[1] += cores[1].step_count;
     }
     clocks_state.wdog_ctrl &= ~(1u << 31);
     reset_runtime_peripherals();
-    if (host_buses && !membus_rp2350_mode) {
+    if (host_buses) {
         memcpy(clocks_state.wdog_scratch, scratch, sizeof(scratch));
         clocks_state.wdog_reason = reason;
         host_bus_count = 0;
