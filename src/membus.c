@@ -1177,12 +1177,12 @@ void mem_write32(uint32_t addr, uint32_t val) {
     }
 
     /* Writes to XIP flash (and uncached aliases) are ignored */
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return;
     }
-    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) return;
-    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) return;
-    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) return;
+    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_XIP_SIZE) return;
+    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_XIP_SIZE) return;
+    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_XIP_SIZE) return;
 
     /* XIP cache control registers */
     if (addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20) {
@@ -1569,7 +1569,7 @@ void mem_write16(uint32_t addr, uint16_t val) {
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return;
     }
 
@@ -1710,7 +1710,7 @@ void mem_write8(uint32_t addr, uint8_t val) {
     arm_excl_observe_store(get_active_core(), addr);
     addr = sram_alias_translate(addr);
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return;  /* Flash writes ignored */
     }
 
@@ -1858,25 +1858,25 @@ uint32_t mem_read32(uint32_t addr) {
     }
 
     /* XIP flash (and uncached aliases read from same backing store) */
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         uint32_t offset = addr - FLASH_BASE;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) {
+    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_XIP_SIZE) {
         uint32_t offset = addr - XIP_NOALLOC_BASE;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) {
+    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_XIP_SIZE) {
         uint32_t offset = addr - XIP_NOCACHE_BASE;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) {
+    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_XIP_SIZE) {
         uint32_t offset = addr - XIP_NOCACHE_NOALLOC;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
@@ -2104,7 +2104,7 @@ uint16_t mem_read16(uint32_t addr) {
         return rom_read16(addr - 0x08000000);
     }
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         uint32_t offset = addr - FLASH_BASE;
         uint16_t val;
         memcpy(&val, &cpu.flash[offset], 2);
@@ -2205,7 +2205,7 @@ uint8_t mem_read8(uint32_t addr) {
         return rom_read8(addr - 0x08000000);
     }
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return cpu.flash[addr - FLASH_BASE];
     }
 
@@ -2289,7 +2289,7 @@ void mem_write32_dual(int core_id, uint32_t addr, uint32_t val) {
     (void)core_id;
     addr = sram_alias_translate(addr);
 
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return;  /* Flash writes ignored */
     }
 
@@ -2363,7 +2363,7 @@ uint32_t mem_read32_dual(int core_id, uint32_t addr) {
     }
 
     /* Flash is shared across all cores (stored in cpu.flash) */
-    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_SIZE) {
+    if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         uint32_t offset = addr - FLASH_BASE;
         uint32_t val = 0;
         memcpy(&val, &cpu.flash[offset], 4);

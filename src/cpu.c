@@ -171,7 +171,7 @@ static inline uint16_t cpu_fetch16_fast(uint32_t pc) {
         return val;
     }
 
-    if (pc >= FLASH_BASE && pc + 1 < FLASH_BASE + FLASH_SIZE) {
+    if (pc >= FLASH_BASE && pc + 1 < FLASH_BASE + FLASH_XIP_SIZE) {
         uint16_t val;
         memcpy(&val, &cpu.flash[pc - FLASH_BASE], 2);
         return val;
@@ -349,7 +349,7 @@ static inline int jit_is_terminal(uint16_t instr) {
  * Returns the block, or NULL if compilation not possible. */
 static jit_block_t *jit_compile(uint32_t pc) {
     /* Only compile flash and ROM code (immutable) */
-    if (!(pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) &&
+    if (!(pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_XIP_SIZE) &&
         !(pc < ROM_SIZE)) {
         return NULL;
     }
@@ -365,7 +365,7 @@ static jit_block_t *jit_compile(uint32_t pc) {
     for (int i = 0; i < JIT_BLOCK_MAX_INSN; i++) {
         /* Bounds check: PC must be in flash or ROM range */
         if (!(cur_pc < ROM_SIZE ||
-              (cur_pc >= FLASH_BASE && cur_pc < FLASH_BASE + FLASH_SIZE)))
+              (cur_pc >= FLASH_BASE && cur_pc < FLASH_BASE + FLASH_XIP_SIZE)))
             break;
 
         uint16_t instr = cpu_fetch16_fast(cur_pc);
@@ -884,7 +884,7 @@ int cpu_is_halted(void) {
     }
 
     /* Execute from flash */
-    if (pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) {
+    if (pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_XIP_SIZE) {
         return 0;
     }
 
@@ -1398,7 +1398,7 @@ __attribute__((hot)) void cpu_step(void) {
     }
 
     /* Fast path: most PCs are in flash (0x10000000-0x101FFFFF) */
-    if (__builtin_expect(pc - FLASH_BASE < FLASH_SIZE, 1)) {
+    if (__builtin_expect(pc - FLASH_BASE < FLASH_XIP_SIZE, 1)) {
         goto pc_valid;
     }
 
@@ -1509,7 +1509,7 @@ pc_valid:
             return;
         }
         /* Try to compile a new block for this PC */
-        if ((pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_SIZE) ||
+        if ((pc >= FLASH_BASE && pc < FLASH_BASE + FLASH_XIP_SIZE) ||
             (pc < ROM_SIZE)) {
             block = jit_compile(pc);
             if (block) {

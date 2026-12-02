@@ -33,6 +33,9 @@
 #define FLASH_SIZE_16MB (16 * 1024 * 1024)   /* RP2350: 16 MB max */
 #define FLASH_SIZE_MAX  FLASH_SIZE_16MB      /* Max static allocation */
 #define FLASH_SIZE      FLASH_SIZE_2MB       /* Default (RP2040 compat) */
+/* XIP window the cores see: the RP2040 maps 2 MB, the RP2350 the whole
+ * flash store (the same bound as the ROM flash_range_* calls in rom.c). */
+#define FLASH_XIP_SIZE  (membus_rp2350_mode ? FLASH_SIZE_MAX : FLASH_SIZE_2MB)
 #define RAM_BASE        0x20000000
 #define RAM_SIZE        (264 * 1024)         /* 264 KB on-chip SRAM */
 #define RAM_TOP         (RAM_BASE + RAM_SIZE)
