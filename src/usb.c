@@ -51,6 +51,8 @@ static uint32_t usb_compute_intr(void) {
         intr |= USB_INTR_SETUP_REQ;
     if (usb_state.sie_status & USB_SIE_TRANS_COMPLETE)
         intr |= USB_INTR_TRANS_COMPLETE;
+    if (usb_state.sof_pending)
+        intr |= USB_INTR_DEV_SOF;
     return intr;
 }
 
@@ -693,6 +695,20 @@ void usb_step(void) {
     /* Advance enumeration */
     usb_enum_step();
 
+    /* A full-speed host sends a SOF every 1 ms once the bus is reset. TinyUSB
+     * needs them: its RP2040-E15 workaround defers a bulk IN transfer that
+     * starts 800-998 us after the last SOF until the next SOF interrupt. */
+    if (usb_state.enum_state > USB_ENUM_BUS_RESET) {
+        uint64_t period = 1000ull * (timing_config.cycles_per_us ? timing_config.cycles_per_us : 1);
+        if (usb_state.sof_next_cycle == 0) {
+            usb_state.sof_next_cycle = global_cycle_count + period;
+        } else if (global_cycle_count >= usb_state.sof_next_cycle) {
+            usb_state.sof_frame = (usb_state.sof_frame + 1) & 0x7FF;
+            usb_state.sof_pending = 1;
+            usb_state.sof_next_cycle = global_cycle_count + period;
+        }
+    }
+
     /* Handle CDC data when active */
     if (usb_state.enum_state == USB_ENUM_ACTIVE) {
         usb_handle_cdc();
@@ -749,7 +765,9 @@ uint32_t usb_read32(uint32_t addr) {
     case USB_MAIN_CTRL:
         return usb_state.main_ctrl;
     case USB_SOF_RD:
-        return 0;
+        /* DEV_SOF: "Cleared by reading SOF_RD" (RP2040 / RP2350 USB INTR). */
+        usb_state.sof_pending = 0;
+        return usb_state.sof_frame;
     case USB_SIE_CTRL:
         return usb_state.sie_ctrl;
     case USB_SIE_STATUS:

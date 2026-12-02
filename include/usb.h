@@ -62,6 +62,7 @@
 #define USB_INTR_BUFF_STATUS    (1u << 4)
 #define USB_INTR_BUS_RESET      (1u << 12)
 #define USB_INTR_SETUP_REQ      (1u << 16)
+#define USB_INTR_DEV_SOF        (1u << 17)
 
 /* Buffer control bits (BUFFER0, single-buffered mode)
  * RP2040 DPRAM EP buffer control register layout:
@@ -133,6 +134,10 @@ typedef struct {
     uint32_t ep_abort_done;
     uint32_t ep_stall_arm;
     uint32_t ep_status_stall_nak;
+    /* Start of Frame from the emulated host: every 1 ms after the bus reset. */
+    uint32_t sof_frame;       /* SOF_RD COUNT, 11 bits */
+    int sof_pending;          /* INTR DEV_SOF, cleared by reading SOF_RD */
+    uint64_t sof_next_cycle;  /* global_cycle_count of the next frame (0 = not started) */
 
     /* Host enumeration simulation */
     usb_enum_state_t enum_state;
