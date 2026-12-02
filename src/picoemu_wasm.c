@@ -340,6 +340,16 @@ static void reset_runtime_peripherals(void) {
     timer_init();
     nvic_init();
     rom_init();
+    /* rom_init rebuilds the RP2040 ROM layout. An RP2350 ARM product
+     * reset must keep the RP2350 table (lookup pointer at 0x16), or the
+     * SDK's runtime_init_bootrom_reset jumps into the data table and the
+     * remaining runtime initializers never run. The RP2350 peripheral
+     * block (TIMER0/1, TICKS, QMI, POWMAN, OTP) returns to power-on too. */
+    if (current_arch == ARCH_M33) {
+        rom_patch_rp2350_arm();
+        if (membus_rp2350_periph)
+            rp2350_periph_init((rp2350_periph_state_t *)membus_rp2350_periph, 1);
+    }
     uart_init();
     spi_init();
     i2c_init();
@@ -486,7 +496,11 @@ void picoemu_reset(void) {
  * registers. Flash is deliberately not reloaded; a cold reset clears SRAM
  * deterministically. Legacy clients keep their existing reset ABI. */
 void picoemu_bridge_reset(int cold) {
-    if (cold) memset(cpu.ram, 0, RAM_SIZE);
+    if (cold) {
+        memset(cpu.ram, 0, RAM_SIZE);
+        if (current_arch == ARCH_M33 && rp2350_sram_ptr)
+            memset(rp2350_sram_ptr, 0, 520 * 1024);
+    }
     reset_runtime_peripherals();
     dual_core_init();
     picoemu_reset();
