@@ -18,6 +18,15 @@
 /* -nodhcp: bridge DHCP to vnet/TAP instead of the fake server. */
 int cyw43_no_fake_dhcp = 0;
 
+/* Host board integration (cyw43.h, cyw43_host_*). Outside the chip state:
+ * a WL_REG_ON reset (cyw43_reset) does not change the board or the host. */
+static int host_scan_only = 0;
+static uint32_t host_wl_gpio_in = 0;
+static int host_reg_on = 0;
+static char host_probe_ssid[CYW43_MAX_SSID_LEN + 1];
+static uint32_t host_probe_count = 0;
+static void cyw43_add_default_scan_results(void);
+
 /* -mac preset (survives cyw43_reset, which restores defaults). */
 static uint8_t preset_mac[6];
 static int has_preset_mac = 0;
@@ -651,6 +660,15 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
         size_t vlen = strnlen(varname, (size_t)(payload_len > 0 ? payload_len : 0));
         if (vlen == strlen("escan") && memcmp(varname, "escan", vlen) == 0)
             cyw43_send_scan_results();
+        /* cyw43_ll_gpio_set: "gpioout" + u32 mask + u32 value (LE). */
+        if (vlen == strlen("gpioout") && memcmp(varname, "gpioout", vlen) == 0 &&
+            payload_len >= (int)(vlen + 1 + 8)) {
+            const uint8_t *v = payload + vlen + 1;
+            uint32_t mask = v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24);
+            uint32_t value = v[4] | (v[5] << 8) | (v[6] << 16) | ((uint32_t)v[7] << 24);
+            cyw43.wl_gpio_out = (cyw43.wl_gpio_out & ~mask) | (value & mask);
+            cyw43.wl_gpio_driven |= mask;
+        }
         /* AP bringup: bsscfg:ssid (ifidx, ssid_len, ssid) records the
          * beacon; bss (ifidx, up) raises/lowers the soft-AP. */
         if (vlen == strlen("bsscfg:ssid") && memcmp(varname, "bsscfg:ssid", vlen) == 0 &&
@@ -685,6 +703,17 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
         if (vlen == strlen("cur_etheraddr") &&
             memcmp(varname, "cur_etheraddr", vlen) == 0) {
             cyw43_queue_ioctl_response(cmd, ioctl_id, cyw43.mac_addr, 6, 0);
+            return;
+        }
+        /* cyw43_ll_gpio_get: the pad levels, u32 LE; driven outputs read
+         * back their own level, the others the board's (host) inputs. */
+        if (vlen == strlen("ccgpioin") &&
+            memcmp(varname, "ccgpioin", vlen) == 0) {
+            uint32_t in = (cyw43.wl_gpio_out & cyw43.wl_gpio_driven) |
+                          (host_wl_gpio_in & ~cyw43.wl_gpio_driven);
+            uint8_t le[4] = { (uint8_t)in, (uint8_t)(in >> 8),
+                              (uint8_t)(in >> 16), (uint8_t)(in >> 24) };
+            cyw43_queue_ioctl_response(cmd, ioctl_id, le, 4, 0);
             return;
         }
         if (vlen == strlen("ver") &&
@@ -725,6 +754,24 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
 
         /* Respond success */
         cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+
+        /* Host scan-only mode: a network that is not in the scan list is
+         * not there to join. The firmware reports that as SET_SSID status
+         * 3 (cyw43_ctrl.c: WIFI_JOIN_STATE_NONET). */
+        cyw43.connect_pending_fail = 0;
+        if (host_scan_only) {
+            int found = 0;
+            for (int i = 0; i < cyw43.scan_count; i++)
+                if (strcmp(cyw43.scan_results[i].ssid, cyw43.connected_ssid) == 0)
+                    found = 1;
+            if (!found) {
+                cyw43.connect_pending_fail = 1;
+                snprintf(host_probe_ssid, sizeof(host_probe_ssid), "%s",
+                         cyw43.connected_ssid);
+                host_probe_count++;
+                cyw43.connected_ssid[0] = '\0';
+            }
+        }
 
         /* Arm join events: they queue when this response is popped (see
          * connect_pending_id), i.e. strictly after ACTIVE. */
@@ -1319,11 +1366,14 @@ void cyw43_init(void) {
     static int booted = 0;
     if (!booted) { cyw43.vnet_port = -1; booted = 1; }
     cyw43_reset();
+    if (!host_scan_only) cyw43_add_default_scan_results();
+}
 
-    /* Default fake APs for testing. All in-tree WiFi guests join
-     * "Pico-emuNet" (sources vendored: test-firmware/rvwifi/,
-     * test-firmware/arduino/webping/, test-firmware/arduino/websrv/),
-     * so no legacy alias is needed. Three APs total: scans report n=3. */
+/* Default fake APs for testing. All in-tree WiFi guests join
+ * "Pico-emuNet" (sources vendored: test-firmware/rvwifi/,
+ * test-firmware/arduino/webping/, test-firmware/arduino/websrv/),
+ * so no legacy alias is needed. Three APs total: scans report n=3. */
+static void cyw43_add_default_scan_results(void) {
     cyw43_add_scan_result("Pico-emuNet", -45, 6, 3);
     cyw43_add_scan_result("PicoTestAP", -60, 1, 3);
     cyw43_add_scan_result("OpenNetwork", -70, 11, 0);
@@ -3494,6 +3544,37 @@ void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
     cyw43.scan_count++;
 }
 
+void cyw43_host_scan_only(int on) {
+    host_scan_only = on ? 1 : 0;
+    if (host_scan_only) cyw43.scan_count = 0;
+}
+
+void cyw43_host_set_gpio_in(uint32_t bits) {
+    host_wl_gpio_in = bits;
+}
+
+uint32_t cyw43_host_gpio_state(void) {
+    return (cyw43.wl_gpio_out & 0xFFu) | ((cyw43.wl_gpio_driven & 0xFFu) << 8) |
+           ((uint32_t)(host_reg_on ? 1 : 0) << 16);
+}
+
+void cyw43_host_power(int on) {
+    on = on ? 1 : 0;
+    if (on == host_reg_on) return;
+    host_reg_on = on;
+    if (on) return;
+    /* REG_ON low: the chip is off. Its registers, firmware RAM, link and
+     * WL_GPIO outputs are gone; the next REG_ON high starts from reset. */
+    cyw43_reset();
+    cyw43_pio_sm_restart();
+    if (!host_scan_only) cyw43_add_default_scan_results();
+}
+
+uint32_t cyw43_host_probe(char *out, int max) {
+    if (out && max > 0) snprintf(out, (size_t)max, "%s", host_probe_ssid);
+    return host_probe_count;
+}
+
 /* Remove a scan result by SSID (e.g. soft-AP going down). */
 static void cyw43_del_scan_result(const char *ssid) {
     for (int i = 0; i < cyw43.scan_count; i++) {
@@ -3700,7 +3781,12 @@ void cyw43_pio_tx_write(uint32_t val) {
                         (int)(f->data[22] | ((uint16_t)f->data[23] << 8)) ==
                             cyw43.connect_pending_id) {
                         cyw43.connect_pending_id = -1;
-                        cyw43_queue_connect_events();
+                        if (cyw43.connect_pending_fail) {
+                            cyw43.connect_pending_fail = 0;
+                            cyw43_queue_event(CYW43_EV_SET_SSID, 3, 0, 0);
+                        } else {
+                            cyw43_queue_connect_events();
+                        }
                     }
                     rx_queue_pop();
 

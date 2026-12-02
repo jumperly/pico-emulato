@@ -297,6 +297,14 @@ typedef struct {
     /* WiFi state */
     int wifi_state;
     int connect_pending_id;
+    /* 1 when the pending SET_SSID names a network the scan list does not
+     * have (host scan-only mode): the response pop queues SET_SSID with
+     * status 3 (no networks) instead of the join events. */
+    int connect_pending_fail;
+    /* WL_GPIO levels written by the "gpioout" iovar and the bits the guest
+     * has driven through it (cyw43_ll_gpio_set: mask, value). */
+    uint32_t wl_gpio_out;
+    uint32_t wl_gpio_driven;
     /* WLC_SET_SSID ioctl id whose response-pop queues join events (-1).
      * The guest assigns wifi_join_state=ACTIVE right after ll_wifi_join
      * consumes that response, so events queued at pop time can only be
@@ -363,6 +371,24 @@ int cyw43_is_wifi_gpio(uint32_t gpio);
 
 /* Add a fake AP to scan results */
 void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth);
+
+/* Host board integration (Jumperly).
+ * cyw43_host_scan_only: 1 drops the fake test APs; a scan then reports only
+ *   networks the host adds and joining any other SSID fails with "no
+ *   networks" (the SSID is kept for cyw43_host_probe).
+ * cyw43_host_set_gpio_in: levels of the WL_GPIO inputs on the board (Pico W
+ *   WL_GPIO2 = VBUS sense), returned by the "ccgpioin" iovar.
+ * cyw43_host_gpio_state: bits 0-7 WL_GPIO output levels, bits 8-15 the
+ *   bits the guest drives, bit 16 WL_REG_ON.
+ * cyw43_host_power: the WL_REG_ON level; low holds the chip in reset (all
+ *   state lost, as on hardware), high lets the driver bring it up again.
+ * cyw43_host_probe: the number of failed joins so far; the last SSID goes
+ *   to out (NUL-terminated, at most max bytes). */
+void cyw43_host_scan_only(int on);
+void cyw43_host_set_gpio_in(uint32_t bits);
+uint32_t cyw43_host_gpio_state(void);
+void cyw43_host_power(int on);
+uint32_t cyw43_host_probe(char *out, int max);
 
 /* PIO-level intercept */
 void cyw43_pio_tx_write(uint32_t val);

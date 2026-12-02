@@ -1325,6 +1325,19 @@ int picoemu_wifi_enable(int nodhcp) {
     return 1;
 }
 
+/* Board integration of the CYW43439 (cyw43.h, cyw43_host_*): a host that
+ * models the board around the chip (Jumperly) drives WL_REG_ON and the
+ * WL_GPIO inputs, reads the WL_GPIO outputs and owns the scan list. */
+int picoemu_cyw43_host_mode(int scan_only) {
+    wifi_ensure_init();
+    cyw43_host_scan_only(scan_only);
+    return 1;
+}
+void picoemu_cyw43_power(int on) { cyw43_host_power(on); }
+void picoemu_cyw43_set_gpio_in(uint32_t bits) { cyw43_host_set_gpio_in(bits); }
+uint32_t picoemu_cyw43_gpio_state(void) { return cyw43_host_gpio_state(); }
+uint32_t picoemu_cyw43_probe(char *out, int max) { return cyw43_host_probe(out, max); }
+
 /* Drain one queued frame into out[], up to maxlen. Returns frame length,
  * 0 when empty, -1 when the frame doesn't fit (retry with bigger buffer). */
 int picoemu_eth_pop_tx(uint8_t *out, int maxlen) {
