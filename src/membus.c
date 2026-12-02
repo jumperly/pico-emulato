@@ -92,7 +92,10 @@ static uint32_t sysinfo_read(uint32_t offset) {
     switch (offset) {
     case SYSINFO_CHIP_ID:
         return membus_rp2350_mode ? RP2350_CHIP_ID_VAL : RP2040_CHIP_ID;
-    case SYSINFO_PLATFORM: return RP2040_PLATFORM;
+    /* RP2040: 0x04 PLATFORM. RP2350 (Tables 1426, 1427): 0x04 PACKAGE_SEL, 1 = QFN-60 (RP2350A),
+     * and 0x08 PLATFORM, ASIC (bit 1). */
+    case SYSINFO_PLATFORM: return membus_rp2350_mode ? 1u : RP2040_PLATFORM;
+    case 0x08:             return membus_rp2350_mode ? 2u : 0u;
     case SYSINFO_GITREF:   return 0x00000001;
     default:               return 0;
     }
@@ -1187,9 +1190,9 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return;
     }
-    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_XIP_SIZE) return;
-    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_XIP_SIZE) return;
-    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_XIP_SIZE) return;
+    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) return;
+    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) return;
+    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) return;
 
     /* XIP cache control registers */
     if (addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20) {
@@ -1871,19 +1874,19 @@ uint32_t mem_read32(uint32_t addr) {
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_XIP_SIZE) {
+    if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) {
         uint32_t offset = addr - XIP_NOALLOC_BASE;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_XIP_SIZE) {
+    if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) {
         uint32_t offset = addr - XIP_NOCACHE_BASE;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
-    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_XIP_SIZE) {
+    if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) {
         uint32_t offset = addr - XIP_NOCACHE_NOALLOC;
         uint32_t val;
         memcpy(&val, &cpu.flash[offset], 4);

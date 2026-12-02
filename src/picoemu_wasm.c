@@ -101,8 +101,10 @@ void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
             int routed = fn == 5 || fn == 6 || fn == 7 || (membus_rp2350_mode && fn == 8);
             int out = routed && !!(gpio_state.gpio_out & bit);
             int oe = routed && !!(gpio_state.gpio_oe & bit);
-            unsigned outover = (ctrl >> 8) & 3u;
-            unsigned oeover = (ctrl >> 12) & 3u;
+            /* GPIO_CTRL: RP2040 OUTOVER 9:8, OEOVER 13:12; RP2350 OUTOVER 13:12,
+             * OEOVER 15:14 (RP2350 datasheet IO_BANK0 GPIO0_CTRL). */
+            unsigned outover = (ctrl >> (membus_rp2350_mode ? 12 : 8)) & 3u;
+            unsigned oeover = (ctrl >> (membus_rp2350_mode ? 14 : 12)) & 3u;
             if (outover == 1) out = !out;
             else if (outover >= 2) out = outover == 3;
             if (oeover == 1) oe = !oe;
@@ -448,7 +450,10 @@ int picoemu_load_uf2(const uint8_t *data, int len) {
     fclose(f);
     int ret = load_uf2("/tmp/fw.uf2");
     // load_uf2 sets detected_arch and flash; sync membus mode if RP2350
-    if (loader_detected_arch() == FW_ARCH_RV32) membus_rp2350_mode = 1;
+    if (loader_detected_arch() == FW_ARCH_RV32) {
+        membus_rp2350_mode = 1;
+        membus_rp2350_arm = 0;
+    }
     return ret;
 }
 
