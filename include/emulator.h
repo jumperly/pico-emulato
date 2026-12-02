@@ -217,6 +217,14 @@ typedef struct {
     uint32_t exception_sp;          /* Saved SP for exception handling */
     int in_handler_mode;            /* True if currently in ISR */
 
+    /* Each M33 core has its own FPU / MVE registers and DCP operands. */
+    uint32_t vfp_s[32];
+    uint32_t vfp_fpscr;
+    uint32_t mve_vpr;
+    uint64_t dcp_x, dcp_y, dcp_ef;
+    uint8_t dcp_from_int;
+    uint8_t dcp_rmode;
+
 } cpu_state_dual_t;
 
 extern cpu_state_dual_t cores[NUM_CORES];

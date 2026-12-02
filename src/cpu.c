@@ -1785,6 +1785,12 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->dcp_from_int = cpu.dcp_from_int; ctx->dcp_rmode = cpu.dcp_rmode;
 
     memcpy(cpu.r, cores[core_id].r, sizeof(cpu.r));
+    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
+    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
+    cpu.mve_vpr = cores[core_id].mve_vpr;
+    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
+    cpu.dcp_ef = cores[core_id].dcp_ef;
+    cpu.dcp_from_int = cores[core_id].dcp_from_int; cpu.dcp_rmode = cores[core_id].dcp_rmode;
     cpu.xpsr          = cores[core_id].xpsr;
     cpu.vtor          = cores[core_id].vtor;
     cpu.step_count    = cores[core_id].step_count;
@@ -1829,6 +1835,12 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cores[core_id].it_pos        = cpu.it_pos;
     cores[core_id].it_len        = cpu.it_len;
     cores[core_id].is_halted     = (cpu.r[15] == 0xFFFFFFFF);
+    memcpy(cores[core_id].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
+    cores[core_id].vfp_fpscr = cpu.vfp_fpscr;
+    cores[core_id].mve_vpr = cpu.mve_vpr;
+    cores[core_id].dcp_x = cpu.dcp_x; cores[core_id].dcp_y = cpu.dcp_y;
+    cores[core_id].dcp_ef = cpu.dcp_ef;
+    cores[core_id].dcp_from_int = cpu.dcp_from_int; cores[core_id].dcp_rmode = cpu.dcp_rmode;
 
     memcpy(cpu.r, ctx->r, sizeof(cpu.r));
     cpu.xpsr = ctx->xpsr;
@@ -1899,6 +1911,12 @@ void cpu_step_core(int core_id) {
     cpu.it_mask = cores[core_id].it_mask;
     cpu.it_pos = cores[core_id].it_pos;
     cpu.it_len = cores[core_id].it_len;
+    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
+    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
+    cpu.mve_vpr = cores[core_id].mve_vpr;
+    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
+    cpu.dcp_ef = cores[core_id].dcp_ef;
+    cpu.dcp_from_int = cores[core_id].dcp_from_int; cpu.dcp_rmode = cores[core_id].dcp_rmode;
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -1908,6 +1926,12 @@ void cpu_step_core(int core_id) {
     set_active_core(core_id);
 
     cpu_step();
+    memcpy(cores[core_id].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
+    cores[core_id].vfp_fpscr = cpu.vfp_fpscr;
+    cores[core_id].mve_vpr = cpu.mve_vpr;
+    cores[core_id].dcp_x = cpu.dcp_x; cores[core_id].dcp_y = cpu.dcp_y;
+    cores[core_id].dcp_ef = cpu.dcp_ef;
+    cores[core_id].dcp_from_int = cpu.dcp_from_int; cores[core_id].dcp_rmode = cpu.dcp_rmode;
 
     memcpy(cores[core_id].r, cpu.r, sizeof(cpu.r));
     cores[core_id].xpsr = cpu.xpsr;
@@ -2126,6 +2150,12 @@ void cpu_reset_core(int core_id) {
     c->exception_depth = 0;
     memset(c->exception_stack, 0, sizeof(c->exception_stack));
     memset(c->it_stack, 0, sizeof(c->it_stack));
+    memset(c->vfp_s, 0, sizeof(c->vfp_s));
+    c->vfp_fpscr = 0;
+    c->mve_vpr = 0;
+    c->dcp_x = c->dcp_y = c->dcp_ef = 0;
+    c->dcp_from_int = 0;
+    c->dcp_rmode = 0;
 
     if (core_id == CORE0) {
         if (boot2_detected) {
