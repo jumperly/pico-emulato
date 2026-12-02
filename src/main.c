@@ -1293,6 +1293,7 @@ skip_fuse:
         m33_init_overlay();
         /* Enable RP2350 mode in shared membus */
         membus_rp2350_mode = 1;
+        membus_rp2350_arm = 1;
         /* Patch ROM for RP2350 format (32-bit pointers, RP2350 functions) */
         rom_patch_rp2350_arm();
         /* Set up 520KB SRAM: allocate static buffer and redirect ARM membus */

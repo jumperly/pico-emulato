@@ -137,6 +137,7 @@ typedef struct {
 } cpu_state_t;
 
 extern cpu_state_t cpu;
+extern int membus_rp2350_arm;
 
 /* RP2350 mode flags and peripheral state */
 extern int membus_rp2350_mode;

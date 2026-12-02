@@ -35,6 +35,9 @@ int uart_match(uint32_t addr) {
             return 0;
         if (base >= RP2350_UART1_BASE && base < RP2350_UART1_BASE + UART_BLOCK_SIZE)
             return 1;
+        /* On the M33 bus the RP2040 bases are other blocks:
+         * RP2040 UART1 (0x40038000) is the RP2350 PADS_BANK0. */
+        if (membus_rp2350_arm) return -1;
     }
     if (base >= UART0_BASE && base < UART0_BASE + UART_BLOCK_SIZE)
         return 0;

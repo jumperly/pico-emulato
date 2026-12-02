@@ -399,6 +399,7 @@ int picoemu_init(int arch) {
 
     if (arch == ARCH_RV32) {
         membus_rp2350_mode = 1;
+        membus_rp2350_arm = 0;
         rv_membus_init(&rv_bus, cpu.flash, FLASH_SIZE_MAX, timing_config.cycles_per_us);
         rv_bootrom_init(rv_bus.rom, rv_bus.rom_size, RP2350_FLASH_BASE, RP2350_SRAM_END);
         rv_icache_init(&rv_icache);
@@ -413,6 +414,7 @@ int picoemu_init(int arch) {
         gdb_rv_harts[1] = &rv_cores[1];
     } else {
         membus_rp2350_mode = (arch == ARCH_M33) ? 1 : 0;
+        membus_rp2350_arm = membus_rp2350_mode;
         gdb_is_riscv = 0;
         /* M33 overlay (mirrors main.c): without the 520KB SRAM, RP2350
          * peripherals and ROM patch, RP2350 firmware dies instantly with

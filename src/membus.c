@@ -51,6 +51,11 @@ int mem_debug_unmapped = 0;  /* Set via -debug-mem flag */
  * RP2350-specific peripherals are routed through rp2350_periph.
  * Set by main.c when -arch m33 or -arch rv32. */
 int membus_rp2350_mode = 0;
+/* RP2350 ARM: the M33 cores put native RP2350 addresses on this bus, so
+ * the RP2040 bases of moved blocks belong to other blocks (RP2040 UART1 at
+ * 0x40038000 is PADS_BANK0 here). The RV32 bus translates RP2350 addresses
+ * to the RP2040 ones before calling in and keeps this at 0. */
+int membus_rp2350_arm = 0;
 
 /* RP2350 peripheral state pointer (set by main.c for M33 mode) */
 #include "rp2350_rv/rp2350_periph.h"

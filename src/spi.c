@@ -34,6 +34,9 @@ int spi_match(uint32_t addr) {
             return 0;
         if (base >= RP2350_SPI1_BASE && base < RP2350_SPI1_BASE + SPI_BLOCK_SIZE)
             return 1;
+        /* On the M33 bus the RP2040 bases are other blocks:
+         * RP2040 SPI1 (0x40040000) is the RP2350 PADS_QSPI. */
+        if (membus_rp2350_arm) return -1;
     }
     if (base >= SPI0_BASE && base < SPI0_BASE + SPI_BLOCK_SIZE)
         return 0;
