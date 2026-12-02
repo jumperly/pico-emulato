@@ -23,6 +23,9 @@ int cyw43_no_fake_dhcp = 0;
 static int host_scan_only = 0;
 static uint32_t host_wl_gpio_in = 0;
 static int host_reg_on = 0;
+/* 1 once a host board drives WL_REG_ON (cyw43_host_scan_only called): the
+ * chip then answers the bus only while REG_ON is high. */
+static int host_managed = 0;
 static char host_probe_ssid[CYW43_MAX_SSID_LEN + 1];
 static uint32_t host_probe_count = 0;
 static void cyw43_add_default_scan_results(void);
@@ -3545,6 +3548,7 @@ void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
 }
 
 void cyw43_host_scan_only(int on) {
+    host_managed = 1;
     host_scan_only = on ? 1 : 0;
     if (host_scan_only) cyw43.scan_count = 0;
 }
@@ -3564,8 +3568,13 @@ void cyw43_host_power(int on) {
     host_reg_on = on;
     if (on) return;
     /* REG_ON low: the chip is off. Its registers, firmware RAM, link and
-     * WL_GPIO outputs are gone; the next REG_ON high starts from reset. */
+     * WL_GPIO outputs are gone; the next REG_ON high starts from reset. The
+     * PIO state machine that clocks the bus is the RP2040's, not the chip's:
+     * keep which one it is. */
+    int pio_num = cyw43.pio_num, pio_sm = cyw43.pio_sm;
     cyw43_reset();
+    cyw43.pio_num = pio_num;
+    cyw43.pio_sm = pio_sm;
     cyw43_pio_sm_restart();
     if (!host_scan_only) cyw43_add_default_scan_results();
 }
@@ -3683,6 +3692,8 @@ void cyw43_pio_sm_restart(void) {
 
 void cyw43_pio_tx_write(uint32_t val) {
     if (!cyw43.enabled) return;
+    /* A chip held in reset by its board (REG_ON low) ignores the bus. */
+    if (host_managed && !host_reg_on) return;
 
     /* Skip the pre-DMA bit-count words (from pio_sm_put for X/Y registers) */
     if (pio_pre_dma_skip > 0) {
@@ -3840,6 +3851,7 @@ void cyw43_pio_tx_write(uint32_t val) {
 
 uint32_t cyw43_pio_rx_read(void) {
     if (!cyw43.enabled) return 0;
+    if (host_managed && !host_reg_on) return 0;
 
     if (pio_cyw43_phase == PIO_CYW43_READ && pio_resp_idx < pio_resp_count) {
         uint32_t val = pio_resp_buf[pio_resp_idx++];
@@ -3853,6 +3865,8 @@ uint32_t cyw43_pio_rx_read(void) {
 }
 
 int cyw43_pio_rx_ready(void) {
+    /* A chip held in reset by its board (REG_ON low) does not drive the bus. */
+    if (host_managed && !host_reg_on) return 0;
     return (pio_cyw43_phase == PIO_CYW43_READ && pio_resp_idx < pio_resp_count);
 }
 
