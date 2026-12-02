@@ -792,6 +792,32 @@ static void init_dispatch_table(void) {
  * Single-Core Initialization & Reset
  * ======================================================================== */
 
+/* The core whose VFP / MVE / DCP registers are live in `cpu`, -1 for none. Each M33 core has its
+ * own FPU state; it moves between `cpu` and cores[] only when another core steps, so the per
+ * instruction core switch costs nothing on a single active core. The Cortex-M0+ (RP2040) has no
+ * FPU: there the registers stay where they are. */
+static int fp_live_core = -1;
+
+static void fp_switch_to(int core_id) {
+    if (!membus_rp2350_arm || fp_live_core == core_id) return;
+    if (fp_live_core >= 0) {
+        int owner = fp_live_core;
+        memcpy(cores[owner].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
+        cores[owner].vfp_fpscr = cpu.vfp_fpscr;
+        cores[owner].mve_vpr = cpu.mve_vpr;
+        cores[owner].dcp_x = cpu.dcp_x; cores[owner].dcp_y = cpu.dcp_y;
+        cores[owner].dcp_ef = cpu.dcp_ef;
+        cores[owner].dcp_from_int = cpu.dcp_from_int; cores[owner].dcp_rmode = cpu.dcp_rmode;
+    }
+    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
+    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
+    cpu.mve_vpr = cores[core_id].mve_vpr;
+    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
+    cpu.dcp_ef = cores[core_id].dcp_ef;
+    cpu.dcp_from_int = cores[core_id].dcp_from_int; cpu.dcp_rmode = cores[core_id].dcp_rmode;
+    fp_live_core = core_id;
+}
+
 void cpu_init(void) {
     memset(cpu.r, 0, sizeof(cpu.r));
     cpu.xpsr = 0x01000000; /* Thumb bit */
@@ -813,6 +839,7 @@ void cpu_init(void) {
     cpu.dcp_ef = 0;
     cpu.dcp_from_int = 0;
     cpu.dcp_rmode = 0;
+    fp_live_core = -1;
     cpu.vtor = 0x10000100;
 
     /* Initialize memory bus to use cpu.ram */
@@ -1691,6 +1718,7 @@ void dual_core_init(void) {
      * thread count), NOT firmware state — resetting it here silently
      * discarded -cores 2 (emulated cores stayed 1). Preserve it. */
     active_core = CORE0;
+    fp_live_core = -1;
 
     /* Initialize core structures */
     for (int i = 0; i < NUM_CORES; i++) {
@@ -1778,19 +1806,9 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->it_pos = cpu.it_pos;
     ctx->it_len = cpu.it_len;
     ctx->active_core = get_active_core();
-    memcpy(ctx->vfp_s, cpu.vfp_s, sizeof(ctx->vfp_s));
-    ctx->vfp_fpscr = cpu.vfp_fpscr;
-    ctx->mve_vpr = cpu.mve_vpr;
-    ctx->dcp_x = cpu.dcp_x; ctx->dcp_y = cpu.dcp_y; ctx->dcp_ef = cpu.dcp_ef;
-    ctx->dcp_from_int = cpu.dcp_from_int; ctx->dcp_rmode = cpu.dcp_rmode;
 
     memcpy(cpu.r, cores[core_id].r, sizeof(cpu.r));
-    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
-    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
-    cpu.mve_vpr = cores[core_id].mve_vpr;
-    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
-    cpu.dcp_ef = cores[core_id].dcp_ef;
-    cpu.dcp_from_int = cores[core_id].dcp_from_int; cpu.dcp_rmode = cores[core_id].dcp_rmode;
+    fp_switch_to(core_id);
     cpu.xpsr          = cores[core_id].xpsr;
     cpu.vtor          = cores[core_id].vtor;
     cpu.step_count    = cores[core_id].step_count;
@@ -1835,12 +1853,6 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cores[core_id].it_pos        = cpu.it_pos;
     cores[core_id].it_len        = cpu.it_len;
     cores[core_id].is_halted     = (cpu.r[15] == 0xFFFFFFFF);
-    memcpy(cores[core_id].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
-    cores[core_id].vfp_fpscr = cpu.vfp_fpscr;
-    cores[core_id].mve_vpr = cpu.mve_vpr;
-    cores[core_id].dcp_x = cpu.dcp_x; cores[core_id].dcp_y = cpu.dcp_y;
-    cores[core_id].dcp_ef = cpu.dcp_ef;
-    cores[core_id].dcp_from_int = cpu.dcp_from_int; cores[core_id].dcp_rmode = cpu.dcp_rmode;
 
     memcpy(cpu.r, ctx->r, sizeof(cpu.r));
     cpu.xpsr = ctx->xpsr;
@@ -1856,11 +1868,6 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cpu.it_mask = ctx->it_mask;
     cpu.it_pos = ctx->it_pos;
     cpu.it_len = ctx->it_len;
-    memcpy(cpu.vfp_s, ctx->vfp_s, sizeof(cpu.vfp_s));
-    cpu.vfp_fpscr = ctx->vfp_fpscr;
-    cpu.mve_vpr = ctx->mve_vpr;
-    cpu.dcp_x = ctx->dcp_x; cpu.dcp_y = ctx->dcp_y; cpu.dcp_ef = ctx->dcp_ef;
-    cpu.dcp_from_int = ctx->dcp_from_int; cpu.dcp_rmode = ctx->dcp_rmode;
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -1888,12 +1895,6 @@ void cpu_step_core(int core_id) {
     uint32_t saved_primask = cpu.primask;
     uint32_t saved_faultmask = cpu.faultmask;
     uint32_t saved_control = cpu.control;
-    uint32_t saved_vfp_s[32];
-    memcpy(saved_vfp_s, cpu.vfp_s, sizeof(saved_vfp_s));
-    uint32_t saved_fpscr = cpu.vfp_fpscr;
-    uint32_t saved_vpr = cpu.mve_vpr;
-    uint64_t saved_dx = cpu.dcp_x, saved_dy = cpu.dcp_y, saved_def = cpu.dcp_ef;
-    uint8_t saved_dfi = cpu.dcp_from_int, saved_drm = cpu.dcp_rmode;
     uint32_t saved_it = (uint32_t)cpu.it_base | ((uint32_t)cpu.it_mask << 4) |
                         ((uint32_t)cpu.it_pos << 8) | ((uint32_t)cpu.it_len << 12);
 
@@ -1911,12 +1912,7 @@ void cpu_step_core(int core_id) {
     cpu.it_mask = cores[core_id].it_mask;
     cpu.it_pos = cores[core_id].it_pos;
     cpu.it_len = cores[core_id].it_len;
-    memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
-    cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
-    cpu.mve_vpr = cores[core_id].mve_vpr;
-    cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
-    cpu.dcp_ef = cores[core_id].dcp_ef;
-    cpu.dcp_from_int = cores[core_id].dcp_from_int; cpu.dcp_rmode = cores[core_id].dcp_rmode;
+    fp_switch_to(core_id);
 
     if (membus_rp2350_mode && rp2350_sram_ptr) {
         mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
@@ -1926,12 +1922,6 @@ void cpu_step_core(int core_id) {
     set_active_core(core_id);
 
     cpu_step();
-    memcpy(cores[core_id].vfp_s, cpu.vfp_s, sizeof(cpu.vfp_s));
-    cores[core_id].vfp_fpscr = cpu.vfp_fpscr;
-    cores[core_id].mve_vpr = cpu.mve_vpr;
-    cores[core_id].dcp_x = cpu.dcp_x; cores[core_id].dcp_y = cpu.dcp_y;
-    cores[core_id].dcp_ef = cpu.dcp_ef;
-    cores[core_id].dcp_from_int = cpu.dcp_from_int; cores[core_id].dcp_rmode = cpu.dcp_rmode;
 
     memcpy(cores[core_id].r, cpu.r, sizeof(cpu.r));
     cores[core_id].xpsr = cpu.xpsr;
@@ -1960,11 +1950,6 @@ void cpu_step_core(int core_id) {
     cpu.primask = saved_primask;
     cpu.faultmask = saved_faultmask;
     cpu.control = saved_control;
-    memcpy(cpu.vfp_s, saved_vfp_s, sizeof(cpu.vfp_s));
-    cpu.vfp_fpscr = saved_fpscr;
-    cpu.mve_vpr = saved_vpr;
-    cpu.dcp_x = saved_dx; cpu.dcp_y = saved_dy; cpu.dcp_ef = saved_def;
-    cpu.dcp_from_int = saved_dfi; cpu.dcp_rmode = saved_drm;
     cpu.it_base = saved_it & 0xF;
     cpu.it_mask = (saved_it >> 4) & 0xF;
     cpu.it_pos = (saved_it >> 8) & 0xF;
@@ -2156,6 +2141,7 @@ void cpu_reset_core(int core_id) {
     c->dcp_x = c->dcp_y = c->dcp_ef = 0;
     c->dcp_from_int = 0;
     c->dcp_rmode = 0;
+    if (fp_live_core == core_id) fp_live_core = -1;
 
     if (core_id == CORE0) {
         if (boot2_detected) {
