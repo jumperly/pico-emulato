@@ -607,6 +607,21 @@ void gpio_write32(uint32_t addr, uint32_t val) {
     {
         uint32_t iobase = membus_rp2350_mode ? IO_BANK0_BASE_RP2350 : IO_BANK0_BASE;
         uint32_t iosize = membus_rp2350_mode ? 0x180u : 0xF0u;
+        /* Atomic aliases (XOR +0x1000, SET +0x2000, CLR +0x3000) reach GPIO_CTRL too: the SDK's
+         * gpio_set_outover / oeover / inover / irqover use hw_write_masked (an XOR write). */
+        uint32_t ctrl_alias = REG_ALIAS_RW_BITS;
+        if (addr >= iobase + REG_ALIAS_CLR_BITS && addr < iobase + REG_ALIAS_CLR_BITS + iosize) {
+            ctrl_alias = REG_ALIAS_CLR_BITS;
+            addr -= REG_ALIAS_CLR_BITS;
+        } else if (addr >= iobase + REG_ALIAS_SET_BITS &&
+                   addr < iobase + REG_ALIAS_SET_BITS + iosize) {
+            ctrl_alias = REG_ALIAS_SET_BITS;
+            addr -= REG_ALIAS_SET_BITS;
+        } else if (addr >= iobase + REG_ALIAS_XOR_BITS &&
+                   addr < iobase + REG_ALIAS_XOR_BITS + iosize) {
+            ctrl_alias = REG_ALIAS_XOR_BITS;
+            addr -= REG_ALIAS_XOR_BITS;
+        }
         if (addr >= iobase && addr < iobase + iosize) {
             uint32_t offset = addr - iobase;
             uint32_t pin = offset / 8;
@@ -618,7 +633,13 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     (void)val;
                 } else if (reg == GPIO_CTRL_OFFSET) {
                     /* Store full CTRL (FUNCSEL + overrides) */
-                    gpio_state.pins[pin].ctrl = val;
+                    uint32_t *ctrl = &gpio_state.pins[pin].ctrl;
+                    switch (ctrl_alias) {
+                    case REG_ALIAS_SET_BITS: *ctrl |= val; break;
+                    case REG_ALIAS_CLR_BITS: *ctrl &= ~val; break;
+                    case REG_ALIAS_XOR_BITS: *ctrl ^= val; break;
+                    default:                 *ctrl = val; break;
+                    }
                     PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
 #ifdef __EMSCRIPTEN__
                     extern void picoemu_bridge_pwm_changed(void);
