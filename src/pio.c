@@ -92,7 +92,13 @@ static void sm_clear_fifos(pio_sm_t *s) {
 
 int pio_dreq(unsigned request) {
     if (request >= 16) return 0;
-    pio_sm_t *s = &pio_state[request / 8].sm[request & 3];
+    int pio_num = (int)(request / 8), sm = (int)(request & 3);
+    /* CYW43 intercept: the gSPI model is this SM's FIFO (as FSTAT reports
+     * it): TX always accepts, RX has a word while the model serves one.
+     * Paced DMA (the product bridge) waits on these DREQs. */
+    if (cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm)
+        return (request & 4) ? cyw43_pio_rx_ready() : 1;
+    pio_sm_t *s = &pio_state[pio_num].sm[sm];
     return (request & 4) ? !fifo_empty(&s->rx_fifo) : !fifo_full(&s->tx_fifo);
 }
 
