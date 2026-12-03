@@ -56,6 +56,9 @@ gpio_state_t gpio_state;
  * read from it regardless of OE. */
 static uint32_t gpio_driven_mask = 0;
 
+/* Each core's IO_IRQ_BANK0 line as of the last check (gpio_check_irq). */
+static uint8_t gpio_bank0_line[2];
+
 void gpio_mark_driven(uint8_t pin) {
     if (pin < NUM_GPIO_PINS) gpio_driven_mask |= (1u << (uint32_t)pin);
 }
@@ -105,6 +108,7 @@ void gpio_init(void) {
 void gpio_reset(void) {
     memset(&gpio_state, 0, sizeof(gpio_state_t));
     gpio_driven_mask = 0;
+    gpio_bank0_line[0] = gpio_bank0_line[1] = 0;
 
     /* Default: all pins as inputs with SIO function */
     for (int i = 0; i < NUM_GPIO_PINS; i++) {
@@ -131,37 +135,42 @@ void gpio_reset(void) {
 #define GPIO_INTR_EDGE_BITS  0xCCCCCCCCu
 #define GPIO_INTR_LEVEL_BITS 0x33333333u
 
-/* The level bits follow the current pin levels (all 6 banks, 48 pins);
- * the latched edge bits stay. Recomputed on every check, so neither an
- * edge acknowledge nor a path that changes a level without an edge
- * leaves them stale. */
+/* Bit j of the low byte of `b` to bit 4j: one bit per INTR nibble. */
+static inline uint32_t gpio_nibble_spread(uint32_t b) {
+    uint32_t x = b & 0xFFu;
+    x = (x | (x << 12)) & 0x000F000Fu;
+    x = (x | (x << 6)) & 0x03030303u;
+    x = (x | (x << 3)) & 0x11111111u;
+    return x;
+}
+
+/* The level bits follow the current pin levels; the latched edge bits
+ * stay. Recomputed on every check, so neither an edge acknowledge nor a
+ * path that changes a level without an edge leaves them stale. The
+ * RP2040 has GPIO 0-29: the INTR3 fields of 30 and 31 are reserved and
+ * read 0 (RP2040 datasheet 2.19.6.1, INTR3). RP2350 mode keeps all 48
+ * pins (the RP2350B; the emulator does not tell the A package apart). */
 static void gpio_refresh_levels(void) {
-    uint32_t lo = gpio_effective_pins();
-    uint32_t hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+    uint64_t pins = (uint64_t)gpio_effective_pins() |
+                    ((uint64_t)((gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+                                (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi)) << 32);
+    uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
     for (int reg = 0; reg < 6; reg++) {
-        uint32_t level_bits = 0;
-        for (int bit = 0; bit < 8; bit++) {
-            int pin = reg * 8 + bit;
-            if (pin >= NUM_GPIO_PINS) break;
-            uint32_t val = pin < 32 ? (lo >> (uint32_t)pin) & 1u
-                                    : (hi >> (uint32_t)(pin - 32)) & 1u;
-            level_bits |= (val ? GPIO_INTR_LEVEL_HIGH : GPIO_INTR_LEVEL_LOW)
-                          << (uint32_t)(bit * 4);
-        }
-        gpio_state.intr[reg] = (gpio_state.intr[reg] & GPIO_INTR_EDGE_BITS) | level_bits;
+        uint32_t v = (uint32_t)(pins >> (reg * 8)) & 0xFFu;
+        uint32_t present = gpio_nibble_spread((uint32_t)(exist >> (reg * 8))) * 0xFu;
+        uint32_t level_bits = (gpio_nibble_spread(v) * GPIO_INTR_LEVEL_HIGH) |
+                              (gpio_nibble_spread(~v) * GPIO_INTR_LEVEL_LOW);
+        gpio_state.intr[reg] = ((gpio_state.intr[reg] & GPIO_INTR_EDGE_BITS) | level_bits)
+                               & present;
     }
 }
 
-/* Recompute INTS (all 6 banks, both cores) and signal each core whose
- * IO_IRQ_BANK0 line is up. Each core has its own line, the OR of its own
- * PROCx_INTS (RP2040 datasheet 2.19.3, RP2350 9.5): an IRQ armed on core
- * 1 does not pend core 0. RP2350 IO_IRQ_BANK0 is NVIC 21, RP2040 is 13:
- * nvic_signal_rp2350_irq_core translates in RP2350 mode so the pending
- * bit lands where the RP2350 guest enabled it (Arduino M33
- * attachInterrupt arms ISER bit 21; firing 13 left the GPIO ISR
- * permanently pending-but-disabled and DHCP stalled after DISCOVER). */
-static void gpio_check_irq_cores(int core_mask) {
+/* Refresh INTR and both cores' PROCx_INTS (all 6 banks); return the
+ * cores whose IO_IRQ_BANK0 line is up (bit 0 core 0, bit 1 core 1).
+ * Each core has its own line, the OR of its own PROCx_INTS (RP2040
+ * datasheet 2.19.3, RP2350 9.5): an IRQ armed on core 1 does not pend
+ * core 0. */
+static int gpio_update_ints(void) {
     uint32_t active0 = 0, active1 = 0;
     gpio_refresh_levels();
     for (int i = 0; i < 6; i++) {
@@ -172,21 +181,46 @@ static void gpio_check_irq_cores(int core_mask) {
         active0 |= gpio_state.proc0_ints[i];
         active1 |= gpio_state.proc1_ints[i];
     }
-    if (active0 && (core_mask & 1)) nvic_signal_rp2350_irq_core(0, IRQ_IO_IRQ_BANK0);
-    if (active1 && (core_mask & 2)) nvic_signal_rp2350_irq_core(1, IRQ_IO_IRQ_BANK0);
+    return (active0 ? 1 : 0) | (active1 ? 2 : 0);
 }
 
-static void gpio_check_irq(void) { gpio_check_irq_cores(3); }
+/* The NVIC takes IO_IRQ_BANK0 as a level-sensitive interrupt: it pends
+ * on a rising edge of the line, or while the line is up and the
+ * interrupt is not active; a line that stays up while its handler runs
+ * pends again only when the handler returns (gpio_irq_exception_return).
+ * Cortex-M0+: ST PM0223 Rev 10 4.2.7 "Hardware and software control of
+ * interrupts"; the M33 NVIC (RP2350) behaves the same. RP2350
+ * IO_IRQ_BANK0 is NVIC 21, RP2040 is 13: nvic_rp2350_irq translates so
+ * the pending bit lands where the RP2350 guest enabled it (Arduino M33
+ * attachInterrupt arms ISER bit 21; firing 13 left the GPIO ISR
+ * permanently pending-but-disabled and DHCP stalled after DISCOVER). */
+static void gpio_check_irq(void) {
+    int lines = gpio_update_ints();
+    uint32_t irq = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
+    for (int c = 0; c < 2; c++) {
+        int up = (lines >> c) & 1;
+        if (up && !nvic_bit_test(nvic_states[c].pending, irq) &&
+            (!gpio_bank0_line[c] || !nvic_bit_test(nvic_states[c].iabr, irq)))
+            nvic_signal_irq_core(c, irq);
+        gpio_bank0_line[c] = (uint8_t)up;
+    }
+}
 
-/* The NVIC cleared IO_IRQ_BANK0 pending on `core` (ICPR): a line that is
- * still up stays pending, as clearing the pending state of a
- * level-sensitive interrupt whose signal is still asserted does not
- * change it (Cortex-M0+: ST PM0223 4.2.7, Arm DUI0662). The Pico SDK
- * irq_set_enabled writes ICPR before ISER, so a level that already holds
- * when gpio_set_irq_enabled_with_callback() (or Arduino-Pico
- * attachInterrupt(), with interrupts masked) arms it must survive. */
-void gpio_irq_line_resample(int core) {
-    if (core == 0 || core == 1) gpio_check_irq_cores(1 << core);
+/* Is `core`'s IO_IRQ_BANK0 line up? Checks (and signals) as any pin or
+ * register change does. */
+int gpio_irq_line_up(int core) {
+    gpio_check_irq();
+    return (core == 0 || core == 1) ? gpio_bank0_line[core] : 0;
+}
+
+/* `core` returns from exception `vector`. For a level-sensitive
+ * interrupt the NVIC samples the line again and pends it while it is
+ * still up (ST PM0223 Rev 10 4.2.7), so a handler that leaves the level
+ * in place re-enters, whether or not it touched a GPIO register. */
+void gpio_irq_exception_return(int core, uint32_t vector) {
+    uint32_t irq = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
+    if (vector == 16u + irq && gpio_irq_line_up(core))
+        nvic_signal_irq_core(core, irq);
 }
 
 /*
@@ -322,7 +356,7 @@ uint32_t gpio_read32(uint32_t addr) {
             int nreg = rp2350 ? 6 : 4;
             if (idx >= 0 && idx < nreg) {
                 /* INTR and INTS show the current levels (no NVIC signal). */
-                if (kind == 0 || kind == 3 || kind == 6) gpio_check_irq_cores(0);
+                if (kind == 0 || kind == 3 || kind == 6) gpio_update_ints();
                 switch (kind) {
                 case 0: return gpio_state.intr[idx];
                 case 1: return gpio_state.proc0_inte[idx];

@@ -602,14 +602,22 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             {
                 uint32_t grp = (addr - NVIC_ICPR) / 4;
                 if (grp < 2) {
+                    /* IO_IRQ_BANK0 is a level line: clearing the pending
+                     * state of a level-sensitive interrupt whose signal is
+                     * still asserted does not change it (ST PM0223 Rev 10
+                     * 4.2.7). The Pico SDK irq_set_enabled() writes ICPR
+                     * before ISER, so a level that already holds when
+                     * gpio_set_irq_enabled_with_callback() (or Arduino-Pico
+                     * attachInterrupt(), interrupts masked) arms it stays. */
+                    uint32_t bank0 = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
+                    uint32_t bank0_bit = 1u << (bank0 % 32u);
+                    if (grp == bank0 / 32u && (val & bank0_bit) &&
+                        gpio_irq_line_up(get_active_core()))
+                        val &= ~bank0_bit;
                     ns->pending[grp] &= ~val;
                     if (cpu.debug_enabled)
                         printf("[NVIC] Core %d: Write ICPR%u: 0x%X, pending mask now=0x%X%08X\n",
                                get_active_core(), grp, val, ns->pending[1], ns->pending[0]);
-                    /* IO_IRQ_BANK0 is a level line: still up, it pends again. */
-                    uint32_t bank0 = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
-                    if (grp == bank0 / 32u && (val & (1u << (bank0 % 32u))))
-                        gpio_irq_line_resample(get_active_core());
                 }
             }
             break;
@@ -813,6 +821,9 @@ void nvic_signal_irq(uint32_t irq) {
 void nvic_signal_irq_core(int core, uint32_t irq) {
     if (irq < NUM_EXTERNAL_IRQS_M33 && (core == 0 || core == 1)) {
         irq_signal_count++;
+        if (cpu.debug_enabled)
+            printf("[NVIC] *** SIGNAL IRQ %u core %d (count=%u) ***\n",
+                   irq, core, irq_signal_count);
         last_irq_signal = irq;
         if (__builtin_expect(irq_latency_enabled, 0))
             irq_latency_pend(irq);

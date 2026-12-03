@@ -18,6 +18,7 @@
 #include "thumb32.h"
 #include "timer.h"
 #include "nvic.h"
+#include "gpio.h"
 #include "rom.h"
 #include "rtc.h"
 #include "pwm.h"
@@ -1196,6 +1197,10 @@ void cpu_exception_return(uint32_t lr_value) {
     }
 
     if (return_mode == 0x9 || return_mode == 0x1 || return_mode == 0xD) {
+
+        /* A level line (IO_IRQ_BANK0) still up when its handler returns
+         * pends again; the tail-chain below then re-enters the handler. */
+        gpio_irq_exception_return(ac, cpu.current_irq);
 
         /* ================================================================
          * Tail-chaining: before unstacking, check if another exception is

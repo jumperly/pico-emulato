@@ -2978,32 +2978,62 @@ TEST(test_gpio_input_level_irq) {
     PASS();
 }
 
-/* RP2040 IO_BANK0: INTR0 @0xF0, PROC0_INTE0 @0x100, PROC1_INTE0 @0x130.
- * GPIO5 owns bits 20-23 of word 0: LEVEL_LOW 20, LEVEL_HIGH 21,
- * EDGE_LOW 22, EDGE_HIGH 23; GPIO6 bits 24-27. */
+/* RP2040 IO_BANK0: INTR0 @0xF0, PROC0_INTE0 @0x100, PROC0_INTS0 @0x120,
+ * PROC1_INTE0 @0x130, PROC1_INTS0 @0x150. GPIO5 owns bits 20-23 of word
+ * 0: LEVEL_LOW 20, LEVEL_HIGH 21, EDGE_LOW 22, EDGE_HIGH 23; GPIO6 bits
+ * 24-27. IO_IRQ_BANK0 is IRQ 13, exception vector 29. */
 #define TEST_GPIO5_LEVEL_HIGH (0x2u << 20)
 #define TEST_GPIO5_EDGES      (0xCu << 20)
 #define TEST_GPIO6_EDGE_HIGH  (0x8u << 24)
+#define TEST_BANK0_IRQ        13u
+#define TEST_BANK0_BIT        (1u << TEST_BANK0_IRQ)
+#define TEST_BANK0_HANDLER    (FLASH_BASE + 0x2A0)
 
-TEST(test_gpio_level_irq_survives_ack) {
-    /* The SDK handler acknowledges every event it saw (INTR W1C), the
-     * level ones too: a held level stays in INTR and pends again, so
-     * the handler re-enters until the level goes or is disarmed. */
+/* GPIO5 held high, LEVEL_HIGH armed on core 0, IO_IRQ_BANK0 enabled and
+ * entered: the handler is active and nothing is pending. */
+static void enter_gpio5_level_handler(void) {
     reset_cpu();
+    install_vector_handler(16 + TEST_BANK0_IRQ, TEST_BANK0_HANDLER);
     gpio_set_direction(5, 0);
     gpio_set_input_pin(5, 1);
     mem_write32(IO_BANK0_BASE + 0x100 + 0x2000, TEST_GPIO5_LEVEL_HIGH);
-    nvic_write_register(NVIC_ISER, 1u << 13);
-    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "held level pends");
-    nvic_clear_pending(13); /* exception entry */
+    nvic_write_register(NVIC_ISER, TEST_BANK0_BIT);
+    cpu_step();
+}
+
+TEST(test_gpio_level_irq_reenters_on_return) {
+    /* A held level is sampled again when its handler returns: a handler
+     * that leaves it (even one that touches no GPIO register) re-enters,
+     * and once the level goes the return reaches thread mode. */
+    enter_gpio5_level_handler();
+    ASSERT_EQ(16 + TEST_BANK0_IRQ, cpu.current_irq, "held level enters the handler");
+    ASSERT_EQ(TEST_BANK0_HANDLER, cpu.r[15], "PC at the handler");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "entry clears pending");
+    cpu_exception_return(0xFFFFFFF9);
+    ASSERT_EQ(16 + TEST_BANK0_IRQ, cpu.current_irq, "level still up: tail-chains back");
+    ASSERT_EQ(TEST_BANK0_HANDLER, cpu.r[15], "PC at the handler again");
+    gpio_set_input_pin(5, 0);
+    cpu_exception_return(0xFFFFFFF9);
+    ASSERT_EQ(0xFFFFFFFF, cpu.current_irq, "level gone: back to thread mode");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "level gone: nothing pends");
+    PASS();
+}
+
+TEST(test_gpio_level_irq_ack_in_handler) {
+    /* The SDK handler acknowledges every event it saw (INTR W1C), the
+     * level ones too: LEVEL_HIGH is read-only and stays, but a line that
+     * stays up while the handler runs does not pend. When the callback
+     * then disarms the level, the return does not re-enter. */
+    enter_gpio5_level_handler();
     mem_write32(IO_BANK0_BASE + 0xF0, TEST_GPIO5_LEVEL_HIGH);
     ASSERT_EQ(TEST_GPIO5_LEVEL_HIGH, gpio_read32(IO_BANK0_BASE + 0xF0) & (0xFu << 20),
               "LEVEL_HIGH is read-only in INTR0");
-    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "acknowledged level pends again");
-    nvic_clear_pending(13);
-    gpio_set_input_pin(5, 0);
-    ASSERT_EQ(0u, gpio_read32(IO_BANK0_BASE + 0x120) & (0xFu << 20), "level gone: INTS0 clear");
-    ASSERT_EQ(0u, nvic_states[0].pending[0] & (1u << 13), "level gone: nothing pends");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "held line while active: no pend");
+    mem_write32(IO_BANK0_BASE + 0x100 + 0x3000, TEST_GPIO5_LEVEL_HIGH); /* INTE CLR */
+    ASSERT_EQ(0u, gpio_read32(IO_BANK0_BASE + 0x120) & (0xFu << 20), "disarmed: INTS0 clear");
+    cpu_exception_return(0xFFFFFFF9);
+    ASSERT_EQ(0xFFFFFFFF, cpu.current_irq, "disarmed: no extra entry");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "disarmed: nothing pends");
     PASS();
 }
 
@@ -3021,21 +3051,41 @@ TEST(test_gpio_intr_w1c_clears_only_edges) {
     PASS();
 }
 
-TEST(test_gpio_icpr_repends_held_level) {
+TEST(test_gpio_intr_reserved_pins_rp2040) {
+    /* The RP2040 has GPIO 0-29: the INTR3 fields of 30 and 31 are
+     * reserved and read 0, whatever the input latch holds. */
+    reset_cpu();
+    ASSERT_EQ(0u, gpio_read32(IO_BANK0_BASE + 0xFC) & 0xFF000000u, "INTR3 bits 31:24 read 0");
+    ASSERT_TRUE(gpio_read32(IO_BANK0_BASE + 0xFC) & 0x00FFFFFFu, "GPIO 24-29 report a level");
+    PASS();
+}
+
+TEST(test_gpio_icpr_keeps_held_level) {
     /* irq_set_enabled() writes ICPR before ISER (Pico SDK hardware_irq):
-     * a level that already holds when the IRQ is armed must stay pending,
-     * as the NVIC pends a HIGH line that is not active. */
+     * ICPR does not change a level-sensitive interrupt whose signal is
+     * still asserted, so a level that already holds when the IRQ is
+     * armed stays pending. Once the level goes, ICPR clears it. */
     reset_cpu();
     gpio_set_direction(5, 0);
     gpio_set_input_pin(5, 1);
     mem_write32(IO_BANK0_BASE + 0x100 + 0x2000, TEST_GPIO5_LEVEL_HIGH);
-    nvic_write_register(NVIC_ICPR, 1u << 13);
-    nvic_write_register(NVIC_ISER, 1u << 13);
-    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "held level survives ICPR");
-    nvic_clear_pending(13);
+    nvic_write_register(NVIC_ICPR, TEST_BANK0_BIT);
+    nvic_write_register(NVIC_ISER, TEST_BANK0_BIT);
+    ASSERT_TRUE(nvic_states[0].pending[0] & TEST_BANK0_BIT, "held level survives ICPR");
     gpio_set_input_pin(5, 0);
-    nvic_write_register(NVIC_ICPR, 1u << 13);
-    ASSERT_EQ(0u, nvic_states[0].pending[0] & (1u << 13), "no level: ICPR clears");
+    nvic_write_register(NVIC_ICPR, TEST_BANK0_BIT);
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "no level: ICPR clears");
+    PASS();
+}
+
+TEST(test_gpio_icpr_in_handler_held_level) {
+    /* ICPR from the handler of a held level: active, not pending, signal
+     * asserted - the state does not change, so nothing pends until the
+     * return samples the line. */
+    enter_gpio5_level_handler();
+    nvic_write_register(NVIC_ICPR, TEST_BANK0_BIT);
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "ICPR in the handler: no pend");
+    ASSERT_TRUE(nvic_states[0].iabr[0] & TEST_BANK0_BIT, "still active");
     PASS();
 }
 
@@ -3047,8 +3097,8 @@ TEST(test_gpio_irq_per_core_line) {
     gpio_set_input_pin(6, 0);
     mem_write32(IO_BANK0_BASE + 0x130 + 0x2000, TEST_GPIO6_EDGE_HIGH);
     gpio_set_input_pin(6, 1);
-    ASSERT_TRUE(nvic_states[1].pending[0] & (1u << 13), "core 1 pends");
-    ASSERT_EQ(0u, nvic_states[0].pending[0] & (1u << 13), "core 0 does not");
+    ASSERT_TRUE(nvic_states[1].pending[0] & TEST_BANK0_BIT, "core 1 pends");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & TEST_BANK0_BIT, "core 0 does not");
     ASSERT_EQ(TEST_GPIO6_EDGE_HIGH, gpio_read32(IO_BANK0_BASE + 0x150) & (0xFu << 24),
               "PROC1_INTS0 holds the edge");
     ASSERT_EQ(0u, gpio_read32(IO_BANK0_BASE + 0x120) & (0xFu << 24), "PROC0_INTS0 does not");
@@ -10189,9 +10239,12 @@ int main(void) {
 
     BEGIN_CATEGORY("GPIO Interrupts");
     RUN_TEST(test_gpio_input_level_irq);
-    RUN_TEST(test_gpio_level_irq_survives_ack);
+    RUN_TEST(test_gpio_level_irq_reenters_on_return);
+    RUN_TEST(test_gpio_level_irq_ack_in_handler);
     RUN_TEST(test_gpio_intr_w1c_clears_only_edges);
-    RUN_TEST(test_gpio_icpr_repends_held_level);
+    RUN_TEST(test_gpio_intr_reserved_pins_rp2040);
+    RUN_TEST(test_gpio_icpr_keeps_held_level);
+    RUN_TEST(test_gpio_icpr_in_handler_held_level);
     RUN_TEST(test_gpio_irq_per_core_line);
     END_CATEGORY("GPIO Interrupts");
 
