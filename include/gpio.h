@@ -120,6 +120,9 @@ void gpio_unmark_driven(uint8_t pin);
  * without edge/IRQ side effects. Skips emulator-driven board lines so
  * a slave can never fight W5500 INTn / CYW43 HOST_WAKE. */
 void gpio_inject_level(uint8_t pin, uint8_t value);
+/* The NVIC cleared IO_IRQ_BANK0 pending on `core`: pend it again while
+ * that core's PROCx_INTS is non-zero (a level line). */
+void gpio_irq_line_resample(int core);
 
 /* External state */
 extern gpio_state_t gpio_state;

@@ -2961,6 +2961,10 @@ TEST(test_gpio_input_level_irq) {
      * pin, IRQ13 pends. (A hybrid 6-reg IRQ map once misfiled INTE3
      * writes, silently killing CYW43 RX IRQs.) */
     reset_cpu();
+    /* The input latch resets high and LEVEL_HIGH follows the pin as it
+     * is: start from a low pin. */
+    gpio_set_direction(24, 0);
+    gpio_set_input_pin(24, 0);
     /* PROC0_INTE3 SET alias: LEVEL_HIGH (bit 1) for pin 24 (bit 0). */
     mem_write32(IO_BANK0_BASE + 0x10C + 0x2000, 0x2);
     ASSERT_EQ(0x2u, gpio_read32(IO_BANK0_BASE + 0x10C), "INTE3 write lands");
@@ -2971,6 +2975,83 @@ TEST(test_gpio_input_level_irq) {
     gpio_set_input_pin(24, 1);
     ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "IRQ13 pends on level");
     gpio_set_input_pin(24, 0);
+    PASS();
+}
+
+/* RP2040 IO_BANK0: INTR0 @0xF0, PROC0_INTE0 @0x100, PROC1_INTE0 @0x130.
+ * GPIO5 owns bits 20-23 of word 0: LEVEL_LOW 20, LEVEL_HIGH 21,
+ * EDGE_LOW 22, EDGE_HIGH 23; GPIO6 bits 24-27. */
+#define TEST_GPIO5_LEVEL_HIGH (0x2u << 20)
+#define TEST_GPIO5_EDGES      (0xCu << 20)
+#define TEST_GPIO6_EDGE_HIGH  (0x8u << 24)
+
+TEST(test_gpio_level_irq_survives_ack) {
+    /* The SDK handler acknowledges every event it saw (INTR W1C), the
+     * level ones too: a held level stays in INTR and pends again, so
+     * the handler re-enters until the level goes or is disarmed. */
+    reset_cpu();
+    gpio_set_direction(5, 0);
+    gpio_set_input_pin(5, 1);
+    mem_write32(IO_BANK0_BASE + 0x100 + 0x2000, TEST_GPIO5_LEVEL_HIGH);
+    nvic_write_register(NVIC_ISER, 1u << 13);
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "held level pends");
+    nvic_clear_pending(13); /* exception entry */
+    mem_write32(IO_BANK0_BASE + 0xF0, TEST_GPIO5_LEVEL_HIGH);
+    ASSERT_EQ(TEST_GPIO5_LEVEL_HIGH, gpio_read32(IO_BANK0_BASE + 0xF0) & (0xFu << 20),
+              "LEVEL_HIGH is read-only in INTR0");
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "acknowledged level pends again");
+    nvic_clear_pending(13);
+    gpio_set_input_pin(5, 0);
+    ASSERT_EQ(0u, gpio_read32(IO_BANK0_BASE + 0x120) & (0xFu << 20), "level gone: INTS0 clear");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & (1u << 13), "level gone: nothing pends");
+    PASS();
+}
+
+TEST(test_gpio_intr_w1c_clears_only_edges) {
+    reset_cpu();
+    gpio_set_direction(5, 0);
+    gpio_set_input_pin(5, 1);
+    gpio_set_input_pin(5, 0);
+    gpio_set_input_pin(5, 1);
+    ASSERT_EQ(TEST_GPIO5_EDGES | TEST_GPIO5_LEVEL_HIGH,
+              gpio_read32(IO_BANK0_BASE + 0xF0) & (0xFu << 20), "both edges latched, level high");
+    mem_write32(IO_BANK0_BASE + 0xF0, 0xFu << 20);
+    ASSERT_EQ(TEST_GPIO5_LEVEL_HIGH, gpio_read32(IO_BANK0_BASE + 0xF0) & (0xFu << 20),
+              "W1C clears the edges, the level stays");
+    PASS();
+}
+
+TEST(test_gpio_icpr_repends_held_level) {
+    /* irq_set_enabled() writes ICPR before ISER (Pico SDK hardware_irq):
+     * a level that already holds when the IRQ is armed must stay pending,
+     * as the NVIC pends a HIGH line that is not active. */
+    reset_cpu();
+    gpio_set_direction(5, 0);
+    gpio_set_input_pin(5, 1);
+    mem_write32(IO_BANK0_BASE + 0x100 + 0x2000, TEST_GPIO5_LEVEL_HIGH);
+    nvic_write_register(NVIC_ICPR, 1u << 13);
+    nvic_write_register(NVIC_ISER, 1u << 13);
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 13), "held level survives ICPR");
+    nvic_clear_pending(13);
+    gpio_set_input_pin(5, 0);
+    nvic_write_register(NVIC_ICPR, 1u << 13);
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & (1u << 13), "no level: ICPR clears");
+    PASS();
+}
+
+TEST(test_gpio_irq_per_core_line) {
+    /* Each core's IO_IRQ_BANK0 is the OR of its own PROCx_INTS: an edge
+     * armed on core 1 pends core 1 only. */
+    reset_cpu();
+    gpio_set_direction(6, 0);
+    gpio_set_input_pin(6, 0);
+    mem_write32(IO_BANK0_BASE + 0x130 + 0x2000, TEST_GPIO6_EDGE_HIGH);
+    gpio_set_input_pin(6, 1);
+    ASSERT_TRUE(nvic_states[1].pending[0] & (1u << 13), "core 1 pends");
+    ASSERT_EQ(0u, nvic_states[0].pending[0] & (1u << 13), "core 0 does not");
+    ASSERT_EQ(TEST_GPIO6_EDGE_HIGH, gpio_read32(IO_BANK0_BASE + 0x150) & (0xFu << 24),
+              "PROC1_INTS0 holds the edge");
+    ASSERT_EQ(0u, gpio_read32(IO_BANK0_BASE + 0x120) & (0xFu << 24), "PROC0_INTS0 does not");
     PASS();
 }
 
@@ -10108,6 +10189,10 @@ int main(void) {
 
     BEGIN_CATEGORY("GPIO Interrupts");
     RUN_TEST(test_gpio_input_level_irq);
+    RUN_TEST(test_gpio_level_irq_survives_ack);
+    RUN_TEST(test_gpio_intr_w1c_clears_only_edges);
+    RUN_TEST(test_gpio_icpr_repends_held_level);
+    RUN_TEST(test_gpio_irq_per_core_line);
     END_CATEGORY("GPIO Interrupts");
 
     BEGIN_CATEGORY("Spinlocks");

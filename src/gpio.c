@@ -123,26 +123,70 @@ void gpio_reset(void) {
     gpio_state.voltage_select = 0x00000001;  /* L5: default 3V3 bank voltage */
 }
 
-/* Recompute INTS and signal NVIC if any interrupt is active.
- * Covers all 6 banks (48 pins) and both cores' enable masks. */
-static void gpio_check_irq(void) {
-    uint32_t any_active = 0;
+/* INTR per pin: [3] EDGE_HIGH, [2] EDGE_LOW (latched, write 1 to clear),
+ * [1] LEVEL_HIGH, [0] LEVEL_LOW (read-only, the current input level).
+ * RP2040 datasheet 2.19.6.1 INTR0-3 (Table 287), RP2350 datasheet
+ * 9.11.1 INTR0-5 (Table 790); "the level interrupts are not latched"
+ * (RP2040 2.19.3, RP2350 9.5). */
+#define GPIO_INTR_EDGE_BITS  0xCCCCCCCCu
+#define GPIO_INTR_LEVEL_BITS 0x33333333u
+
+/* The level bits follow the current pin levels (all 6 banks, 48 pins);
+ * the latched edge bits stay. Recomputed on every check, so neither an
+ * edge acknowledge nor a path that changes a level without an edge
+ * leaves them stale. */
+static void gpio_refresh_levels(void) {
+    uint32_t lo = gpio_effective_pins();
+    uint32_t hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+    for (int reg = 0; reg < 6; reg++) {
+        uint32_t level_bits = 0;
+        for (int bit = 0; bit < 8; bit++) {
+            int pin = reg * 8 + bit;
+            if (pin >= NUM_GPIO_PINS) break;
+            uint32_t val = pin < 32 ? (lo >> (uint32_t)pin) & 1u
+                                    : (hi >> (uint32_t)(pin - 32)) & 1u;
+            level_bits |= (val ? GPIO_INTR_LEVEL_HIGH : GPIO_INTR_LEVEL_LOW)
+                          << (uint32_t)(bit * 4);
+        }
+        gpio_state.intr[reg] = (gpio_state.intr[reg] & GPIO_INTR_EDGE_BITS) | level_bits;
+    }
+}
+
+/* Recompute INTS (all 6 banks, both cores) and signal each core whose
+ * IO_IRQ_BANK0 line is up. Each core has its own line, the OR of its own
+ * PROCx_INTS (RP2040 datasheet 2.19.3, RP2350 9.5): an IRQ armed on core
+ * 1 does not pend core 0. RP2350 IO_IRQ_BANK0 is NVIC 21, RP2040 is 13:
+ * nvic_signal_rp2350_irq_core translates in RP2350 mode so the pending
+ * bit lands where the RP2350 guest enabled it (Arduino M33
+ * attachInterrupt arms ISER bit 21; firing 13 left the GPIO ISR
+ * permanently pending-but-disabled and DHCP stalled after DISCOVER). */
+static void gpio_check_irq_cores(int core_mask) {
+    uint32_t active0 = 0, active1 = 0;
+    gpio_refresh_levels();
     for (int i = 0; i < 6; i++) {
         gpio_state.proc0_ints[i] = (gpio_state.intr[i] | gpio_state.proc0_intf[i])
                                     & gpio_state.proc0_inte[i];
         gpio_state.proc1_ints[i] = (gpio_state.intr[i] | gpio_state.proc1_intf[i])
                                     & gpio_state.proc1_inte[i];
-        any_active |= gpio_state.proc0_ints[i] | gpio_state.proc1_ints[i];
+        active0 |= gpio_state.proc0_ints[i];
+        active1 |= gpio_state.proc1_ints[i];
     }
-    if (any_active) {
-        /* RP2350 IO_IRQ_BANK0 is NVIC 21, RP2040 is 13 (see nvic.h).
-         * nvic_signal_rp2350_irq translates in RP2350 mode so the
-         * pending bit lands where the RP2350 guest enabled it
-         * (Arduino M33 attachInterrupt arms ISER bit 21; firing 13
-         * left the GPIO ISR permanently pending-but-disabled and
-         * DHCP stalled after DISCOVER). */
-        nvic_signal_rp2350_irq(IRQ_IO_IRQ_BANK0);
-    }
+    if (active0 && (core_mask & 1)) nvic_signal_rp2350_irq_core(0, IRQ_IO_IRQ_BANK0);
+    if (active1 && (core_mask & 2)) nvic_signal_rp2350_irq_core(1, IRQ_IO_IRQ_BANK0);
+}
+
+static void gpio_check_irq(void) { gpio_check_irq_cores(3); }
+
+/* The NVIC cleared IO_IRQ_BANK0 pending on `core` (ICPR): a line that is
+ * still up stays pending, as clearing the pending state of a
+ * level-sensitive interrupt whose signal is still asserted does not
+ * change it (Cortex-M0+: ST PM0223 4.2.7, Arm DUI0662). The Pico SDK
+ * irq_set_enabled writes ICPR before ISER, so a level that already holds
+ * when gpio_set_irq_enabled_with_callback() (or Arduino-Pico
+ * attachInterrupt(), with interrupts masked) arms it must survive. */
+void gpio_irq_line_resample(int core) {
+    if (core == 0 || core == 1) gpio_check_irq_cores(1 << core);
 }
 
 /*
@@ -152,30 +196,9 @@ static void gpio_check_irq(void) {
  * Edge interrupts are latched (W1C) when a transition occurs.
  */
 static void gpio_detect_events(uint32_t old_pins, uint32_t new_pins) {
-    /* Recompute level interrupts from current pin state (all 6 banks) */
-    for (int reg = 0; reg < 6; reg++) {
-        uint32_t level_bits = 0;
-        for (int bit = 0; bit < 8; bit++) {
-            int pin = reg * 8 + bit;
-            if (pin >= NUM_GPIO_PINS) break;
-            int val = (new_pins >> pin) & 1;
-            uint32_t shift = bit * 4;
-            /* Level low (bit 0): pin is 0 */
-            if (!val) level_bits |= (GPIO_INTR_LEVEL_LOW << shift);
-            /* Level high (bit 1): pin is 1 */
-            if (val)  level_bits |= (GPIO_INTR_LEVEL_HIGH << shift);
-        }
-        /* Level bits are not latched — recompute every time.
-         * Merge with existing edge bits (which are latched/W1C). */
-        uint32_t edge_mask = 0;
-        for (int bit = 0; bit < 8; bit++) {
-            uint32_t shift = bit * 4;
-            edge_mask |= ((GPIO_INTR_EDGE_LOW | GPIO_INTR_EDGE_HIGH) << shift);
-        }
-        gpio_state.intr[reg] = (gpio_state.intr[reg] & edge_mask) | level_bits;
-    }
-
-    /* Detect edges from changed pins (iterate only set bits, safe for 0-31) */
+    /* Level bits are not latched: gpio_check_irq recomputes them from the
+     * current pins. Detect edges from changed pins (iterate only set bits,
+     * safe for 0-31) */
     uint32_t changed = old_pins ^ new_pins;
     while (changed) {
         int pin = __builtin_ctz(changed);
@@ -298,6 +321,8 @@ uint32_t gpio_read32(uint32_t addr) {
         if (kind >= 0) {
             int nreg = rp2350 ? 6 : 4;
             if (idx >= 0 && idx < nreg) {
+                /* INTR and INTS show the current levels (no NVIC signal). */
+                if (kind == 0 || kind == 3 || kind == 6) gpio_check_irq_cores(0);
                 switch (kind) {
                 case 0: return gpio_state.intr[idx];
                 case 1: return gpio_state.proc0_inte[idx];
@@ -577,8 +602,9 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     fprintf(stderr, "[GPIO-TRACE] INTE3 write 0x%08X (alias=%u pc=0x%08X)\n",
                             val, irq_alias, cpu.r[15]);
                 switch (kind) {
-                case 0: /* INTR - W1C regardless of alias */
-                    gpio_state.intr[idx] &= ~val;
+                case 0: /* INTR - W1C regardless of alias; only the edge
+                         * bits clear, the level bits are read-only */
+                    gpio_state.intr[idx] &= ~(val & GPIO_INTR_EDGE_BITS);
                     break;
                 case 1: reg_ptr = &gpio_state.proc0_inte[idx]; break;
                 case 2: reg_ptr = &gpio_state.proc0_intf[idx]; break;

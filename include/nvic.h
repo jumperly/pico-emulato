@@ -333,6 +333,11 @@ static inline void nvic_signal_rp2350_irq(uint32_t irq) {
     extern void nvic_signal_irq(uint32_t irq);
     nvic_signal_irq(nvic_rp2350_irq(irq));
 }
+/* The same for a per-core line (IO_IRQ_BANK0: each core's own PROCx_INTS). */
+static inline void nvic_signal_rp2350_irq_core(int core, uint32_t irq) {
+    extern void nvic_signal_irq_core(int core, uint32_t irq);
+    nvic_signal_irq_core(core, nvic_rp2350_irq(irq));
+}
 
 /* Interrupt processing */
 uint32_t nvic_get_pending_irq(void);
@@ -341,6 +346,8 @@ void nvic_write_register(uint32_t addr, uint32_t val);
 
 /* Signal from peripherals that interrupt occurred */
 void nvic_signal_irq(uint32_t irq);
+/* Signal one core's NVIC only (a per-core interrupt line) */
+void nvic_signal_irq_core(int core, uint32_t irq);
 
 /* Get effective priority of an exception vector number */
 uint8_t nvic_get_exception_priority(uint32_t vector_num);

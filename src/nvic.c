@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "nvic.h"
+#include "gpio.h"
 #include "emulator.h"
 #include "corepool.h"
 #include "devtools.h"
@@ -605,6 +606,10 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
                     if (cpu.debug_enabled)
                         printf("[NVIC] Core %d: Write ICPR%u: 0x%X, pending mask now=0x%X%08X\n",
                                get_active_core(), grp, val, ns->pending[1], ns->pending[0]);
+                    /* IO_IRQ_BANK0 is a level line: still up, it pends again. */
+                    uint32_t bank0 = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
+                    if (grp == bank0 / 32u && (val & (1u << (bank0 % 32u))))
+                        gpio_irq_line_resample(get_active_core());
                 }
             }
             break;
@@ -799,6 +804,19 @@ void nvic_signal_irq(uint32_t irq) {
         for (int c = 0; c < 2; c++) {
             nvic_bit_set(nvic_states[c].pending, irq);
         }
+        corepool_wake_cores();
+    }
+}
+
+/* Signal one core's NVIC: a per-core line such as IO_IRQ_BANK0, which
+ * each core takes from its own PROCx_INTS. */
+void nvic_signal_irq_core(int core, uint32_t irq) {
+    if (irq < NUM_EXTERNAL_IRQS_M33 && (core == 0 || core == 1)) {
+        irq_signal_count++;
+        last_irq_signal = irq;
+        if (__builtin_expect(irq_latency_enabled, 0))
+            irq_latency_pend(irq);
+        nvic_bit_set(nvic_states[core].pending, irq);
         corepool_wake_cores();
     }
 }
