@@ -91,22 +91,27 @@ int rp2350_periph_match(uint32_t addr) {
 
 /* ========================================================================
  * TICKS (0x40108000)
- * Each generator: CTRL at +0, CYCLES at +4, 8 bytes per generator
+ * Each generator: CTRL at +0, CYCLES at +4, COUNT at +8, 12 bytes per
+ * generator (RP2350 datasheet 8.5.2, tables 649-652).
  * ======================================================================== */
 
 static uint32_t ticks_read(rp2350_ticks_state_t *t, uint32_t offset) {
-    uint32_t gen = offset / 8;
-    uint32_t reg = offset % 8;
+    uint32_t gen = offset / 12;
+    uint32_t reg = offset % 12;
     if (gen >= RP2350_TICKS_NUM_GENERATORS) return 0;
-    return (reg == 0) ? t->ctrl[gen] : t->cycles[gen];
+    uint32_t on = t->ctrl[gen] & 1u;
+    if (reg == 0) return on | (on << 1); /* ENABLE, RUNNING */
+    if (reg == 4) return t->cycles[gen];
+    return 0; /* COUNT: the phase inside a tick is not modelled */
 }
 
 static void ticks_write(rp2350_ticks_state_t *t, uint32_t offset, uint32_t val) {
-    uint32_t gen = offset / 8;
-    uint32_t reg = offset % 8;
+    uint32_t gen = offset / 12;
+    uint32_t reg = offset % 12;
     if (gen >= RP2350_TICKS_NUM_GENERATORS) return;
-    if (reg == 0) t->ctrl[gen] = val;
-    /* CYCLES is read-only */
+    if (reg == 0) t->ctrl[gen] = val & 1u;
+    else if (reg == 4) t->cycles[gen] = val & 0x1ffu;
+    /* COUNT is read-only */
 }
 
 /* ========================================================================

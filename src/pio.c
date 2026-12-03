@@ -90,8 +90,10 @@ static void sm_clear_fifos(pio_sm_t *s) {
     s->rx_fifo.capacity = join == 0 ? 4 : join == 2 ? 8 : 0;
 }
 
+/* DREQ n: PIO n / 8, TX FIFO of SM n % 4 for n % 8 < 4, else the RX FIFO;
+ * RP2040 has PIO0 and PIO1 (0-15), RP2350 also PIO2 (16-23). */
 int pio_dreq(unsigned request) {
-    if (request >= 16) return 0;
+    if (request >= (membus_rp2350_mode ? 24u : 16u)) return 0;
     int pio_num = (int)(request / 8), sm = (int)(request & 3);
     /* CYW43 intercept: the gSPI model is this SM's FIFO (as FSTAT reports
      * it): TX always accepts, RX has a word while the model serves one.

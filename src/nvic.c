@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <string.h>
 #include "nvic.h"
+#include "clocks.h"
+#include "rp2350_rv/rp2350_periph.h"
 #include "gpio.h"
 #include "emulator.h"
 #include "corepool.h"
@@ -83,81 +85,60 @@ void systick_reset(void) {
     }
 }
 
-/* Tick SysTick timer - called once per CPU step for active core.
- * O(1) arithmetic: handles multi-cycle steps without looping.
- *
- * The original per-cycle loop behavior:
- *   1. if cvr > 0: cvr--
- *   2. if cvr == 0: set COUNTFLAG, reload, pend interrupt
- *
- * This means a cycle that decrements cvr to 0 ALSO fires the event
- * in the same cycle, and the reload value is what the next cycle sees.
- */
+/* The 1 -> 0 transition: COUNTFLAG and, with TICKINT, the exception. */
+static void systick_wrap(systick_state_t *st) {
+    st->csr |= (1u << 16); /* COUNTFLAG */
+    if (st->csr & 2) {
+        st->pending = 1;
+        corepool_wake_cores();
+    }
+}
+
+/* Count n SysTick clocks, O(1) per period. Armv8-M / RP2350 datasheet
+ * (M33 SYST_RVR, SYST_CVR; the M0+ SysTick of RP2040 is the same Armv6-M
+ * timer): a clock at CVR = 0 loads RELOAD and fires nothing; the clock
+ * that counts from 1 to 0 sets COUNTFLAG and requests the exception. So
+ * the period is RELOAD + 1 clocks, writing CVR (which clears it) never
+ * fires by itself, and RELOAD = 0 never fires. */
+static void systick_count(systick_state_t *st, uint32_t n) {
+    uint32_t reload = st->rvr & 0x00FFFFFF;
+    while (n > 0) {
+        if (st->cvr == 0) {
+            st->cvr = reload;
+            n--;
+            if (reload == 0) return;
+            continue;
+        }
+        if (n < st->cvr) {
+            st->cvr -= n;
+            return;
+        }
+        n -= st->cvr;
+        st->cvr = 0;
+        systick_wrap(st);
+        if (reload == 0) return;
+        /* Whole periods from 0 back to 0: one pending bit covers them. */
+        uint32_t periods = n / (reload + 1u);
+        if (periods) {
+            n -= periods * (reload + 1u);
+            systick_wrap(st);
+        }
+    }
+}
+
+/* Tick SysTick of the active core by cycles processor cycles. CLKSOURCE = 1
+ * counts the processor clock; CLKSOURCE = 0 counts the reference tick: on
+ * RP2040 the watchdog's tick generator (1 us with the SDK), on RP2350 the
+ * TICKS block's PROC0 / PROC1 generator (datasheet 8.5.1, 12.8.1). */
 void systick_tick(uint32_t cycles) {
     systick_state_t *st = systick_cur();
     if (!(st->csr & 1)) return; /* Not enabled */
-
-    uint32_t reload = st->rvr & 0x00FFFFFF;
-    uint32_t remaining = cycles;
-
-    while (remaining > 0) {
-        if (st->cvr == 0) {
-            /* Counter already at zero from a previous tick — reload and fire.
-             * This consumes one cycle (the cycle that "sees" zero and reloads).
-             * With reload==0, real silicon does not re-fire every cycle
-             * (Arduino enables CSR before programming RVR); fire once until
-             * RVR is rewritten, so main isn't starved before its RVR store. */
-            uint32_t reload0 = st->rvr & 0x00FFFFFF;
-            st->cvr = reload0;
-            if (reload0 == 0) {
-                if (!st->zero_fired) {
-                    st->zero_fired = 1;
-                    st->csr |= (1u << 16); /* COUNTFLAG */
-                    if (st->csr & 2) {
-                        st->pending = 1;
-                        corepool_wake_cores();
-                    }
-                }
-                return;
-            }
-            st->csr |= (1u << 16); /* COUNTFLAG */
-            if (st->csr & 2) {
-                st->pending = 1;
-                corepool_wake_cores();
-            }
-            remaining--;
-            continue;
-        }
-
-        if (remaining < st->cvr) {
-            /* Won't reach zero this batch */
-            st->cvr -= remaining;
-            return;
-        }
-
-        /* Will reach zero: consume cvr cycles to hit 0 */
-        remaining -= st->cvr;
-        st->cvr = 0;
-
-        /* The cycle that caused cvr to reach 0 also fires the event */
-        st->csr |= (1u << 16); /* COUNTFLAG */
-        st->cvr = reload;
-        if (st->csr & 2) {
-            st->pending = 1;
-            corepool_wake_cores();
-        }
-        if (reload == 0) return;
-
-        /* Fast-skip full periods if remaining > reload */
-        if (remaining > reload) {
-            uint32_t full_periods = (remaining - 1) / reload;
-            remaining -= full_periods * reload;
-            if (st->csr & 2) {
-                st->pending = 1;
-                corepool_wake_cores();
-            }
-        }
+    uint64_t n = cycles;
+    if (!(st->csr & 4)) {
+        n = clocks_ref_ticks(get_active_core() ? RP2350_TICK_PROC1 : RP2350_TICK_PROC0,
+                             &st->ref_phase, cycles, timing_config.cycles_per_us);
     }
+    systick_count(st, (uint32_t)n);
 }
 
 void systick_tick_for_core(int core_id, uint32_t cycles) {
@@ -548,7 +529,6 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             break;
         case SYST_RVR:
             st->rvr = val & 0x00FFFFFF;
-            st->zero_fired = 0;  /* re-arm zero-reload firing */
             break;
         case SYST_CVR:
             st->cvr = 0;

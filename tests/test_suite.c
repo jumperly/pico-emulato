@@ -888,19 +888,101 @@ TEST(test_systick_disabled_no_count) {
     PASS();
 }
 
-TEST(test_systick_zero_reload_fires_once) {
-    /* RVR=0 (e.g. CSR programmed before RVR, as Arduino does) must not
-     * re-fire every tick and starve main code. */
+TEST(test_systick_zero_reload_never_fires) {
+    /* RELOAD 0 "is possible, but has no effect because the SysTick
+     * interrupt and COUNTFLAG are activated when counting from 1 to 0"
+     * (RP2350 datasheet, M33 SYST_RVR). CSR programmed before RVR, as
+     * Arduino does, then waits for RVR. */
     reset_cpu();
     nvic_write_register(SYST_CSR, 0x07);
-    systick_tick(1);
-    ASSERT_TRUE(systick_states[0].pending, "first fire sets pending");
-    systick_states[0].pending = 0;  /* simulate exception entry */
     systick_tick(10);
-    ASSERT_EQ(0, systick_states[0].pending, "no re-fire with reload 0");
-    nvic_write_register(SYST_RVR, 1000);  /* re-arm */
-    systick_tick(2000);
-    ASSERT_TRUE(systick_states[0].pending, "fires again after RVR programmed");
+    ASSERT_EQ(0, systick_states[0].pending, "RELOAD 0 never fires");
+    ASSERT_EQ(0, nvic_read_register(SYST_CSR) >> 16, "no COUNTFLAG");
+    nvic_write_register(SYST_RVR, 1000);
+    systick_tick(1000);  /* one clock loads 1000, 999 count down to 1 */
+    ASSERT_EQ(0, systick_states[0].pending, "not yet at 1 -> 0");
+    systick_tick(1);
+    ASSERT_TRUE(systick_states[0].pending, "fires at the 1 -> 0 clock");
+    PASS();
+}
+
+TEST(test_systick_period_is_reload_plus_one) {
+    /* "To generate a multi-shot timer with a period of N processor clock
+     * cycles, use a RELOAD value of N-1"; writing CVR clears it and is not
+     * a 1 -> 0 count (RP2350 datasheet, M33 SYST_RVR and SYST_CVR). */
+    reset_cpu();
+    nvic_write_register(SYST_RVR, 99);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x07);
+    systick_tick(1);
+    ASSERT_EQ(0, systick_states[0].pending, "the clock at CVR 0 only reloads");
+    ASSERT_EQ(99, nvic_read_register(SYST_CVR), "reloaded to 99");
+    systick_tick(98);
+    ASSERT_EQ(0, systick_states[0].pending, "99 clocks: not yet");
+    systick_tick(1);
+    ASSERT_TRUE(systick_states[0].pending, "first event after 100 clocks");
+    systick_states[0].pending = 0;
+    systick_tick(99);
+    ASSERT_EQ(0, systick_states[0].pending, "next period: 99 clocks not yet");
+    systick_tick(1);
+    ASSERT_TRUE(systick_states[0].pending, "period is 100 clocks");
+    systick_states[0].pending = 0;
+    systick_tick(100 * 7 + 50);  /* periods and a remainder in one batch */
+    ASSERT_TRUE(systick_states[0].pending, "batched periods fire");
+    ASSERT_EQ(50, nvic_read_register(SYST_CVR), "50 clocks into a period");
+    PASS();
+}
+
+TEST(test_systick_reference_tick_rp2040) {
+    /* CLKSOURCE = 0 counts the 1 us reference tick: on RP2040 the
+     * watchdog's tick generator, clk_ref (12 MHz) / TICK.CYCLES (12). */
+    reset_cpu();
+    clocks_init();
+    uint32_t saved_mhz = timing_config.cycles_per_us;
+    timing_config.cycles_per_us = 125;
+    nvic_write_register(SYST_RVR, 999);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x03);  /* ENABLE | TICKINT, reference */
+    systick_tick(125 * 1000);
+    ASSERT_EQ(0, systick_states[0].pending, "tick generator stopped: no count");
+    clocks_write32(WATCHDOG_BASE + 0x2C, WATCHDOG_TICK_ENABLE | 12);
+    systick_tick(125 * 1000 - 1);
+    ASSERT_EQ(0, systick_states[0].pending, "999 us: not yet");
+    systick_tick(1);
+    ASSERT_TRUE(systick_states[0].pending, "1000 us: RELOAD 999 + 1 ticks");
+    timing_config.cycles_per_us = saved_mhz;
+    clocks_init();
+    PASS();
+}
+
+TEST(test_systick_reference_tick_rp2350) {
+    /* RP2350: the reference of each core's SysTick is the TICKS block's
+     * PROC0 / PROC1 generator (datasheet 8.5.1). */
+    extern void *membus_rp2350_periph;
+    int saved_mode = membus_rp2350_mode;
+    void *saved_periph = membus_rp2350_periph;
+    static rp2350_periph_state_t periph;
+    reset_cpu();
+    rp2350_periph_init(&periph, 1);
+    membus_rp2350_mode = 1;
+    membus_rp2350_periph = &periph;
+    uint32_t saved_mhz = timing_config.cycles_per_us;
+    timing_config.cycles_per_us = 150;
+    rp2350_periph_write32(&periph, 0x40108000 + 0x04, 12);  /* PROC0_CYCLES */
+    rp2350_periph_write32(&periph, 0x40108000 + 0x00, 1);   /* PROC0_CTRL */
+    rp2350_periph_write32(&periph, 0x40108000 + 0x0C, 0);   /* PROC1 stopped */
+    nvic_write_register(SYST_RVR, 99);
+    nvic_write_register(SYST_CVR, 0);
+    nvic_write_register(SYST_CSR, 0x03);
+    systick_tick(150 * 100 - 1);
+    ASSERT_EQ(0, systick_states[0].pending, "99 us: not yet");
+    systick_tick(1);
+    ASSERT_TRUE(systick_states[0].pending, "100 us on PROC0");
+    systick_tick_for_core(CORE1, 150 * 1000);
+    ASSERT_EQ(0, systick_states[1].pending, "core 1 follows PROC1 (stopped)");
+    timing_config.cycles_per_us = saved_mhz;
+    membus_rp2350_mode = saved_mode;
+    membus_rp2350_periph = saved_periph;
     PASS();
 }
 
@@ -1192,6 +1274,55 @@ TEST(test_watchdog_tick_enable) {
     clocks_init();
     clocks_write32(WATCHDOG_BASE + 0x2C, 0x200 | 12);
     ASSERT_TRUE(clocks_read32(WATCHDOG_BASE + 0x2C) & (1u << 10), "TICK.RUNNING");
+    PASS();
+}
+
+TEST(test_watchdog_countdown_rp2040) {
+    /* RP2040-E1: two counts per 1 us tick, so watchdog_enable(1) loads
+     * 2000 and fires after 1000 us. */
+    reset_cpu();
+    clocks_init();
+    clocks_write32(WATCHDOG_BASE + 0x2C, WATCHDOG_TICK_ENABLE | 12);
+    clocks_write32(WATCHDOG_BASE + 0x04, 2000);
+    clocks_write32(WATCHDOG_BASE + 0x00, 1u << 30);
+    watchdog_advance(125 * 999, 125);
+    ASSERT_EQ(0, watchdog_reboot_pending, "999 us: no reset");
+    watchdog_advance(125, 125);
+    ASSERT_EQ(1, watchdog_reboot_pending, "1000 us: reset");
+    ASSERT_EQ(1, clocks_read32(WATCHDOG_BASE + 0x08), "REASON.TIMER");
+    watchdog_reboot_pending = 0;
+    clocks_init();
+    PASS();
+}
+
+TEST(test_watchdog_countdown_rp2350) {
+    /* RP2350: the watchdog takes its tick from the TICKS block (datasheet
+     * 12.9.2), one count per tick; CTRL.TIME shows the count. */
+    extern void *membus_rp2350_periph;
+    int saved_mode = membus_rp2350_mode;
+    void *saved_periph = membus_rp2350_periph;
+    static rp2350_periph_state_t periph;
+    reset_cpu();
+    rp2350_periph_init(&periph, 1);
+    membus_rp2350_mode = 1;
+    membus_rp2350_periph = &periph;
+    clocks_init();
+    rp2350_periph_write32(&periph, 0x40108000 + 0x34, 12);  /* WATCHDOG_CYCLES */
+    rp2350_periph_write32(&periph, 0x40108000 + 0x30, 1);   /* WATCHDOG_CTRL */
+    ASSERT_EQ(12, rp2350_periph_read32(&periph, 0x40108000 + 0x34), "CYCLES at 0x34");
+    ASSERT_EQ(3, rp2350_periph_read32(&periph, 0x40108000 + 0x30), "ENABLE | RUNNING");
+    watchdog_write(0x04, 1000, 0);        /* LOAD: 1000 us */
+    watchdog_write(0x00, 1u << 30, 0);    /* CTRL.ENABLE */
+    watchdog_advance(150 * 999, 150);
+    ASSERT_EQ(0, watchdog_reboot_pending, "999 us: no reset");
+    ASSERT_EQ(1, watchdog_read(0x00) & 0xffffffu, "CTRL.TIME counts down");
+    watchdog_advance(150, 150);
+    ASSERT_EQ(1, watchdog_reboot_pending, "1000 us: reset");
+    ASSERT_EQ(1, watchdog_read(0x08), "REASON.TIMER");
+    watchdog_reboot_pending = 0;
+    membus_rp2350_mode = saved_mode;
+    membus_rp2350_periph = saved_periph;
+    clocks_init();
     PASS();
 }
 
@@ -2690,6 +2821,134 @@ TEST(test_dma_channels_12_15) {
     /* CHAIN_TO default = self on upper channels */
     uint32_t chain_to = (dma_state.ch[15].ctrl & DMA_CTRL_CHAIN_TO_MASK) >> DMA_CTRL_CHAIN_TO_SHIFT;
     ASSERT_EQ(15, chain_to, "DMA ch15 CHAIN_TO defaults to self");
+    PASS();
+}
+
+/* RP2350 paced DMA (the product bridge): CTRL fields at RP2350 positions
+ * (datasheet 12.6.10, CH0_CTRL_TRIG), one beat per dma_tick(). */
+#define RP2350_DMA_WORD   (DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT))
+#define RP2350_DMA_TREQ(n) ((uint32_t)(n) << DMA_CTRL_RP2350_TREQ_SEL_SHIFT)
+
+static void rp2350_dma_begin(void) {
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    dma_init();
+    dma_set_paced(1);
+}
+
+static void rp2350_dma_end(void) {
+    dma_set_paced(0);
+    membus_rp2350_mode = 0;
+    dma_init();
+}
+
+static void rp2350_dma_run(int beats) {
+    for (int i = 0; i < beats; i++) dma_tick();
+}
+
+TEST(test_dma_rp2350_write_ring) {
+    /* RING_SEL = 1, RING_SIZE = 4: the write address wraps on 16 bytes, so
+     * 16 words leave the last four in the ring and the address at its start. */
+    rp2350_dma_begin();
+    uint32_t src = RAM_BASE + 0x1000, dst = RAM_BASE + 0x2000;
+    for (int i = 0; i < 16; i++) mem_write32(src + 4 * i, (uint32_t)i);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 16);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, RP2350_DMA_WORD | DMA_CTRL_INCR_READ |
+                DMA_CTRL_RP2350_INCR_WRITE | (4u << DMA_CTRL_RP2350_RING_SIZE_SHIFT) |
+                DMA_CTRL_RP2350_RING_SEL | RP2350_DMA_TREQ(63));
+    ASSERT_TRUE(mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_RP2350_BUSY, "BUSY at bit 26");
+    rp2350_dma_run(16);
+    ASSERT_EQ(0, mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_RP2350_BUSY, "done");
+    ASSERT_EQ(12, mem_read32(dst + 0), "ring [0] = 12");
+    ASSERT_EQ(15, mem_read32(dst + 12), "ring [3] = 15");
+    ASSERT_EQ(0, mem_read32(dst + 16), "nothing past the ring");
+    ASSERT_EQ(dst, mem_read32(DMA_BASE + DMA_CH_WRITE_ADDR), "write address back at the start");
+    ASSERT_EQ(src + 64, mem_read32(DMA_BASE + DMA_CH_READ_ADDR), "read address not wrapped");
+    rp2350_dma_end();
+    PASS();
+}
+
+TEST(test_dma_rp2350_read_ring_and_rev) {
+    /* RING_SEL = 0, RING_SIZE = 3: reads wrap on 8 bytes (a, b, a, b...);
+     * INCR_WRITE with INCR_WRITE_REV decrements the write address. */
+    rp2350_dma_begin();
+    uint32_t src = RAM_BASE + 0x1000, dst = RAM_BASE + 0x2000;
+    mem_write32(src, 0xA);
+    mem_write32(src + 4, 0xB);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst + 20);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 6);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, RP2350_DMA_WORD | DMA_CTRL_INCR_READ |
+                DMA_CTRL_RP2350_INCR_WRITE | (1u << 7) |
+                (3u << DMA_CTRL_RP2350_RING_SIZE_SHIFT) | RP2350_DMA_TREQ(63));
+    rp2350_dma_run(6);
+    ASSERT_EQ(0xA, mem_read32(dst + 20), "first word at the top");
+    ASSERT_EQ(0xB, mem_read32(dst + 16), "second word below it");
+    ASSERT_EQ(0xB, mem_read32(dst + 0), "sixth word at the bottom");
+    ASSERT_EQ(dst - 4, mem_read32(DMA_BASE + DMA_CH_WRITE_ADDR), "write address decremented");
+    ASSERT_EQ(src, mem_read32(DMA_BASE + DMA_CH_READ_ADDR), "read address wrapped");
+    rp2350_dma_end();
+    PASS();
+}
+
+TEST(test_dma_rp2350_count_modes) {
+    /* TRANS_COUNT.MODE 1 (TRIGGER_SELF) re-triggers after completion with
+     * the reload count; MODE 0xF (ENDLESS) never decrements. */
+    rp2350_dma_begin();
+    uint32_t src = RAM_BASE + 0x1000, dst = RAM_BASE + 0x2000;
+    mem_write32(src, 7);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, (1u << 28) | 2);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, RP2350_DMA_WORD | RP2350_DMA_TREQ(63));
+    rp2350_dma_run(5);
+    ASSERT_TRUE(mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_RP2350_BUSY, "TRIGGER_SELF keeps running");
+    ASSERT_EQ(1, mem_read32(DMA_BASE + DMA_INTR) & 1, "completion IRQ raised");
+    ASSERT_EQ((1u << 28) | 1, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT), "2 + 2 + 1 beats: 1 left");
+    mem_write32(DMA_BASE + 0x464, 1);   /* RP2350 CHAN_ABORT */
+    ASSERT_EQ(0, mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_RP2350_BUSY, "aborted at 0x464");
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, (0xFu << 28) | 3);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, RP2350_DMA_WORD | RP2350_DMA_TREQ(63));
+    rp2350_dma_run(10);
+    ASSERT_EQ((0xFu << 28) | 3, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT), "ENDLESS does not count");
+    ASSERT_TRUE(mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_RP2350_BUSY, "ENDLESS runs");
+    rp2350_dma_end();
+    PASS();
+}
+
+TEST(test_dma_rp2350_global_offsets) {
+    /* RP2350 globals after INTS1 sit 0x20 above RP2040's: TIMER0 0x440,
+     * MULTI_CHAN_TRIGGER 0x450, N_CHANNELS 0x468 (datasheet 12.6.10). */
+    rp2350_dma_begin();
+    mem_write32(DMA_BASE + 0x440, 0x00010002);
+    ASSERT_EQ(0x00010002, dma_state.timer[0], "TIMER0 at 0x440");
+    ASSERT_EQ(16, mem_read32(DMA_BASE + 0x468), "N_CHANNELS at 0x468");
+    uint32_t src = RAM_BASE + 0x1000, dst = RAM_BASE + 0x2000;
+    mem_write32(src, 0x5A);
+    uint32_t ch3 = 3 * DMA_CH_STRIDE;
+    mem_write32(DMA_BASE + ch3 + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + ch3 + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + ch3 + DMA_CH_TRANS_COUNT, 1);
+    mem_write32(DMA_BASE + ch3 + DMA_CH_AL1_CTRL, RP2350_DMA_WORD | RP2350_DMA_TREQ(63) |
+                (3u << DMA_CTRL_RP2350_CHAIN_TO_SHIFT));
+    mem_write32(DMA_BASE + 0x450, 1u << 3);  /* MULTI_CHAN_TRIGGER */
+    rp2350_dma_run(1);
+    ASSERT_EQ(0x5A, mem_read32(dst), "MULTI_CHAN_TRIGGER at 0x450 starts ch3");
+    rp2350_dma_end();
+    PASS();
+}
+
+TEST(test_dma_rp2350_pio2_dreq) {
+    /* DREQ 16-23 are PIO2 on RP2350 (datasheet TREQ_SEL), none on RP2040. */
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    pio_init();
+    ASSERT_EQ(1, pio_dreq(16), "PIO2 TX0 FIFO empty: request");
+    ASSERT_EQ(0, pio_dreq(20), "PIO2 RX0 FIFO empty: no request");
+    membus_rp2350_mode = 0;
+    ASSERT_EQ(0, pio_dreq(16), "no PIO2 on RP2040");
     PASS();
 }
 
@@ -10155,7 +10414,10 @@ int main(void) {
     RUN_TEST(test_systick_registers);
     RUN_TEST(test_systick_countdown);
     RUN_TEST(test_systick_disabled_no_count);
-    RUN_TEST(test_systick_zero_reload_fires_once);
+    RUN_TEST(test_systick_zero_reload_never_fires);
+    RUN_TEST(test_systick_period_is_reload_plus_one);
+    RUN_TEST(test_systick_reference_tick_rp2040);
+    RUN_TEST(test_systick_reference_tick_rp2350);
     RUN_TEST(test_systick_calib_tenms);
     END_CATEGORY("SysTick Timer");
 
@@ -10209,6 +10471,8 @@ int main(void) {
     RUN_TEST(test_watchdog_reason_clean_boot);
     RUN_TEST(test_watchdog_scratch_registers);
     RUN_TEST(test_watchdog_tick_enable);
+    RUN_TEST(test_watchdog_countdown_rp2040);
+    RUN_TEST(test_watchdog_countdown_rp2350);
     END_CATEGORY("Watchdog");
 
     BEGIN_CATEGORY("ADC");
@@ -10452,6 +10716,11 @@ int main(void) {
     RUN_TEST(test_dma_multi_chan_trigger);
     RUN_TEST(test_dma_atomic_set_clr);
     RUN_TEST(test_dma_channels_12_15);
+    RUN_TEST(test_dma_rp2350_write_ring);
+    RUN_TEST(test_dma_rp2350_read_ring_and_rev);
+    RUN_TEST(test_dma_rp2350_count_modes);
+    RUN_TEST(test_dma_rp2350_global_offsets);
+    RUN_TEST(test_dma_rp2350_pio2_dreq);
     END_CATEGORY("DMA Controller");
 
     BEGIN_CATEGORY("PIO Peripheral");

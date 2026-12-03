@@ -211,7 +211,16 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias);
  * PLL_USB). addr is canonical (offset = addr & 0xFFF). */
 uint32_t watchdog_read(uint32_t addr);
 void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias);
-void watchdog_advance_rp2040(uint64_t sys_cycles, uint32_t sys_mhz);
+void watchdog_advance(uint64_t sys_cycles, uint32_t sys_mhz);
+
+/* Reference ticks (nominal 12 MHz clk_ref divided by the generator's
+ * CYCLES) elapsed in sys_cycles processor cycles at sys_mhz. RP2040 has one
+ * generator, the watchdog's TICK register, which also feeds the timer and
+ * the SysTick reference (gen is ignored); RP2350 has the TICKS block,
+ * gen = RP2350_TICK_*. 0 while the generator is stopped. phase carries the
+ * remainder between calls. */
+uint64_t clocks_ref_ticks(unsigned gen, uint64_t *phase, uint64_t sys_cycles,
+                          uint32_t sys_mhz);
 
 extern clocks_state_t clocks_state;
 

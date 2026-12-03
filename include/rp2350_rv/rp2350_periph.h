@@ -23,17 +23,20 @@
 
 /* ========================================================================
  * TICKS Peripheral (0x40108000)
- * Provides tick generators for proc0, proc1, timer0, timer1, watchdog, etc.
- * Each generator has CTRL (enable + cycles) and CYCLES registers.
+ * Tick generators for proc0, proc1, timer0, timer1, watchdog and riscv
+ * (RP2350 datasheet 8.5.2, table 649): CTRL (ENABLE bit 0, RUNNING bit 1),
+ * CYCLES (clk_ref cycles per tick, bits 8:0) and COUNT (read-only), 12
+ * bytes per generator. Each tick is clk_ref / CYCLES.
  * ======================================================================== */
 
-#define RP2350_TICKS_NUM_GENERATORS  9
-/* Generator indices: PROC0=0, PROC1=1, TIMER0=2, TIMER1=3, WATCHDOG=4,
- * RISCV=5, REFTICK=6, ADC=7, reserved=8 */
+#define RP2350_TICKS_NUM_GENERATORS  6
+#define RP2350_TICK_PROC0     0
+#define RP2350_TICK_PROC1     1
+#define RP2350_TICK_WATCHDOG  4
 
 typedef struct {
-    uint32_t ctrl[RP2350_TICKS_NUM_GENERATORS];   /* Enable + cycle count */
-    uint32_t cycles[RP2350_TICKS_NUM_GENERATORS]; /* Running cycle counter */
+    uint32_t ctrl[RP2350_TICKS_NUM_GENERATORS];   /* CTRL.ENABLE */
+    uint32_t cycles[RP2350_TICKS_NUM_GENERATORS]; /* CYCLES */
 } rp2350_ticks_state_t;
 
 /* ========================================================================

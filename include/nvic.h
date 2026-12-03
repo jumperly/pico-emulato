@@ -200,7 +200,7 @@ typedef struct {
     uint32_t rvr;               /* Reload Value Register (24-bit) */
     uint32_t cvr;               /* Current Value Register (24-bit) */
     int pending;                /* SysTick exception pending */
-    int zero_fired;             /* Reload==0 already fired (fire once, like silicon) */
+    uint64_t ref_phase;         /* Reference tick remainder (CLKSOURCE = 0) */
 } systick_state_t;
 
 /* NVIC State Structure. Bit helpers below abstract the two words so

@@ -2,6 +2,9 @@
 #include <string.h>
 #include "clocks.h"
 #include "emulator.h"
+#include "rp2350_rv/rp2350_periph.h"
+
+extern void *membus_rp2350_periph;
 
 /* Global clock-domain peripheral state */
 clocks_state_t clocks_state;
@@ -301,7 +304,10 @@ uint32_t watchdog_read(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
     switch (offset) {
         case 0x00: /* CTRL */
-            return membus_rp2350_mode ? clocks_state.wdog_ctrl :
+            /* RP2350 CTRL.TIME is the running count; RP2040 reports the
+             * last LOAD value (see watchdog_advance). */
+            return membus_rp2350_mode ?
+                ((clocks_state.wdog_ctrl & ~0xffffffu) | clocks_state.wdog_remaining) :
                 (clocks_state.wdog_ctrl | clocks_state.wdog_load);
         case 0x04: /* LOAD - write-only */
             return 0;
@@ -339,7 +345,7 @@ void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
             break;
         }
         case 0x04: /* LOAD */
-            clocks_state.wdog_load = membus_rp2350_mode ? val : (val & 0xffffffu);
+            clocks_state.wdog_load = val & 0xffffffu;
             clocks_state.wdog_remaining = clocks_state.wdog_load;
             break;
         case 0x2C: /* TICK */
@@ -359,27 +365,45 @@ void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
     }
 }
 
-/* Product RP2040 watchdog, nominal 12 MHz clk_ref. The SDK compensates
- * for RP2040-E1 by loading two counts per watchdog tick. CTRL.TIME
- * reports the last LOAD value, not the internally decreasing count.
- * Debug pause and arbitrary clock-tree changes are outside this model. */
-void watchdog_advance_rp2040(uint64_t sys_cycles, uint32_t sys_mhz) {
-    if (membus_rp2350_mode || watchdog_reboot_pending ||
-        !(clocks_state.wdog_ctrl & (1u << 30)) ||
-        !(clocks_state.wdog_tick & WATCHDOG_TICK_ENABLE) || !sys_mhz)
-        return;
-    uint32_t divider = clocks_state.wdog_tick & 0x1ffu;
-    if (!divider) return;
+uint64_t clocks_ref_ticks(unsigned gen, uint64_t *phase, uint64_t sys_cycles,
+                          uint32_t sys_mhz) {
+    uint32_t divider;
+    if (membus_rp2350_mode) {
+        rp2350_periph_state_t *p = (rp2350_periph_state_t *)membus_rp2350_periph;
+        if (!p || gen >= RP2350_TICKS_NUM_GENERATORS || !(p->ticks.ctrl[gen] & 1u))
+            return 0;
+        divider = p->ticks.cycles[gen] & 0x1ffu;
+    } else {
+        if (!(clocks_state.wdog_tick & WATCHDOG_TICK_ENABLE)) return 0;
+        divider = clocks_state.wdog_tick & 0x1ffu;
+    }
+    if (!divider || !sys_mhz) return 0;
     uint64_t period = (uint64_t)divider * sys_mhz;
-    clocks_state.wdog_ref_phase += sys_cycles * 12u;
-    uint64_t ticks = clocks_state.wdog_ref_phase / period;
-    clocks_state.wdog_ref_phase %= period;
+    *phase += sys_cycles * 12u;
+    uint64_t ticks = *phase / period;
+    *phase %= period;
+    return ticks;
+}
+
+/* Product watchdog, nominal 12 MHz clk_ref. RP2040: the watchdog's own tick
+ * generator, and the count drops by two per tick (RP2040-E1, which the SDK
+ * compensates by loading twice the time); CTRL.TIME reports the last LOAD
+ * value, not the internally decreasing count. RP2350: the TICKS block's
+ * WATCHDOG generator, one count per tick (datasheet 12.9.2), CTRL.TIME is
+ * the count. Debug pause and arbitrary clock-tree changes are outside this
+ * model. */
+void watchdog_advance(uint64_t sys_cycles, uint32_t sys_mhz) {
+    if (watchdog_reboot_pending || !(clocks_state.wdog_ctrl & (1u << 30)))
+        return;
+    uint64_t ticks = clocks_ref_ticks(RP2350_TICK_WATCHDOG, &clocks_state.wdog_ref_phase,
+                                      sys_cycles, sys_mhz);
     if (!ticks) return;
-    if (ticks * 2u >= clocks_state.wdog_remaining) {
+    uint64_t counts = membus_rp2350_mode ? ticks : ticks * 2u;
+    if (counts >= clocks_state.wdog_remaining) {
         clocks_state.wdog_remaining = 0;
         clocks_state.wdog_reason = 1;
         watchdog_reboot_pending = 1;
-    } else clocks_state.wdog_remaining -= (uint32_t)(ticks * 2u);
+    } else clocks_state.wdog_remaining -= (uint32_t)counts;
 }
 
 /* ========================================================================

@@ -179,8 +179,8 @@ static host_bus_op_t host_bus_ops[HOST_BUS_CAP];
 static unsigned int host_bus_count = 0, host_bus_drops = 0;
 void picoemu_bridge_deferred_buses(int enabled) {
     host_buses = enabled != 0;
-    dma_set_paced(host_buses && !membus_rp2350_mode);
-    adc_set_timed(host_buses && !membus_rp2350_mode);
+    dma_set_paced(host_buses);
+    adc_set_timed(host_buses);
     host_bus_count = host_bus_drops = 0;
     host_pad_out = host_pad_oe = 0;
     host_next_core = 0;
@@ -1020,7 +1020,7 @@ int picoemu_step(int n_instructions) {
                  * runnable CPU cores. At most an instruction's worth of
                  * cycles elapses before returning to the circuit. */
                 uint64_t cycles = global_cycle_count - before_cycles;
-                watchdog_advance_rp2040(cycles, timing_config.cycles_per_us);
+                watchdog_advance(cycles, timing_config.cycles_per_us);
                 if (pio_has_work() || dma_has_work() || adc_has_work()) {
                     if (!cycles) pio_forced_step();
                     for (uint64_t c = 0; c < cycles; ++c) {

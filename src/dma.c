@@ -1,8 +1,9 @@
 /*
- * RP2040 DMA Controller Emulation
+ * RP2040 / RP2350 DMA Controller Emulation
  *
- * The legacy native path runs synchronous transfers. The product RP2040
- * bridge opts into shared-clock DMA beats and PIO FIFO DREQ backpressure.
+ * The legacy native path runs synchronous transfers. The product bridge
+ * (RP2040 and RP2350) opts into shared-clock DMA beats paced by the PIO
+ * FIFO and ADC DREQs.
  *
  * Supports:
  * - READ_ADDR / WRITE_ADDR with optional increment
@@ -30,6 +31,90 @@ static uint32_t busy_channels;
 static unsigned channel_count(void) { return membus_rp2350_mode ? 16 : 12; }
 void dma_set_paced(int enabled) { paced = enabled; }
 int dma_has_work(void) { return busy_channels != 0; }
+
+/* ========================================================================
+ * CTRL layout and DREQ numbering per chip
+ *
+ * RP2350 moved several CTRL fields (BSWAP 22->24, IRQ_QUIET 21->23,
+ * INCR_WRITE 5->6, CHAIN_TO 14:11->16:13, ...) and added INCR_READ_REV (5)
+ * and INCR_WRITE_REV (7); its DREQs number PIO0..PIO2 0-23 and the ADC 48
+ * (RP2350 datasheet 12.6.10, CH0_CTRL_TRIG; RP2040: PIO0, PIO1 0-15, ADC
+ * 36). DREQ 63 is the permanent request on both.
+ * ======================================================================== */
+
+typedef struct {
+    uint32_t incr_write, incr_read_rev, incr_write_rev, ring_sel;
+    uint32_t irq_quiet, bswap, busy;
+    unsigned ring_shift, chain_shift, treq_shift;
+    unsigned channels, dreq_pio_end, dreq_adc;
+    uint32_t count_mask;   /* TRANS_COUNT: RP2350 has MODE in 31:28 */
+} dma_layout_t;
+
+static const dma_layout_t layout_rp2040 = {
+    DMA_CTRL_INCR_WRITE, 0, 0, DMA_CTRL_RING_SEL,
+    DMA_CTRL_IRQ_QUIET, DMA_CTRL_BSWAP, DMA_CTRL_BUSY,
+    DMA_CTRL_RING_SIZE_SHIFT, DMA_CTRL_CHAIN_TO_SHIFT, DMA_CTRL_TREQ_SEL_SHIFT,
+    12, 16, 36, 0xFFFFFFFFu,
+};
+static const dma_layout_t layout_rp2350 = {
+    DMA_CTRL_RP2350_INCR_WRITE, 1u << 5, 1u << 7, DMA_CTRL_RP2350_RING_SEL,
+    DMA_CTRL_RP2350_IRQ_QUIET, DMA_CTRL_RP2350_BSWAP, DMA_CTRL_RP2350_BUSY,
+    DMA_CTRL_RP2350_RING_SIZE_SHIFT, DMA_CTRL_RP2350_CHAIN_TO_SHIFT,
+    DMA_CTRL_RP2350_TREQ_SEL_SHIFT,
+    16, 24, 48, 0x0FFFFFFFu,
+};
+static const dma_layout_t *layout(void) {
+    return membus_rp2350_mode ? &layout_rp2350 : &layout_rp2040;
+}
+
+/* RP2350 TRANS_COUNT.MODE (datasheet 12.6.2.2.1). */
+#define DMA_MODE_TRIGGER_SELF 0x1u
+#define DMA_MODE_ENDLESS      0xFu
+static unsigned count_mode(const dma_channel_t *c) {
+    return membus_rp2350_mode ? c->trans_count >> 28 : 0;
+}
+
+/* Next address: the transfer size times -1, 0, 1 or 2 by INCR and INCR_REV
+ * (RP2350 datasheet 12.6.2.1.1; RP2040 has no REV bits), and inside a ring
+ * of 2^RING_SIZE bytes "only the lower n bits of the address will change". */
+static uint32_t next_addr(uint32_t addr, int incr, int rev, uint32_t size,
+                          uint32_t ring_mask) {
+    int32_t mult = incr ? (rev ? -1 : 1) : (rev ? 2 : 0);
+    uint32_t next = addr + (uint32_t)(mult * (int32_t)size);
+    return (addr & ~ring_mask) | (next & ring_mask);
+}
+
+/* One bus transfer (read, optional byte swap, write) and the address
+ * update. */
+static void dma_beat(dma_channel_t *c, const dma_layout_t *l) {
+    unsigned size = (c->ctrl & DMA_CTRL_DATA_SIZE_MASK) >> DMA_CTRL_DATA_SIZE_SHIFT;
+    uint32_t step = 1u << (size > 2 ? 2 : size);
+    uint32_t v = step == 1 ? mem_read8(c->read_addr)
+               : step == 2 ? mem_read16(c->read_addr) : mem_read32(c->read_addr);
+    if (c->ctrl & l->bswap) {
+        if (step == 2) v = __builtin_bswap16((uint16_t)v);
+        if (step == 4) v = __builtin_bswap32(v);
+    }
+    if (step == 1) mem_write8(c->write_addr, (uint8_t)v);
+    else if (step == 2) mem_write16(c->write_addr, (uint16_t)v);
+    else mem_write32(c->write_addr, v);
+    unsigned ring = (c->ctrl >> l->ring_shift) & 15;
+    uint32_t mask = ring ? (1u << ring) - 1 : 0xFFFFFFFFu;
+    int ring_write = (c->ctrl & l->ring_sel) != 0;
+    c->read_addr = next_addr(c->read_addr, (c->ctrl & DMA_CTRL_INCR_READ) != 0,
+                             (c->ctrl & l->incr_read_rev) != 0, step,
+                             ring_write ? 0xFFFFFFFFu : mask);
+    c->write_addr = next_addr(c->write_addr, (c->ctrl & l->incr_write) != 0,
+                              (c->ctrl & l->incr_write_rev) != 0, step,
+                              ring_write ? mask : 0xFFFFFFFFu);
+}
+
+static int dreq_ready(unsigned req, const dma_layout_t *l) {
+    if (req == 63) return 1;
+    if (req < l->dreq_pio_end) return pio_dreq(req);
+    if (req == l->dreq_adc) return adc_dreq();
+    return 0; /* UART, SPI, I2C, PWM and pacing-timer DREQs stall */
+}
 
 /* ========================================================================
  * Initialization
@@ -64,11 +149,13 @@ int dma_match(uint32_t addr) {
 
 static void dma_do_transfer(int ch_idx) {
     dma_channel_t *c = &dma_state.ch[ch_idx];
-    if (paced && !membus_rp2350_mode) {
-        if (ch_idx >= 12 || !(c->ctrl & DMA_CTRL_EN) || (busy_channels & (1u << ch_idx))) return;
+    const dma_layout_t *l = layout();
+    if (paced) {
+        if ((unsigned)ch_idx >= l->channels || !(c->ctrl & DMA_CTRL_EN) ||
+            (busy_channels & (1u << ch_idx))) return;
         c->trans_count = c->reload_count;
-        if (!c->trans_count) return;
-        c->ctrl |= DMA_CTRL_BUSY;
+        if (!(c->trans_count & l->count_mask)) return;
+        c->ctrl |= l->busy;
         busy_channels |= 1u << ch_idx;
         return;
     }
@@ -76,13 +163,9 @@ static void dma_do_transfer(int ch_idx) {
     if (!(c->ctrl & DMA_CTRL_EN))
         return;
 
-    /* RP2350 moved several CTRL fields (BSWAP 22->24, IRQ_QUIET 21->23,
-     * INCR_WRITE 5->6, CHAIN_TO 14:11->16:13, ...). Decode by arch. */
     int rp2350 = membus_rp2350_mode;
 
-    uint32_t count = c->trans_count;
-    if (rp2350)
-        count &= 0x0FFFFFFFu;  /* TRANS_COUNT is 28-bit + MODE[31:28] on RP2350 */
+    uint32_t count = c->trans_count & l->count_mask;
     if (count == 0)
         return;
 
@@ -105,46 +188,8 @@ static void dma_do_transfer(int ch_idx) {
                       c->write_addr, p >= 0 ? " (PIO)" : "");
       } }
 
-    uint32_t src = c->read_addr;
-    uint32_t dst = c->write_addr;
-    uint32_t step;
-
-
-    switch (data_size) {
-    case DMA_SIZE_BYTE:     step = 1; break;
-    case DMA_SIZE_HALFWORD: step = 2; break;
-    default:                step = 4; break;  /* DMA_SIZE_WORD */
-    }
-
-    for (uint32_t i = 0; i < count; i++) {
-        switch (data_size) {
-        case DMA_SIZE_BYTE: {
-            uint8_t val = mem_read8(src);
-            mem_write8(dst, val);
-            break;
-        }
-        case DMA_SIZE_HALFWORD: {
-            uint16_t val = mem_read16(src);
-            if (bswap) val = (uint16_t)((val >> 8) | (val << 8));
-            mem_write16(dst, val);
-            break;
-        }
-        default: {  /* WORD */
-            uint32_t val = mem_read32(src);
-            if (bswap) val = ((val >> 24) & 0xFF) | ((val >> 8) & 0xFF00) |
-                             ((val << 8) & 0xFF0000) | ((val << 24) & 0xFF000000);
-            mem_write32(dst, val);
-            break;
-        }
-        }
-
-        if (incr_read)  src += step;
-        if (incr_write) dst += step;
-    }
-
-    /* Update addresses to final positions */
-    c->read_addr = src;
-    c->write_addr = dst;
+    for (uint32_t i = 0; i < count; i++)
+        dma_beat(c, l);
     c->trans_count = 0;  /* Transfer complete */
 
     /* Set interrupt if not IRQ_QUIET */
@@ -167,45 +212,31 @@ static void dma_do_transfer(int ch_idx) {
     }
 }
 
-/* Product RP2040: one granted bus beat per system tick. FIFO DREQ is a
+/* Product bridge: one granted bus beat per system tick. FIFO DREQ is a
  * level request, not permission to drain the whole block synchronously.
- * Other peripheral DREQs remain stalled until their models expose them. */
+ * Other peripheral DREQs remain stalled until their models expose them.
+ * RP2350 TRANS_COUNT.MODE: TRIGGER_SELF re-triggers the channel after the
+ * CHAIN_TO trigger, ENDLESS never decrements (datasheet 12.6.2.2.1). */
 void dma_tick(void) {
     if (!busy_channels) return;
-    for (unsigned i = 0; i < 12; ++i) {
-        unsigned ch = (next_channel + i) % 12;
+    const dma_layout_t *l = layout();
+    for (unsigned i = 0; i < l->channels; ++i) {
+        unsigned ch = (next_channel + i) % l->channels;
         dma_channel_t *c = &dma_state.ch[ch];
         if (!(busy_channels & (1u << ch)) || !(c->ctrl & DMA_CTRL_EN)) continue;
-        unsigned req = (c->ctrl >> DMA_CTRL_TREQ_SEL_SHIFT) & 63;
-        if (!(req == 63 || (req < 16 && pio_dreq(req)) || (req == 36 && adc_dreq()))) continue;
-        unsigned size = (c->ctrl >> DMA_CTRL_DATA_SIZE_SHIFT) & 3;
-        unsigned step = 1u << (size > 2 ? 2 : size);
-        uint32_t v = step == 1 ? mem_read8(c->read_addr) : step == 2 ? mem_read16(c->read_addr) : mem_read32(c->read_addr);
-        if (c->ctrl & DMA_CTRL_BSWAP) {
-            if (step == 2) v = __builtin_bswap16(v);
-            if (step == 4) v = __builtin_bswap32(v);
-        }
-        if (step == 1) mem_write8(c->write_addr, v);
-        else if (step == 2) mem_write16(c->write_addr, v);
-        else mem_write32(c->write_addr, v);
-        unsigned ring = (c->ctrl >> DMA_CTRL_RING_SIZE_SHIFT) & 15;
-        uint32_t mask = ring ? (1u << ring) - 1 : 0xffffffffu;
-        if (c->ctrl & DMA_CTRL_INCR_READ) {
-            uint32_t m = (c->ctrl & DMA_CTRL_RING_SEL) ? 0xffffffffu : mask;
-            c->read_addr = (c->read_addr & ~m) | ((c->read_addr + step) & m);
-        }
-        if (c->ctrl & DMA_CTRL_INCR_WRITE) {
-            uint32_t m = (c->ctrl & DMA_CTRL_RING_SEL) ? mask : 0xffffffffu;
-            c->write_addr = (c->write_addr & ~m) | ((c->write_addr + step) & m);
-        }
-        if (--c->trans_count == 0) {
-            c->ctrl &= ~DMA_CTRL_BUSY;
+        if (!dreq_ready((c->ctrl >> l->treq_shift) & 63, l)) continue;
+        dma_beat(c, l);
+        unsigned mode = count_mode(c);
+        if (mode != DMA_MODE_ENDLESS) c->trans_count--;
+        if (!(c->trans_count & l->count_mask)) {
+            c->ctrl &= ~l->busy;
             busy_channels &= ~(1u << ch);
-            if (!(c->ctrl & DMA_CTRL_IRQ_QUIET)) dma_state.intr |= 1u << ch;
-            unsigned chain = (c->ctrl >> DMA_CTRL_CHAIN_TO_SHIFT) & 15;
-            if (chain != ch && chain < 12) dma_do_transfer(chain);
+            if (!(c->ctrl & l->irq_quiet)) dma_state.intr |= 1u << ch;
+            unsigned chain = (c->ctrl >> l->chain_shift) & 15;
+            if (chain != ch && chain < l->channels) dma_do_transfer((int)chain);
+            if (mode == DMA_MODE_TRIGGER_SELF) dma_do_transfer((int)ch);
         }
-        next_channel = (ch + 1) % 12;
+        next_channel = (ch + 1) % l->channels;
         break;
     }
 }
@@ -257,8 +288,8 @@ static void ch_field_write(int ch, enum dma_field f, uint32_t val, int trigger) 
         break;
     }
     if (trigger) {
-        if (paced && !membus_rp2350_mode && f != F_CTRL && !val) {
-            if (c->ctrl & DMA_CTRL_IRQ_QUIET) dma_state.intr |= 1u << ch;
+        if (paced && f != F_CTRL && !val) {
+            if (c->ctrl & layout()->irq_quiet) dma_state.intr |= 1u << ch;
         } else dma_do_transfer(ch);
     }
 }
@@ -282,6 +313,17 @@ static const enum dma_field alias_layout[4][4] = {
     /* Alias 3 */ { F_CTRL,  F_WRITE, F_COUNT, F_READ  },
 };
 
+/* RP2350 has four DMA IRQs, so its global registers after INTS1 sit 0x20
+ * higher (TIMER0 0x440, MULTI_CHAN_TRIGGER 0x450, ..., CHAN_ABORT 0x464,
+ * N_CHANNELS 0x468; RP2350 datasheet 12.6.10). Map them onto the RP2040
+ * offsets; INTR2/3, INTE2/3, INTF2/3, INTS2/3 (0x420-0x43c) are not
+ * modelled (-1). */
+static int global_offset(uint32_t offset) {
+    if (!membus_rp2350_mode || offset < 0x420) return (int)offset;
+    if (offset < 0x440) return -1;
+    return (int)offset - 0x20;
+}
+
 /* ========================================================================
  * Register Read
  * ======================================================================== */
@@ -297,7 +339,9 @@ uint32_t dma_read32(uint32_t offset) {
     }
 
     /* Global registers */
-    switch (offset) {
+    int g = global_offset(offset);
+    if (g < 0) return 0;
+    switch ((uint32_t)g) {
     case DMA_INTR:  return dma_state.intr;
     case DMA_INTE0: return dma_state.inte0;
     case DMA_INTF0: return dma_state.intf0;
@@ -337,7 +381,8 @@ void dma_write32(uint32_t offset, uint32_t val) {
     }
 
     /* Global registers */
-    switch (offset) {
+    int g = global_offset(offset);
+    switch (g < 0 ? 0xFFFFFFFFu : (uint32_t)g) {
     case DMA_INTR:
     case DMA_INTS0:
     case DMA_INTS1:
@@ -380,7 +425,7 @@ void dma_write32(uint32_t offset, uint32_t val) {
         for (int i = 0; i < channel_count(); i++) {
             if (val & (1u << i)) {
                 dma_state.ch[i].trans_count = 0;
-                dma_state.ch[i].ctrl &= ~DMA_CTRL_BUSY;
+                dma_state.ch[i].ctrl &= ~layout()->busy;
                 busy_channels &= ~(1u << i);
             }
         }
@@ -388,5 +433,5 @@ void dma_write32(uint32_t offset, uint32_t val) {
     default:
         break;
     }
-    if (paced && !membus_rp2350_mode) dma_check_irq();
+    if (paced) dma_check_irq();
 }
