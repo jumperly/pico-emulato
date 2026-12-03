@@ -1540,7 +1540,13 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
     if (trng_match(addr)) { trng_write(addr & 0xFFF, val); return; }
-    if (ticks_match(addr)) { ticks_write(addr & 0xFFF, val); return; }
+    /* RP2350 M33: TICKS belongs to the RP2350 model below (all six
+     * generators); the devtools stub only covers 0x00-0x1f. Reads already
+     * go there first. */
+    if (ticks_match(addr) && !(membus_rp2350_mode && get_rp2350_periph())) {
+        ticks_write(addr & 0xFFF, val);
+        return;
+    }
 
     /* RP2350 M33 mode: route RP2350-specific peripherals */
     if (membus_rp2350_mode && get_rp2350_periph()) {

@@ -968,9 +968,9 @@ TEST(test_systick_reference_tick_rp2350) {
     membus_rp2350_periph = &periph;
     uint32_t saved_mhz = timing_config.cycles_per_us;
     timing_config.cycles_per_us = 150;
-    rp2350_periph_write32(&periph, 0x40108000 + 0x04, 12);  /* PROC0_CYCLES */
-    rp2350_periph_write32(&periph, 0x40108000 + 0x00, 1);   /* PROC0_CTRL */
-    rp2350_periph_write32(&periph, 0x40108000 + 0x0C, 0);   /* PROC1 stopped */
+    mem_write32(0x40108000 + 0x04, 12);  /* PROC0_CYCLES, through the bus */
+    mem_write32(0x40108000 + 0x00, 1);   /* PROC0_CTRL */
+    mem_write32(0x40108000 + 0x0C, 0);   /* PROC1 stopped */
     nvic_write_register(SYST_RVR, 99);
     nvic_write_register(SYST_CVR, 0);
     nvic_write_register(SYST_CSR, 0x03);
@@ -1307,8 +1307,8 @@ TEST(test_watchdog_countdown_rp2350) {
     membus_rp2350_mode = 1;
     membus_rp2350_periph = &periph;
     clocks_init();
-    rp2350_periph_write32(&periph, 0x40108000 + 0x34, 12);  /* WATCHDOG_CYCLES */
-    rp2350_periph_write32(&periph, 0x40108000 + 0x30, 1);   /* WATCHDOG_CTRL */
+    mem_write32(0x40108000 + 0x34, 12);  /* WATCHDOG_CYCLES */
+    mem_write32(0x40108000 + 0x30, 1);   /* WATCHDOG_CTRL */
     ASSERT_EQ(12, rp2350_periph_read32(&periph, 0x40108000 + 0x34), "CYCLES at 0x34");
     ASSERT_EQ(3, rp2350_periph_read32(&periph, 0x40108000 + 0x30), "ENABLE | RUNNING");
     watchdog_write(0x04, 1000, 0);        /* LOAD: 1000 us */
