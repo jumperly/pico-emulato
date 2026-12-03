@@ -32,7 +32,7 @@ static int fifo_empty(pio_fifo_t *f);
 
 /*
  * Compute PIO INTR (raw interrupt status) from hardware state.
- * Bits [11:8]: SM3..SM0 IRQ flags
+ * Bits [11:8]: SM3..SM0 IRQ flags (RP2350: [15:8], IRQ flags 7..0)
  * Bits [7:4]:  SM3..SM0 TX FIFO not full
  * Bits [3:0]:  SM3..SM0 RX FIFO not empty
  */
@@ -46,13 +46,38 @@ static uint32_t pio_compute_intr(pio_block_t *p) {
         if (!fifo_empty(&p->sm[sm].rx_fifo))
             intr |= (1u << sm);
     }
+    /* RP2350 IRQ0_INTE / IRQ1_INTE expose all eight SM IRQ flags (RP2350
+     * datasheet 11.1.1, changes from RP2040). */
+    if (membus_rp2350_mode)
+        intr |= ((p->irq >> 4) & 0xFu) << 12;
     return intr;
+}
+
+/* Writable bits of IRQ0/1_INTE and INTF: 12 on RP2040, 16 on RP2350. */
+static uint32_t pio_int_mask(void) { return membus_rp2350_mode ? 0xFFFFu : 0xFFFu; }
+
+/* RP2350 inserted RXF0_PUTGET0..RXF3_PUTGET3 (0x128-0x164) and GPIOBASE
+ * (0x168) before the interrupt registers, which moved from 0x128-0x140 to
+ * 0x16c-0x184 (RP2350 datasheet 11.7, list of PIO registers). Map them onto
+ * the RP2040 offsets; PUTGET and GPIOBASE are not modelled (-1). */
+static int pio_reg_offset(uint32_t offset) {
+    if (!membus_rp2350_mode || offset < 0x128) return (int)offset;
+    if (offset < 0x16c) return -1;
+    return (int)offset - 0x44;
 }
 
 /* Check PIO interrupt conditions and signal NVIC */
 static void pio_check_irq(int pio_num) {
     pio_block_t *p = &pio_state[pio_num];
     uint32_t intr = pio_compute_intr(p);
+    if (pio_num == 2) {
+        /* RP2350 PIO2_IRQ_0 / PIO2_IRQ_1 are IRQs 19 and 20 (RP2350
+         * datasheet 3.2, interrupts table); they have no RP2040 number to
+         * translate, and were raised as PIO1's before. */
+        if ((intr & p->irq0_inte) | p->irq0_intf) nvic_signal_irq(19);
+        if ((intr & p->irq1_inte) | p->irq1_intf) nvic_signal_irq(20);
+        return;
+    }
     if ((intr & p->irq0_inte) | p->irq0_intf)
         nvic_signal_rp2350_irq(pio_num == 0 ? IRQ_PIO0_IRQ_0 : IRQ_PIO1_IRQ_0);
     if ((intr & p->irq1_inte) | p->irq1_intf)
@@ -707,6 +732,9 @@ int pio_match(uint32_t addr) {
 
 uint32_t pio_read32(int pio_num, uint32_t offset) {
     pio_block_t *p = &pio_state[pio_num];
+    int mapped = pio_reg_offset(offset);
+    if (mapped < 0) return 0;
+    offset = (uint32_t)mapped;
 
     switch (offset) {
     case PIO_CTRL:
@@ -888,6 +916,9 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
 
 void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
     pio_block_t *p = &pio_state[pio_num];
+    int mapped = pio_reg_offset(offset);
+    if (mapped < 0) return;
+    offset = (uint32_t)mapped;
 
     switch (offset) {
     case PIO_CTRL: {
@@ -979,16 +1010,16 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
         break;
 
     case PIO_IRQ0_INTE:
-        p->irq0_inte = val & 0xFFF;
+        p->irq0_inte = val & pio_int_mask();
         break;
     case PIO_IRQ0_INTF:
-        p->irq0_intf = val & 0xFFF;
+        p->irq0_intf = val & pio_int_mask();
         break;
     case PIO_IRQ1_INTE:
-        p->irq1_inte = val & 0xFFF;
+        p->irq1_inte = val & pio_int_mask();
         break;
     case PIO_IRQ1_INTF:
-        p->irq1_intf = val & 0xFFF;
+        p->irq1_intf = val & pio_int_mask();
         break;
 
     default:

@@ -2956,6 +2956,33 @@ TEST(test_dma_rp2350_pio2_dreq) {
  * PIO Tests (v0.12.0)
  * ======================================================================== */
 
+TEST(test_pio_rp2350_irq_registers) {
+    /* RP2350 PIO: INTR, IRQ0_INTE/INTF/INTS, IRQ1_* at 0x16c-0x184 (RP2350
+     * datasheet 11.7), 16 enable bits (SM IRQ flags 0-7 at 8-15), and PIO2
+     * raises IRQ 19 (PIO2_IRQ_0). */
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    pio_init();
+    nvic_reset();
+    mem_write32(PIO0_BASE + 0x170, 0xF001);  /* IRQ0_INTE */
+    ASSERT_EQ(0xF001, mem_read32(PIO0_BASE + 0x170), "IRQ0_INTE at 0x170, 16 bits");
+    ASSERT_EQ(0, mem_read32(PIO0_BASE + 0x12C), "0x12c is RXF0_PUTGET1, not INTE");
+    mem_write32(PIO0_BASE + 0x034, 1u << 5); /* IRQ_FORCE: SM IRQ flag 5 */
+    ASSERT_TRUE(mem_read32(PIO0_BASE + 0x16C) & (1u << 13), "INTR bit 13 = flag 5");
+    ASSERT_TRUE(mem_read32(PIO0_BASE + 0x178) & (1u << 13), "IRQ0_INTS at 0x178");
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 15), "PIO0_IRQ_0 is IRQ 15");
+    mem_write32(PIO2_BASE + 0x180, 1u);      /* IRQ1_INTF of PIO2 */
+    ASSERT_EQ(1, mem_read32(PIO2_BASE + 0x180), "IRQ1_INTF at 0x180");
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 20), "PIO2_IRQ_1 is IRQ 20");
+    ASSERT_EQ(0, nvic_states[0].pending[0] & (1u << 18), "not PIO1_IRQ_1");
+    mem_write32(PIO2_BASE + 0x174, 1u);      /* IRQ0_INTF of PIO2 */
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 19), "PIO2_IRQ_0 is IRQ 19");
+    membus_rp2350_mode = 0;
+    pio_init();
+    nvic_reset();
+    PASS();
+}
+
 TEST(test_pio_fstat_fifos_empty) {
     reset_cpu();
     uint32_t fstat = mem_read32(PIO0_BASE + PIO_FSTAT);
@@ -10724,6 +10751,7 @@ int main(void) {
     END_CATEGORY("DMA Controller");
 
     BEGIN_CATEGORY("PIO Peripheral");
+    RUN_TEST(test_pio_rp2350_irq_registers);
     RUN_TEST(test_pio_fstat_fifos_empty);
     RUN_TEST(test_pio_instr_mem_readback);
     RUN_TEST(test_pio_sm_register_readback);
