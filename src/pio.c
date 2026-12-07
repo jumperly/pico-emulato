@@ -624,7 +624,18 @@ static void sm_forced_step(int b, int sm) {
 
 int pio_has_work(void) {
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
-        if (pio_state[b].ctrl) return 1;
+        uint32_t enabled = pio_state[b].ctrl;
+        /* The CYW43 driver leaves its gSPI state machine enabled between
+         * transfers (cyw43_spi_transfer disables it only to set up the next
+         * one). The gSPI model serves that machine's FIFOs itself (FSTAT,
+         * RXF, TXF, pio_dreq), so with no transfer in flight the machine has
+         * no edge to produce and must not hold the clock at one cycle a
+         * step: a sleeping guest would run tens of times slower than real
+         * time. */
+        if (cyw43.enabled && b == cyw43.pio_num && cyw43.pio_sm >= 0 &&
+            cyw43_pio_phase_is_idle())
+            enabled &= ~(1u << cyw43.pio_sm);
+        if (enabled) return 1;
         for (int sm = 0; sm < PIO_NUM_SM; ++sm)
             if (pio_state[b].sm[sm].exec_pending) return 1;
     }
