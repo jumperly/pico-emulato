@@ -1,3 +1,15 @@
+> **Jumperly fork.** This repository is the fork of
+> [danish9661/pico-emulator](https://github.com/danish9661/pico-emulator) that runs the Raspberry Pi
+> Pico, Pico W, Pico 2 and Pico 2 W boards of [Jumperly](https://jumperly.dev).
+>
+> Jumperly is an online circuit simulator for ESP32, Arduino and Raspberry Pi Pico: you wire a
+> board to parts on a canvas, write an Arduino sketch, a build server compiles it and the firmware
+> runs in the browser tab. This emulator, built to WebAssembly, is one of the cores that run the
+> firmware; the circuit editor, the parts and the build server are not in this repository.
+>
+> The changes of the fork are on its default branch `jumperly`.
+> The rest of this file is the upstream README.
+
 # picoemu – RP2040/RP2350 Emulator (WebAssembly)
 
 [![npm version](https://img.shields.io/npm/v/pico-emu.svg)](https://www.npmjs.com/package/pico-emu)
