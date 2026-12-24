@@ -1694,15 +1694,50 @@ TEST(test_uart_rx_fifo_empty_flag) {
 
 TEST(test_uart_rx_fifo_full_flag) {
     reset_cpu();
+    mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
     /* Fill the FIFO */
     for (int i = 0; i < UART_RX_FIFO_SIZE; i++) {
         ASSERT_EQ(1, uart_rx_push(0, (uint8_t)i), "push succeeds");
     }
-    /* Next push should fail */
-    ASSERT_EQ(0, uart_rx_push(0, 0xFF), "push fails when full");
     /* RXFF should be set */
     uint32_t fr = mem_read32(UART0_BASE + UART_FR);
     ASSERT_TRUE(fr & UART_FR_RXFF, "RXFF set when full");
+    ASSERT_EQ(0, uart_state[0].ris & UART_INT_OE, "nothing lost so far");
+    /* The next one is lost, and the flags tell it (RP2350 datasheet
+     * 12.1.3.2.4): RSR and the interrupt at once, bit 11 of DR with the first
+     * character that finds a place. */
+    ASSERT_EQ(0, uart_rx_push(0, 0xFF), "push fails when full");
+    ASSERT_TRUE(mem_read32(UART0_BASE + UART_RSR) & UART_RSR_OE, "RSR.OE");
+    ASSERT_TRUE(mem_read32(UART0_BASE + UART_RIS) & UART_INT_OE, "OERIS");
+    ASSERT_EQ(0, mem_read32(UART0_BASE + UART_DR), "the characters before it are good");
+    ASSERT_EQ(1, uart_rx_push(0, 'n'), "a place is free");
+    for (int i = 1; i < UART_RX_FIFO_SIZE; i++)
+        ASSERT_EQ(i, mem_read32(UART0_BASE + UART_DR), "in order");
+    ASSERT_EQ(UART_DR_OE | 'n', mem_read32(UART0_BASE + UART_DR), "the next one has the flag");
+    uart_rx_push(0, 'o');
+    ASSERT_EQ('o', mem_read32(UART0_BASE + UART_DR), "and the one after it has not");
+    mem_write32(UART0_BASE + UART_RSR, 0);
+    mem_write32(UART0_BASE + UART_ICR, UART_INT_OE);
+    ASSERT_EQ(0, mem_read32(UART0_BASE + UART_RSR), "a write clears RSR");
+    ASSERT_EQ(0, mem_read32(UART0_BASE + UART_RIS) & UART_INT_OE, "ICR clears the interrupt");
+    PASS();
+}
+
+TEST(test_uart_rx_without_fifo) {
+    /* LCR_H.FEN 0, the reset value: one character, one interrupt each. */
+    reset_cpu();
+    uart_rx_push(0, 'a');
+    ASSERT_TRUE(mem_read32(UART0_BASE + UART_FR) & UART_FR_RXFF, "full with one");
+    ASSERT_TRUE(uart_state[0].ris & UART_INT_RX, "the interrupt");
+    ASSERT_EQ(0, uart_rx_push(0, 'b'), "the second is lost");
+    ASSERT_EQ('a', mem_read32(UART0_BASE + UART_DR), "the first stays");
+    ASSERT_EQ(0, uart_state[0].ris & (UART_INT_RX | UART_INT_RT), "nothing left");
+    /* Turning the FIFO off empties it. */
+    mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
+    uart_rx_push(0, 'c');
+    uart_rx_push(0, 'd');
+    mem_write32(UART0_BASE + UART_LCR_H, 0);
+    ASSERT_TRUE(mem_read32(UART0_BASE + UART_FR) & UART_FR_RXFE, "flushed");
     PASS();
 }
 
@@ -1735,6 +1770,7 @@ TEST(test_uart_subword_tx_preserves_rx) {
 
 TEST(test_uart_rx_fifo_order) {
     reset_cpu();
+    mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
     /* Push 3 bytes, read them back in FIFO order */
     uart_rx_push(0, 'X');
     uart_rx_push(0, 'Y');
@@ -1746,23 +1782,33 @@ TEST(test_uart_rx_fifo_order) {
 }
 
 TEST(test_uart_rx_interrupt) {
-    reset_cpu();
-    /* Default IFLS RX trigger = 1/2 full = 8 bytes */
-    /* Push 7 bytes - below trigger, RX interrupt should not be set */
-    for (int i = 0; i < 7; i++) {
-        uart_rx_push(0, (uint8_t)('A' + i));
+    /* IFLS in eighths of 32 characters; the reset value is a half. */
+    static const int level[5] = { 4, 8, 16, 24, 28 };
+    for (uint32_t sel = 0; sel < 5; sel++) {
+        reset_cpu();
+        mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
+        if (sel != 2) mem_write32(UART0_BASE + UART_IFLS, sel << 3);
+        for (int i = 1; i < level[sel]; i++) uart_rx_push(0, (uint8_t)i);
+        ASSERT_EQ(0, uart_state[0].ris & UART_INT_RX, "RX IRQ not set below trigger");
+        uart_rx_push(0, 'H');
+        ASSERT_TRUE(uart_state[0].ris & UART_INT_RX, "RX IRQ set at trigger level");
+        /* Cleared by hand, it comes with the next passage through the level. */
+        mem_write32(UART0_BASE + UART_ICR, UART_INT_RX);
+        uart_rx_push(0, 'I');
+        ASSERT_EQ(0, uart_state[0].ris & UART_INT_RX, "above the level: no transition");
+        mem_read32(UART0_BASE + UART_DR);
+        mem_read32(UART0_BASE + UART_DR);
+        uart_rx_push(0, 'J');
+        ASSERT_TRUE(uart_state[0].ris & UART_INT_RX, "through the level again");
     }
-    ASSERT_EQ(0, uart_state[0].ris & UART_INT_RX, "RX IRQ not set below trigger");
-    /* Push 8th byte - at trigger level, RX interrupt should be set */
-    uart_rx_push(0, 'H');
-    ASSERT_TRUE(uart_state[0].ris & UART_INT_RX, "RX IRQ set at trigger level");
     PASS();
 }
 
 TEST(test_uart_rx_interrupt_clear) {
     reset_cpu();
+    mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
     /* Fill to trigger level and verify interrupt */
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < UART_RX_FIFO_SIZE / 2; i++) {
         uart_rx_push(0, (uint8_t)i);
     }
     ASSERT_TRUE(uart_state[0].ris & UART_INT_RX, "RX IRQ set");
@@ -1804,6 +1850,7 @@ TEST(test_uart_tx_irq_reassert) {
 TEST(test_uart_rx_timeout) {
     /* M26: RX-timeout fires after idle with data in FIFO. */
     reset_cpu();
+    mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
     uart_rx_push(0, 'A');  /* below trigger: no RX IRQ, arms timeout */
     ASSERT_EQ(0, uart_state[0].ris & UART_INT_RT, "no RT immediately after push");
     for (int i = 0; i < 32770; i++) uart_tick();
@@ -1820,6 +1867,13 @@ TEST(test_uart_rx_timeout) {
     ASSERT_EQ(0, uart_state[0].ris & UART_INT_RT, "one cycle short");
     uart_advance(150);
     ASSERT_TRUE(uart_state[0].ris & UART_INT_RT, "RT after 32 bit periods");
+    /* Reading the FIFO empty clears it (RP2350 datasheet 12.1.6.4) */
+    mem_read32(UART0_BASE + UART_DR);
+    ASSERT_TRUE(uart_state[0].ris & UART_INT_RT, "one character left");
+    mem_read32(UART0_BASE + UART_DR);
+    ASSERT_EQ(0, uart_state[0].ris & UART_INT_RT, "empty");
+    uart_advance(1000000);
+    ASSERT_EQ(0, uart_state[0].ris & UART_INT_RT, "and no time-out of an empty FIFO");
     PASS();
 }
 
@@ -1842,9 +1896,10 @@ TEST(test_rv_clint_subword) {
 TEST(test_uart_rx_masked_interrupt) {
     reset_cpu();
     /* Enable RX interrupt mask */
+    mem_write32(UART0_BASE + UART_LCR_H, UART_LCR_H_FEN);
     mem_write32(UART0_BASE + UART_IMSC, UART_INT_RX);
     /* Fill to trigger level */
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < UART_RX_FIFO_SIZE / 2; i++) {
         uart_rx_push(0, (uint8_t)i);
     }
     /* MIS should show RX interrupt */
@@ -11813,6 +11868,7 @@ int main(void) {
     RUN_TEST(test_uart_rx_push_pop);
     RUN_TEST(test_uart_rx_fifo_empty_flag);
     RUN_TEST(test_uart_rx_fifo_full_flag);
+    RUN_TEST(test_uart_rx_without_fifo);
     RUN_TEST(test_uart_byte_rx);
     RUN_TEST(test_uart_subword_tx_preserves_rx);
     RUN_TEST(test_uart_rx_fifo_order);

@@ -50,16 +50,22 @@ int uart_match(uint32_t addr) {
  * RX FIFO helpers
  * ======================================================================== */
 
-/* Get the RX FIFO trigger level based on IFLS register bits [5:3] */
-static uint32_t rx_trigger_level(uart_state_t *u) {
-    switch ((u->ifls >> 3) & 0x7) {
-    case 0: return 2;   /* 1/8 full  = 2 of 16 */
-    case 1: return 4;   /* 1/4 full  = 4 of 16 */
-    case 2: return 8;   /* 1/2 full  = 8 of 16 */
-    case 3: return 12;  /* 3/4 full  = 12 of 16 */
-    case 4: return 14;  /* 7/8 full  = 14 of 16 */
-    default: return 8;
-    }
+/* One character while the FIFOs are off (LCR_H.FEN) */
+static uint32_t rx_depth(const uart_state_t *u) {
+    return u->lcr_h & UART_LCR_H_FEN ? UART_RX_FIFO_SIZE : 1u;
+}
+
+/* The level of the receive interrupt: IFLS[5:3] in eighths of the FIFO */
+static uint32_t rx_trigger_level(const uart_state_t *u) {
+    static const uint8_t eighths[8] = { 1, 2, 4, 6, 7, 4, 4, 4 };
+    if (!(u->lcr_h & UART_LCR_H_FEN)) return 1;
+    return eighths[(u->ifls >> 3) & 0x7] * UART_RX_FIFO_SIZE / 8u;
+}
+
+uint32_t uart_rx_room(int uart_num) {
+    const uart_state_t *u = &uart_state[uart_num & 1];
+    uint32_t depth = rx_depth(u);
+    return u->rx_count < depth ? depth - u->rx_count : 0;
 }
 
 /* RX-timeout (M26): 32 bit periods without a new character while the FIFO
@@ -97,26 +103,29 @@ static void uart_check_irq(int uart_num) {
     }
 }
 
-/* Update RX interrupt status based on FIFO level */
-static void uart_rx_update_irq(uart_state_t *u) {
-    if (u->rx_count >= rx_trigger_level(u)) {
-        u->ris |= UART_INT_RX;
-    }
-}
-
 int uart_rx_push(int uart_num, uint8_t data) {
     if (uart_num < 0 || uart_num > 1) return 0;
     uart_state_t *u = &uart_state[uart_num];
 
-    if (u->rx_count >= UART_RX_FIFO_SIZE)
-        return 0;  /* FIFO full */
+    if (!uart_rx_room(uart_num)) {
+        /* The character is lost. The flag rises at once, and beside the next
+         * character that finds a place (RP2350 datasheet 12.1.3.2.4). */
+        u->rx_overrun = 1;
+        u->rsr |= UART_RSR_OE;
+        u->ris |= UART_INT_OE;
+        uart_check_irq(uart_num);
+        return 0;
+    }
 
-    u->rx_fifo[u->rx_head] = data;
+    u->rx_fifo[u->rx_head] = (uint16_t)(data | (u->rx_overrun ? UART_DR_OE : 0u));
+    u->rx_overrun = 0;
     u->rx_head = (u->rx_head + 1) % UART_RX_FIFO_SIZE;
     u->rx_count++;
 
     u->rx_rt_ctr = uart_rt_timeout(u);  /* M26: re-arm RX timeout */
-    uart_rx_update_irq(u);
+    /* On reaching the level, not above it: cleared by hand, the interrupt
+     * comes again only after the FIFO has been below the level. */
+    if (u->rx_count == rx_trigger_level(u)) u->ris |= UART_INT_RX;
     uart_check_irq(uart_num);
     return 1;
 }
@@ -129,17 +138,22 @@ int uart_stdio_active(int uart_num) {
     return uart_state[uart_num].tx_activity > 0;
 }
 
-static uint8_t uart_rx_pop(uart_state_t *u) {
+static uint32_t uart_rx_pop(uart_state_t *u) {
     if (u->rx_count == 0)
         return 0;
 
-    uint8_t data = u->rx_fifo[u->rx_tail];
+    uint32_t data = u->rx_fifo[u->rx_tail];
     u->rx_tail = (u->rx_tail + 1) % UART_RX_FIFO_SIZE;
     u->rx_count--;
 
     /* Clear RX interrupt if below trigger level */
     if (u->rx_count < rx_trigger_level(u)) {
         u->ris &= ~UART_INT_RX;
+    }
+    /* An empty FIFO has no time-out (12.1.6.4) */
+    if (u->rx_count == 0) {
+        u->rx_rt_ctr = 0;
+        u->ris &= ~UART_INT_RT;
     }
     return data;
 }
@@ -154,10 +168,7 @@ uint32_t uart_read32(int uart_num, uint32_t offset) {
     switch (offset) {
     case UART_DR:
         /* Read pops from RX FIFO; DR[7:0] = data, DR[11:8] = error flags */
-        if (u->rx_count > 0) {
-            return (uint32_t)uart_rx_pop(u);
-        }
-        return 0;  /* No data available */
+        return uart_rx_pop(u);
 
     case UART_RSR:
         return u->rsr;
@@ -166,7 +177,7 @@ uint32_t uart_read32(int uart_num, uint32_t offset) {
         uint32_t fr = UART_FR_TXFE;  /* TX FIFO always empty (instant TX) */
         if (u->rx_count == 0)
             fr |= UART_FR_RXFE;
-        if (u->rx_count >= UART_RX_FIFO_SIZE)
+        if (!uart_rx_room(uart_num))
             fr |= UART_FR_RXFF;
         return fr;
     }
@@ -270,6 +281,11 @@ void uart_write32(int uart_num, uint32_t offset, uint32_t val) {
         break;
 
     case UART_LCR_H:
+        if ((u->lcr_h & UART_LCR_H_FEN) && !(val & UART_LCR_H_FEN)) {
+            /* Turning the FIFOs off flushes them */
+            u->rx_head = u->rx_tail = u->rx_count = u->rx_rt_ctr = 0;
+            u->ris &= ~(UART_INT_RX | UART_INT_RT);
+        }
         u->lcr_h = val & 0xFF;
         break;
 

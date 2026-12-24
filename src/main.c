@@ -224,6 +224,8 @@ static void stdin_pending_flush(void) {
              * The REPL treats CR as Enter; translating to LF breaks line
              * submission (input echoes but never executes). */
             pushed = usb_cdc_rx_push(byte);
+        } else if (!uart_rx_room(0)) {
+            break;  /* the terminal waits for the guest */
         } else {
             /* UART shells (littleOS): normalize CR/CRLF to LF so Enter
              * reliably submits a single line. */

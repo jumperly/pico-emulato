@@ -56,9 +56,18 @@
 #define UART_INT_TX     (1u << 5)   /* TX interrupt */
 #define UART_INT_RX     (1u << 4)   /* RX interrupt */
 #define UART_INT_RT     (1u << 6)   /* RX timeout interrupt */
+#define UART_INT_OE     (1u << 10)  /* overrun interrupt */
 
-/* RX FIFO */
-#define UART_RX_FIFO_SIZE  16  /* PL011 standard 16-deep FIFO */
+/* Line control */
+#define UART_LCR_H_FEN  (1u << 4)   /* FIFOs on; off, each is one character deep */
+
+/* The overrun flag, beside a received character and in UARTRSR */
+#define UART_DR_OE      (1u << 11)
+#define UART_RSR_OE     (1u << 3)
+
+/* RX FIFO: 32 characters in both chips (RP2040 datasheet 4.2.2.4, RP2350
+ * 12.1.2.4) */
+#define UART_RX_FIFO_SIZE  32
 
 /* Per-UART state */
 typedef struct {
@@ -75,8 +84,9 @@ typedef struct {
     int enabled;        /* Derived from CR.UARTEN */
     uint32_t tx_activity; /* Number of transmitted bytes since reset */
 
-    /* RX FIFO */
-    uint8_t rx_fifo[UART_RX_FIFO_SIZE];
+    /* RX FIFO: a character and UART_DR_OE */
+    uint16_t rx_fifo[UART_RX_FIFO_SIZE];
+    int rx_overrun;     /* A character was lost; told with the next one stored */
     uint32_t rx_head;   /* Next write position */
     uint32_t rx_tail;   /* Next read position */
     uint32_t rx_count;  /* Number of bytes in FIFO */
@@ -103,9 +113,11 @@ int uart_irq_line(int uart_num);
 /* Check if address is in UART space, returns 0 or 1 for uart_num, -1 if not */
 int uart_match(uint32_t addr);
 
-/* Push a byte into the UART RX FIFO (for external input injection).
- * Returns 1 on success, 0 if FIFO is full. */
+/* A character came in on the line. Returns 1, or 0 when the FIFO was full:
+ * the character is lost and the overrun flags are up. */
 int uart_rx_push(int uart_num, uint8_t data);
+/* How many more the FIFO takes, for a sender that can wait. */
+uint32_t uart_rx_room(int uart_num);
 
 /* Returns non-zero once firmware has emitted UART TX traffic. */
 int uart_stdio_active(int uart_num);

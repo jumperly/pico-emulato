@@ -618,7 +618,7 @@ static void feed_uart_rx(void) {
      * CR/CRLF to LF (littleOS shells). */
     static int wasm_saw_cr = 0;
     int usb_active = usb_cdc_stdio_active();
-    while (uart_rx_tail != uart_rx_head) {
+    while (uart_rx_tail != uart_rx_head && (usb_active || uart_rx_room(0))) {
         int ch = uart_rx_buf[uart_rx_tail];
         uart_rx_tail = (uart_rx_tail + 1) % 256;
         if (usb_active) {
