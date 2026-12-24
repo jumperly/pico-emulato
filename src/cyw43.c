@@ -212,7 +212,8 @@ static void cyw43_queue_ioctl_response(uint32_t cmd, uint16_t ioctl_id,
  *
  * Frame layout (offsets relative to BDC payload start = "payload"):
  *   payload[0..13]  : Ethernet header (14 bytes)
- *   payload[14..23] : bcmilcp header: subtype(2)+length(2)+pad(1)+OUI(3)+usr_subtype(2)
+ *   payload[14..23] : bcmilcp header: subtype(2)+length(2)+version(1)+OUI(3)+usr_subtype(2)
+ *                     (BE; the pico-sdk driver checks the OUI, Embassy all but the length)
  *   payload[24..]   : event body = wl_event_msg_t / cyw43_async_event_t layout:
  *                     _0/version(2), flags(2), event_type(4), status(4), reason(4),
  *                     auth_type(4), datalen(4), addr(6), ifname(16), ifidx(1), bsscfgidx(1)
@@ -269,12 +270,13 @@ static void cyw43_queue_event_if(uint32_t event_type, uint32_t status,
     offset += 14;
 
     /* bcmilcp header — payload[14..23] */
-    frame[offset++] = 0x00; frame[offset++] = 0x01;     /* subtype = 1 (BE) */
+    frame[offset++] = BCMILCP_SUBTYPE_VENDOR_LONG >> 8;
+    frame[offset++] = BCMILCP_SUBTYPE_VENDOR_LONG & 0xFF;
     int len_offset = offset;
     frame[offset++] = 0x00; frame[offset++] = 0x00;     /* length placeholder */
     frame[offset++] = 0x00;                              /* pad byte — payload[18] */
     frame[offset++] = 0x00; frame[offset++] = 0x10; frame[offset++] = 0x18; /* OUI — payload[19-21] */
-    frame[offset++] = 0x80; frame[offset++] = 0x02;     /* usr_subtype — payload[22-23] */
+    frame[offset++] = 0; frame[offset++] = BCMILCP_BCM_SUBTYPE_EVENT; /* usr_subtype — payload[22-23] */
 
     /* Event body — payload[24..] */
 
@@ -364,12 +366,13 @@ static void cyw43_queue_escan_result(const cyw43_scan_result_t *r) {
     frame[off + 12] = 0x88; frame[off + 13] = 0x6C;
     off += 14;
     /* bcmilcp header (mirrors cyw43_queue_event) */
-    frame[off++] = 0x00; frame[off++] = 0x01;
+    frame[off++] = BCMILCP_SUBTYPE_VENDOR_LONG >> 8;
+    frame[off++] = BCMILCP_SUBTYPE_VENDOR_LONG & 0xFF;
     int len_offset = off;
     frame[off++] = 0x00; frame[off++] = 0x00;
     frame[off++] = 0x00;
     frame[off++] = 0x00; frame[off++] = 0x10; frame[off++] = 0x18;
-    frame[off++] = 0x80; frame[off++] = 0x02;
+    frame[off++] = 0; frame[off++] = BCMILCP_BCM_SUBTYPE_EVENT;
     /* ev body starts here (payload+24 == driver ev; see queue_event) */
     frame[off++] = 0x00; frame[off++] = 0x02;
     frame[off++] = 0x00; frame[off++] = 0x00;
@@ -377,8 +380,10 @@ static void cyw43_queue_escan_result(const cyw43_scan_result_t *r) {
     frame[off++] = 0x00; frame[off++] = 0x00; frame[off++] = 0x00; frame[off++] = 8;
     frame[off++] = 0x00; frame[off++] = 0x00; frame[off++] = 0x00; frame[off++] = 0x00;
     memset(frame + off, 0, 4 + 4 + 6 + 16);
+    int datalen_offset = off + 4;            /* auth_type comes first */
     off += 4 + 4 + 6 + 16;
     frame[off++] = 0; frame[off++] = 0;
+    int data_offset = off;
     /* BSS blob (LE, overlays ev->u.scan_result) */
     /* BSS blob with TRUE compiler offsets (no packing! the driver reads
      * via struct: rateset_count@52, chanspec@72, rssi@78, ie_offset@116,
@@ -430,6 +435,8 @@ static void cyw43_queue_escan_result(const cyw43_scan_result_t *r) {
         memcpy(frame + off, escan_rsn_ie, sizeof(escan_rsn_ie));
         off += sizeof(escan_rsn_ie);
     }
+    frame[datalen_offset + 2] = (uint8_t)((off - data_offset) >> 8);
+    frame[datalen_offset + 3] = (uint8_t)(off - data_offset);
     uint16_t ev_len = (uint16_t)(off - len_offset - 2);
     frame[len_offset] = (ev_len >> 8) & 0xFF;
     frame[len_offset + 1] = ev_len & 0xFF;

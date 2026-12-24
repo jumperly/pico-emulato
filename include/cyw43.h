@@ -170,7 +170,8 @@ typedef struct __attribute__((packed)) {
 
 /* Broadcom event ethertype */
 #define BCMILCP_ETHER_TYPE       0x886C
-#define BCMILCP_BCM_SUBTYPE_EVENT 0x8002
+#define BCMILCP_SUBTYPE_VENDOR_LONG 0x8001
+#define BCMILCP_BCM_SUBTYPE_EVENT 1
 
 /* ======================================================================== */
 /* WiFi Connection States                                                    */

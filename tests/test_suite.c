@@ -7179,6 +7179,7 @@ static void gspi_run_embassy(void) {
     ASSERT_EQ(0x20, rx[2], "status after a backplane read");
     /* The program waits for the interrupt line of the chip and holds nothing. */
     ASSERT_EQ(6, pio_read32(0, PIO_SM0_ADDR), "waiting at 'wait 1 pin, 0'");
+    ASSERT_EQ(0x20A0, pio_read32(0, PIO_SM0_INSTR), "SM0_INSTR shows that instruction");
     ASSERT_EQ(0, pio_has_work(), "idle while the line is low");
     for (int i = 0; i < 8; i++) pio_step();
     ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "no PIO interrupt yet");
@@ -7223,6 +7224,36 @@ static void gspi_run_embassy(void) {
     ASSERT_EQ(0xFFD4002B, rx[0], "SDPCM size of the answer");
     ASSERT_EQ(15, rx[4], "CDC length of the answer");
     ASSERT_EQ(0, rx[7], "clmload_status is 0");
+    /* A scan ends with an event in the frame of a Broadcom vendor packet. */
+    static const uint8_t escan[44] = {
+        44, 0, 0xD3, 0xFF, 2, 0, 0, 12, 0, 0, 0, 0,    /* SDPCM */
+        7, 1, 0, 0, 16, 0, 0, 0, 2, 0, 3, 0, 0, 0, 0, 0, /* CDC: WLC_SET_VAR, id 3 */
+        'e', 's', 'c', 'a', 'n', 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0,
+    };
+    cyw43.scan_count = 0;  /* no networks */
+    tx[0] = gspi_cmd(1, 2, 0, 44);
+    memcpy(&tx[1], escan, 44);
+    ASSERT_TRUE(gspi_transfer(0, tx, 12, rx, 1), "F2 write of a scan request");
+    const uint8_t *frame = (const uint8_t *)rx;
+    uint32_t status = rx[0];
+    int scan_over = 0;
+    for (int i = 0; i < 2; i++) {  /* the answer to the request and the event */
+        len = (status >> 9) & 0x7FF;
+        ASSERT_TRUE(len > 0, "a packet is there");
+        int words = (int)(len + 3) / 4;
+        tx[0] = gspi_cmd(0, 2, 0, len);
+        ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, words + 1), "F2 read of a packet");
+        status = rx[words];
+        if ((frame[5] & 0xF) != 1) continue;  /* the channel of events */
+        static const uint8_t vendor[4] = {0x88, 0x6C, 0x80, 0x01};
+        static const uint8_t broadcom[6] = {0x00, 0x00, 0x10, 0x18, 0x00, 0x01};
+        ASSERT_TRUE(!memcmp(frame + 30, vendor, 4), "ethertype 0x886C, subtype 0x8001");
+        ASSERT_TRUE(!memcmp(frame + 36, broadcom, 6), "version 0, the OUI, user subtype 1");
+        ASSERT_EQ(69, frame[49], "ESCAN_RESULT");
+        ASSERT_EQ(0, frame[50] | frame[51] | frame[52] | frame[53], "status 0: the scan is over");
+        scan_over = 1;
+    }
+    ASSERT_TRUE(scan_over, "the end of the scan");
     /* An event of the chip while the core sleeps. */
     gpio_set_input_pin(24, 1);
     ASSERT_EQ(1, pio_has_work(), "the chip raised its line");

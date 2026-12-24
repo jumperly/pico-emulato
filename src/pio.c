@@ -1034,7 +1034,7 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
         case 0x04: return (s->execctrl & 0x7fffffffu) | (s->exec_pending && s->stalled ? 0x80000000u : 0);
         case 0x08: return s->shiftctrl;
         case 0x0C: return s->pc;  /* ADDR = current PC */
-        case 0x10: return s->instr;
+        case 0x10: return p->instr_mem[s->pc] & 0xFFFFu;  /* INSTR: what PC points at */
         case 0x14: return s->pinctrl;
         default: return 0;
         }
