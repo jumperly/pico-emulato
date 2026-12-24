@@ -191,6 +191,8 @@ void     pio_step(void);
 int      pio_dreq(unsigned request);
 void     pio_forced_step(void);
 int      pio_has_work(void);
+/* The CYW43 model has served the last word of a gSPI transfer. */
+void     pio_gspi_transfer_done(void);
 
 /* JS taps: FIFO observe/inject + state readback for PIO cells
  * (I2S audio, WS2812, sensors). Any out-param may be NULL.

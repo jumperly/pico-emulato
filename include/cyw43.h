@@ -46,6 +46,12 @@
 #define CYW43_REG_BUS_STATUS      0x0C
 #define CYW43_REG_BUS_FEEDBEAD    0x14
 #define CYW43_REG_BUS_TEST        0x18
+#define CYW43_REG_BUS_DELAY_F1    0x1D  /* response delay of the backplane, bytes */
+
+/* SPI_BUS_CONTROL with its neighbours RESPONSE_DELAY and STATUS_ENABLE */
+#define CYW43_BUS_CTRL_WORD_32       (1u << 0)
+#define CYW43_BUS_CTRL_ENDIAN_BIG    (1u << 1)
+#define CYW43_BUS_CTRL_STATUS_ENABLE (1u << 16)
 
 /* Bus interrupt bits */
 #define CYW43_BUS_INT_F2_PKT_AVAIL  0x20  /* Bit 5: F2 packet available */
@@ -240,6 +246,7 @@ typedef struct {
 
     /* Bus registers (function 0) */
     uint32_t bus_test_reg;
+    uint8_t resp_delay_f1;     /* SPI_RESP_DELAY_F1, bytes (4 at reset) */
     uint32_t bus_ctrl;
     uint32_t bus_int;
     uint32_t bus_intmask;
@@ -396,6 +403,11 @@ uint32_t cyw43_pio_rx_read(void);
 int cyw43_pio_rx_ready(void);
 void cyw43_pio_sm_restart(void);
 int cyw43_pio_phase_is_idle(void);
+/* Set-up of a transfer by the state machine: stopped, a forced "out x, 32" or
+ * "out y, 32" (1 when it took a word of TXF), and the start. */
+void cyw43_pio_sm_stop(void);
+int cyw43_pio_sm_out_xy(int y);
+void cyw43_pio_sm_go(int started);
 
 /* TAP bridge */
 int cyw43_tap_open(const char *name);

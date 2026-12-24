@@ -13,6 +13,7 @@
 #include "tapif.h"
 #include "emulator.h"
 #include "gpio.h"
+#include "pio.h"
 #include "vnet.h"
 
 /* -nodhcp: bridge DHCP to vnet/TAP instead of the fake server. */
@@ -1293,6 +1294,10 @@ static void cyw43_wlan_tx_complete(void) {
     }
 
     sdpcm_header_t *sdpcm = (sdpcm_header_t *)cyw43.wlan_tx_buf;
+    /* The bus moves whole words; the length of the frame is the one of its
+     * header. An answer to a query is as long as the query itself (cyw43 of
+     * Embassy checks that, the pico-sdk driver takes any length). */
+    if (sdpcm->size >= 12 && sdpcm->size < len) len = sdpcm->size;
     cyw43.last_fw_seq = sdpcm->sequence;
 
     uint8_t channel = sdpcm->channel_and_flags & 0x0F;
@@ -1348,10 +1353,6 @@ static void cyw43_wlan_tx_complete(void) {
 
     cyw43.wlan_tx_offset = 0;
 }
-
-/* Forward declarations for PIO gSPI state (defined in PIO section below) */
-static int pio_init_swap_remaining;
-static int pio_cmd_is_swap;
 
 /* Forward declarations for backplane core wrapper state */
 static uint8_t cyw43_wlan_resetctrl;
@@ -1411,8 +1412,8 @@ void cyw43_reset(void) {
     cyw43.connect_pending_id = -1;  /* no join in flight */
     cyw43.pio_num = -1;
     cyw43.pio_sm = -1;
-    pio_init_swap_remaining = 2;  /* First 2 commands use SWAP32 encoding */
-    pio_cmd_is_swap = 0;
+    cyw43.resp_delay_f1 = 4;
+    cyw43_pio_sm_restart();
 
     /* Core wrappers start in reset (RESETCTRL=1 = AIRC_RESET) */
     cyw43_wlan_resetctrl = CYW43_AIRC_RESET;
@@ -1474,6 +1475,18 @@ void cyw43_tap_poll(void) {
  * Bus Register Access (Function 0)
  * ======================================================================== */
 
+/* SPI_STATUS_REGISTER, also the status word after a transfer */
+static uint32_t cyw43_gspi_status(void) {
+    /* F2 (WLAN) is always ready in our emulation */
+    uint32_t val = SPI_STATUS_F2_RX_READY;
+    cyw43_rx_frame_t *f = rx_queue_peek();
+    if (f && f->len > 0) {
+        val |= SPI_STATUS_F2_PKT_AVAILABLE;
+        val |= ((uint32_t)(f->len & 0x7FF)) << SPI_STATUS_F2_PKT_LEN_SHIFT;
+    }
+    return val;
+}
+
 static uint32_t cyw43_bus_read(uint32_t addr) {
     switch (addr & 0xFF) {
     case 0x00: /* SPI_BUS_CONTROL */
@@ -1498,13 +1511,7 @@ static uint32_t cyw43_bus_read(uint32_t addr) {
     }
     case 0x08: /* SPI_STATUS_REGISTER - F2_RX_READY + packet info */
     {
-        /* F2 (WLAN) is always ready in our emulation */
-        uint32_t val = SPI_STATUS_F2_RX_READY;
-        cyw43_rx_frame_t *f = rx_queue_peek();
-        if (f && f->len > 0) {
-            val |= SPI_STATUS_F2_PKT_AVAILABLE;
-            val |= ((uint32_t)(f->len & 0x7FF)) << SPI_STATUS_F2_PKT_LEN_SHIFT;
-        }
+        uint32_t val = cyw43_gspi_status();
         if (cpu.debug_enabled)
             fprintf(stderr, "[CYW43] STATUS_REG read: 0x%08X (q=%d)\n", val, rx_queue_count());
         return val;
@@ -1513,6 +1520,8 @@ static uint32_t cyw43_bus_read(uint32_t addr) {
         return 0xFEEDBEAD;
     case 0x18:
         return cyw43.bus_test_reg;
+    case CYW43_REG_BUS_DELAY_F1:
+        return cyw43.resp_delay_f1;
     default:
         if (cpu.debug_enabled)
             fprintf(stderr, "[CYW43] Bus read unknown reg 0x%02X\n", addr & 0xFF);
@@ -1520,12 +1529,19 @@ static uint32_t cyw43_bus_read(uint32_t addr) {
     }
 }
 
-static void cyw43_bus_write(uint32_t addr, uint32_t val) {
+static void cyw43_bus_write(uint32_t addr, uint32_t val, uint32_t size) {
     switch (addr & 0xFF) {
-    case CYW43_REG_BUS_CTRL:
-        cyw43.bus_ctrl = val;
+    case CYW43_REG_BUS_CTRL: case 0x01: case 0x02: case 0x03: {
+        /* Four one-byte registers: a short write keeps the others. */
+        uint32_t shift = (addr & 3) * 8;
+        uint32_t mask = (size >= 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1) << shift;
+        cyw43.bus_ctrl = (cyw43.bus_ctrl & ~mask) | ((val << shift) & mask);
         if (cpu.debug_enabled)
-            fprintf(stderr, "[CYW43] Bus ctrl = 0x%08X\n", val);
+            fprintf(stderr, "[CYW43] Bus ctrl = 0x%08X\n", cyw43.bus_ctrl);
+        break;
+    }
+    case CYW43_REG_BUS_DELAY_F1:
+        cyw43.resp_delay_f1 = val & 0xFF;
         break;
     case CYW43_REG_BUS_INTERRUPT:
         cyw43.bus_int &= ~val;  /* W1C */
@@ -3620,9 +3636,18 @@ static void cyw43_ap_set_up(int up) {
 /* ========================================================================
  * PIO-Level gSPI Protocol Handling
  *
- * The Pico SDK CYW43 driver uses PIO0 SM0 for gSPI communication.
+ * The state machine that clocks the bus is found by its side-set pin (WL_CLK).
  * TX FIFO writes = gSPI command/data words
  * RX FIFO reads  = gSPI response words
+ *
+ * Both drivers in use set a transfer up the same way: they stop the state
+ * machine, put the bit counts into TXF for a forced "out x, 32" and
+ * "out y, 32", jump to the program and start it. It then writes X + 1 bits
+ * and reads Y + 1 bits. The drivers differ in how they configure the chip:
+ *   pico-sdk:  32-bit big-endian words (DMA swaps bytes), no status word,
+ *              16 bytes of response delay on the backplane;
+ *   Embassy:   32-bit little-endian words, a status word after every
+ *              transfer, 4 bytes of response delay.
  * ======================================================================== */
 
 static enum {
@@ -3636,80 +3661,112 @@ static uint32_t pio_cmd_address;
 static uint32_t pio_cmd_size;
 static uint32_t pio_words_remaining;
 
-static uint32_t pio_resp_buf[512];
+/* The longest answer: response delay, 2048 bytes of F2 and the status word */
+#define PIO_RESP_WORDS (64 + 512 + 1)
+static uint32_t pio_resp_buf[PIO_RESP_WORDS];
 static int pio_resp_count;
 static int pio_resp_idx;
 
-/* Count of pre-DMA pio_sm_put writes to skip (bit count words, not gSPI data) */
-static int pio_pre_dma_skip = 0;
+/* Set-up of the next transfer: 1 while the words in TXF are bit counts that
+ * wait for a forced "out". */
+static int pio_setup = 1;
+static uint32_t pio_setup_words[8];
+static int pio_setup_count = 0;
+static int pio_x_loaded = 0;
+/* Words the program will read back, (Y + 1) / 32; -1 when Y was not loaded */
+static int pio_read_words = -1;
 
-/* Number of remaining commands that use SWAP32 encoding (first 2 at boot) */
-static int pio_init_swap_remaining = 0;
+/* SPI_BUS_CONTROL as the current command found it: the write that changes it
+ * still goes in the old word order. */
+static uint32_t pio_cmd_bus_ctrl = 0;
 
-/* Whether the current command uses SWAP32 encoding */
-static int pio_cmd_is_swap = 0;
-
-/* Reverse bytes within each 16-bit halfword (ARM REV16 / SWAP32) */
-static inline uint32_t cyw43_rev16(uint32_t x) {
-    return ((x & 0xFF00FF00u) >> 8) | ((x & 0x00FF00FFu) << 8);
-}
-
-/* Reverse all 4 bytes of a 32-bit word */
-static inline uint32_t cyw43_bswap32(uint32_t x) {
+/* A value as the state machine shifts it, most significant bit first, or back
+ * (each order is its own inverse). The chip leaves reset with 16-bit words, so
+ * a 32-bit value goes low half first; WORD_LENGTH_32 keeps it whole and
+ * ENDIAN_BIG sends its bytes in memory order. */
+static uint32_t cyw43_gspi_word(uint32_t x) {
+    if (!(pio_cmd_bus_ctrl & CYW43_BUS_CTRL_WORD_32)) return (x << 16) | (x >> 16);
+    if (!(pio_cmd_bus_ctrl & CYW43_BUS_CTRL_ENDIAN_BIG)) return x;
     return ((x >> 24) & 0xFF) | ((x >> 8) & 0xFF00) |
            ((x << 8) & 0xFF0000) | ((x << 24) & 0xFF000000);
 }
 
-/* Decode a TXF word to the original make_cmd() value */
-static inline uint32_t cyw43_decode_txf(uint32_t val, int is_swap) {
-    /* Regular: TXF = bswap32(cmd)  → cmd = bswap32(TXF)
-     * Swap:    TXF = bswap32(rev16(cmd)) → cmd = rev16(bswap32(TXF)) */
-    uint32_t b = cyw43_bswap32(val);
-    return is_swap ? cyw43_rev16(b) : b;
-}
-
-/* Encode a response value for pio_resp_buf so firmware sees 'expected' after DMA bswap */
-static inline uint32_t cyw43_encode_resp(uint32_t expected, int is_swap) {
-    /* Regular: firmware reads bswap32(X) as uint32_t → X = bswap32(expected)
-     * Swap:    firmware reads SWAP32(bswap32(X))    → X = bswap32(rev16(expected)) */
-    return is_swap ? cyw43_bswap32(cyw43_rev16(expected)) : cyw43_bswap32(expected);
-}
-
-/* Called when CYW43 PIO SM is restarted (before each transfer setup).
- * The restart strobe announces a FRESH command stream: drop any partial
- * command/data the previous transfer left behind (e.g. a guest that
- * only wrote skip words then restarted would otherwise glue them onto
- * the next command and decode addr=0 size=0 garbage). The 2-word X/Y
- * skip is per-TRANSFER setup (SDK: restart + 2x pio_sm_put + DMA), NOT
- * per-boot: re-arm it on every restart, not just the first two. */
-void cyw43_pio_sm_restart(void) {
-    pio_pre_dma_skip = 2;
+/* Drops what the previous transfer left behind. */
+static void cyw43_pio_transfer_reset(void) {
     pio_cyw43_phase = PIO_CYW43_IDLE;
     pio_words_remaining = 0;
     pio_resp_count = 0;
     pio_resp_idx = 0;
 }
 
+/* The state machine is stopped: the next words of TXF are bit counts. */
+void cyw43_pio_sm_stop(void) {
+    pio_setup = 1;
+    pio_setup_count = 0;
+    pio_x_loaded = 0;
+    pio_read_words = -1;
+}
+
+/* SM_RESTART (pico-sdk before each transfer): a fresh command stream. */
+void cyw43_pio_sm_restart(void) {
+    cyw43_pio_transfer_reset();
+    cyw43_pio_sm_stop();
+}
+
+/* A forced "out x, 32" (y = 0) or "out y, 32" (y = 1) takes the oldest word. */
+int cyw43_pio_sm_out_xy(int y) {
+    if (!pio_setup || pio_setup_count == 0) return 0;
+    uint32_t word = pio_setup_words[0];
+    pio_setup_count--;
+    memmove(&pio_setup_words[0], &pio_setup_words[1],
+            (size_t)pio_setup_count * sizeof(pio_setup_words[0]));
+    if (y) pio_read_words = (int)(((uint64_t)word + 1) / 32);
+    else pio_x_loaded = 1;
+    return 1;
+}
+
+/* Words are the transfer from here: the state machine was started, or it jumped
+ * to the program with X loaded (the pico-sdk driver arms its DMA before the
+ * start). A jump without X belongs to the set-up of the machine itself. */
+void cyw43_pio_sm_go(int started) {
+    if (!pio_setup || (!started && !pio_x_loaded)) return;
+    pio_setup = 0;
+    if (pio_x_loaded) cyw43_pio_transfer_reset();
+    int n = pio_setup_count;
+    pio_setup_count = 0;
+    for (int i = 0; i < n; i++) cyw43_pio_tx_write(pio_setup_words[i]);
+}
+
+/* The program reads on after the command (and the data of a write): the answer
+ * of the chip, words long, its status word if that is enabled, then a line that
+ * nobody drives. */
+static void cyw43_pio_respond(int words) {
+    if (cyw43.bus_ctrl & CYW43_BUS_CTRL_STATUS_ENABLE)
+        pio_resp_buf[words++] = cyw43_gspi_word(cyw43_gspi_status());
+    if (pio_read_words >= 0) {
+        int want = pio_read_words < PIO_RESP_WORDS ? pio_read_words : PIO_RESP_WORDS;
+        while (words < want) pio_resp_buf[words++] = 0;
+        words = want;
+    }
+    pio_resp_count = words;
+    pio_resp_idx = 0;
+    pio_cyw43_phase = words ? PIO_CYW43_READ : PIO_CYW43_IDLE;
+}
+
 void cyw43_pio_tx_write(uint32_t val) {
     if (!cyw43.enabled) return;
+    if (pio_setup) {
+        if (pio_setup_count < (int)(sizeof(pio_setup_words) / sizeof(pio_setup_words[0])))
+            pio_setup_words[pio_setup_count++] = val;
+        return;
+    }
     /* A chip held in reset by its board (REG_ON low) ignores the bus. */
     if (host_managed && !host_reg_on) return;
 
-    /* Skip the pre-DMA bit-count words (from pio_sm_put for X/Y registers) */
-    if (pio_pre_dma_skip > 0) {
-        pio_pre_dma_skip--;
-        return;
-    }
-
     switch (pio_cyw43_phase) {
     case PIO_CYW43_IDLE: {
-        /* Determine encoding: first 2 commands at boot use SWAP32 (rev16+bswap),
-         * all subsequent commands use plain bswap32. */
-        pio_cmd_is_swap = (pio_init_swap_remaining > 0);
-        if (pio_cmd_is_swap)
-            pio_init_swap_remaining--;
-
-        uint32_t cmd = cyw43_decode_txf(val, pio_cmd_is_swap);
+        pio_cmd_bus_ctrl = cyw43.bus_ctrl;
+        uint32_t cmd = cyw43_gspi_word(val);
 
         int is_write     = (cmd >> 31) & 1;
         pio_cmd_function = (cmd >> 28) & 0x3;   /* 2-bit function field */
@@ -3720,7 +3777,7 @@ void cyw43_pio_tx_write(uint32_t val) {
             fprintf(stderr, "[CYW43] PIO gSPI: %s func=%d addr=0x%05X size=%d%s (raw=0x%08X)\n",
                     is_write ? "WR" : "RD", pio_cmd_function,
                     pio_cmd_address, pio_cmd_size,
-                    pio_cmd_is_swap ? " (swap)" : "", val);
+                    pio_cmd_bus_ctrl & CYW43_BUS_CTRL_WORD_32 ? "" : " (16-bit)", val);
 
         if (is_write) {
             pio_cyw43_phase = PIO_CYW43_WRITE;
@@ -3732,9 +3789,7 @@ void cyw43_pio_tx_write(uint32_t val) {
                 cyw43.wlan_tx_offset = 0;
         } else {
             /* Prepare read response */
-            pio_resp_count = 0;
-            pio_resp_idx = 0;
-
+            int words = 0;
             int total_words = (pio_cmd_size + 3) / 4;
             if (total_words <= 0) total_words = 1;
             if (total_words > 512) total_words = 512;
@@ -3744,44 +3799,35 @@ void cyw43_pio_tx_write(uint32_t val) {
             switch (pio_cmd_function) {
             case CYW43_FUNC_BUS: {
                 uint32_t resp = cyw43_bus_read(pio_cmd_address);
-                pio_resp_buf[0] = cyw43_encode_resp(resp, pio_cmd_is_swap);
-                pio_resp_count = total_words;
+                pio_resp_buf[0] = cyw43_gspi_word(resp);
+                words = total_words;
                 break;
             }
             case CYW43_FUNC_BACKPLANE: {
-                /* Backplane reads have CYW43_BACKPLANE_READ_PAD_LEN_BYTES=16 of padding
-                 * (for CYW43_USE_SPI). The firmware DMA reads (4 + pad + data) bytes,
-                 * returning (rx_length/4 - tx_length/4) = (24/4 - 1) = 5 words from RXF.
-                 * The actual response goes at index pad_words = 4. */
-                int pad_words = 4; /* CYW43_BACKPLANE_READ_PAD_LEN_BYTES / 4 = 16/4 = 4 */
-                int total_words_bp = total_words + pad_words;
-                if (total_words_bp > 512) total_words_bp = 512;
-                memset(pio_resp_buf, 0, total_words_bp * 4);
+                /* The backplane answers after its response delay (SPI_RESP_DELAY_F1,
+                 * 4 bytes at reset; the pico-sdk driver sets 16, Embassy 4). */
+                int pad_words = (cyw43.resp_delay_f1 + 3) / 4;
+                memset(pio_resp_buf, 0, (size_t)(pad_words + total_words) * 4);
                 /* Serve consecutive words for bulk reads (BT HCI buffers,
                  * mem_read padding); single-word reads behave as before. */
-                for (int j = 0; j < total_words && pad_words + j < 512; j++) {
+                for (int j = 0; j < total_words; j++) {
                     uint32_t resp = cyw43_backplane_read(pio_cmd_address + (uint32_t)(j * 4));
-                    pio_resp_buf[pad_words + j] = cyw43_encode_resp(resp, pio_cmd_is_swap);
+                    pio_resp_buf[pad_words + j] = cyw43_gspi_word(resp);
                 }
-                pio_resp_count = total_words_bp;
+                words = pad_words + total_words;
                 break;
             }
             case CYW43_FUNC_WLAN: {
-                /* Return queued RX frame.
-                 * Each word in pio_resp_buf must be bswap32 of the LE frame word,
-                 * because DMA bswap will reverse it back for the firmware. */
+                /* Return queued RX frame. An empty queue answers with an empty
+                 * SDPCM header (size = 0). */
+                words = total_words;
                 cyw43_rx_frame_t *f = rx_queue_peek();
                 if (f && f->len > 0) {
                     int copy_len = f->len;
                     if (copy_len > (int)pio_cmd_size) copy_len = (int)pio_cmd_size;
-                    if (copy_len > (int)sizeof(pio_resp_buf)) copy_len = (int)sizeof(pio_resp_buf);
-                    int words = (copy_len + 3) / 4;
-                    memset(pio_resp_buf, 0, words * 4);
-                    /* Copy bytes then bswap32 each word so firmware gets correct byte order */
                     memcpy(pio_resp_buf, f->data, copy_len);
-                    for (int j = 0; j < words; j++)
-                        pio_resp_buf[j] = cyw43_bswap32(pio_resp_buf[j]);
-                    pio_resp_count = total_words;
+                    for (int j = 0; j < (copy_len + 3) / 4; j++)
+                        pio_resp_buf[j] = cyw43_gspi_word(pio_resp_buf[j]);
                     /* Popping the SET_SSID response: ll_wifi_join assigns
                      * ACTIVE right after this, so queue join events now —
                      * any later poll consumes them strictly after ACTIVE
@@ -3803,32 +3849,29 @@ void cyw43_pio_tx_write(uint32_t val) {
 
                     if (CYW43_DBG)
                         fprintf(stderr, "[CYW43] WLAN RX: delivering %d byte frame (ch=%d seq=%d)\n",
-                                copy_len, f->data[4] & 0x0F, f->data[3]);
-                } else {
-                    /* No data - return empty SDPCM (size=0) */
-                    pio_resp_count = total_words;
+                                copy_len, f->data[5] & 0x0F, f->data[4]);
                 }
                 break;
             }
             }
 
-            pio_cyw43_phase = PIO_CYW43_READ;
+            cyw43_pio_respond(words);
         }
         break;
     }
 
     case PIO_CYW43_WRITE: {
         /* Decode data word: same transform as the command word */
-        uint32_t decoded = cyw43_decode_txf(val, pio_cmd_is_swap);
+        uint32_t decoded = cyw43_gspi_word(val);
         switch (pio_cmd_function) {
         case CYW43_FUNC_BUS:
-            cyw43_bus_write(pio_cmd_address, decoded);
+            cyw43_bus_write(pio_cmd_address, decoded, pio_cmd_size);
             break;
         case CYW43_FUNC_BACKPLANE:
             cyw43_backplane_write(pio_cmd_address, decoded);
             break;
         case CYW43_FUNC_WLAN:
-            /* decoded = bswap32(TXF) = LE word with correct frame bytes */
+            /* a little-endian word of the frame */
             cyw43_wlan_tx_word(decoded);
             break;
         }
@@ -3837,7 +3880,9 @@ void cyw43_pio_tx_write(uint32_t val) {
         if (--pio_words_remaining <= 0) {
             if (pio_cmd_function == CYW43_FUNC_WLAN)
                 cyw43_wlan_tx_complete();
-            pio_cyw43_phase = PIO_CYW43_IDLE;
+            /* A driver that reads the status word has Y loaded for it. */
+            if (pio_read_words > 0) cyw43_pio_respond(0);
+            else pio_cyw43_phase = PIO_CYW43_IDLE;
         }
         break;
     }
@@ -3857,6 +3902,7 @@ uint32_t cyw43_pio_rx_read(void) {
         uint32_t val = pio_resp_buf[pio_resp_idx++];
         if (pio_resp_idx >= pio_resp_count) {
             pio_cyw43_phase = PIO_CYW43_IDLE;
+            pio_gspi_transfer_done();
         }
         return val;
     }

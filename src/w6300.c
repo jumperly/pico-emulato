@@ -2120,9 +2120,9 @@ typedef struct {
      * on-demand path ever served. */
     /* Pre-DMA setup words: the driver does 2x pio_sm_put (X/Y bit
      * counts) before every DMA burst. Those TXF pushes are NOT QSPI
-     * stream bytes and must be skipped (CYW43 precedent:
-     * pio_pre_dma_skip in cyw43.c). Set on SM restart, consumed on
-     * TXF push. */
+     * stream bytes and must be skipped (the CYW43 bridge lets the forced
+     * "out x/y" take them, see cyw43_pio_sm_out_xy in cyw43.c). Set on
+     * SM restart, consumed on TXF push. */
     int setup_skip;
 } w6300_qspi_sm_t;
 

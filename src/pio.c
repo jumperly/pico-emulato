@@ -622,18 +622,59 @@ static void sm_forced_step(int b, int sm) {
     if (opcode != PIO_OP_JMP && !((opcode == PIO_OP_OUT || opcode == PIO_OP_MOV) && dest == 5)) s->pc = pc;
 }
 
+/* The state machine the CYW43 model took over as the gSPI bus of the chip. */
+static int pio_is_gspi(int pio_num, int sm) {
+    return cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm;
+}
+
+/* The gSPI model serves the FIFOs of its state machine word by word, so the
+ * program stays at its first "out" with nothing to shift. What follows its
+ * read loop ("jmp y--") does run: cyw43-pio (Embassy) goes on with
+ * "wait 1 pin, 0" and "irq 0", which wake the driver when the chip raises its
+ * interrupt line, shared with the data pin. The pico-sdk program wraps right
+ * after the loop. */
+void pio_gspi_transfer_done(void) {
+    pio_sm_t *s = &pio_state[cyw43.pio_num].sm[cyw43.pio_sm];
+    int top = sm_wrap_top(s);
+    for (int pc = top; pc >= sm_wrap_bottom(s); pc--) {
+        if ((pio_state[cyw43.pio_num].instr_mem[pc] & 0xE0E0u) != 0x0080u) continue;
+        if (pc != top) {
+            s->pc = (uint8_t)(pc + 1);
+            s->stalled = 0;
+            s->delay_count = 0;
+        }
+        return;
+    }
+}
+
+/* 1 while the gSPI state machine has nothing to do between transfers: it waits
+ * for a word in TXF, or for the interrupt line of the chip. */
+static int pio_gspi_is_parked(int pio_num, int sm) {
+    if (!cyw43_pio_phase_is_idle()) return 0;
+    pio_sm_t *s = &pio_state[pio_num].sm[sm];
+    uint16_t instr = pio_state[pio_num].instr_mem[s->pc] & 0xFFFF;
+    switch (instr >> 13) {
+    case PIO_OP_OUT:
+        return 1;
+    case PIO_OP_WAIT:
+        return ((instr >> 5) & 3) == 1 &&
+               gpio_get_pin((uint8_t)((sm_in_base(s) + (instr & 0x1F)) % 30)) != ((instr >> 7) & 1);
+    default:
+        return 0;
+    }
+}
+
 int pio_has_work(void) {
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
         uint32_t enabled = pio_state[b].ctrl;
         /* The CYW43 driver leaves its gSPI state machine enabled between
-         * transfers (cyw43_spi_transfer disables it only to set up the next
-         * one). The gSPI model serves that machine's FIFOs itself (FSTAT,
-         * RXF, TXF, pio_dreq), so with no transfer in flight the machine has
-         * no edge to produce and must not hold the clock at one cycle a
-         * step: a sleeping guest would run tens of times slower than real
-         * time. */
-        if (cyw43.enabled && b == cyw43.pio_num && cyw43.pio_sm >= 0 &&
-            cyw43_pio_phase_is_idle())
+         * transfers (it is stopped only to set up the next one). The gSPI
+         * model serves that machine's FIFOs itself (FSTAT, RXF, TXF,
+         * pio_dreq), so with no transfer in flight the machine has no edge to
+         * produce and must not hold the clock at one cycle a step: a sleeping
+         * guest would run tens of times slower than real time. */
+        if (cyw43.pio_sm >= 0 && pio_is_gspi(b, cyw43.pio_sm) &&
+            pio_gspi_is_parked(b, cyw43.pio_sm))
             enabled &= ~(1u << cyw43.pio_sm);
         if (enabled) return 1;
         for (int sm = 0; sm < PIO_NUM_SM; ++sm)
@@ -793,10 +834,12 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
 
     case PIO_FDEBUG: {
         uint32_t fdebug_val = p->fdebug;
-        /* Dynamically set TXSTALL for CYW43 SM when idle (no pending TX) */
+        /* TXSTALL of the gSPI machine: the model takes the words of its TX FIFO,
+         * so the machine itself always stalls. The transfer is over (and a write
+         * of the pico-sdk driver complete) when the model has all of them. */
         if (cyw43.enabled && pio_num == cyw43.pio_num && cyw43.pio_sm >= 0) {
-            if (cyw43_pio_phase_is_idle())
-                fdebug_val |= (1u << (24 + cyw43.pio_sm));
+            uint32_t stall = 1u << (24 + cyw43.pio_sm);
+            fdebug_val = cyw43_pio_phase_is_idle() ? fdebug_val | stall : fdebug_val & ~stall;
         }
         /* W6300 PIO-QSPI bridge: TXSTALL always set on armed SMs (the
          * driver spins on it after each DMA program step). */
@@ -936,7 +979,11 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
         /* SM_ENABLE bits [3:0] are level state (SDK pio_sm_set_enabled
          * uses hw_set_bits/hw_clear_bits aliases, which OR/AND before
          * calling here — so a plain store of val&mask is correct). */
+        uint32_t was = p->ctrl;
         p->ctrl = val & PIO_CTRL_SM_ENABLE_MASK;
+        int gspi = cyw43.pio_sm >= 0 && pio_is_gspi(pio_num, cyw43.pio_sm);
+        if (gspi && (was & ~p->ctrl & (1u << cyw43.pio_sm)))
+            cyw43_pio_sm_stop();
 
         /* SM_RESTART [7:4]: reset SMs (strobe, self-clearing) */
         uint8_t restart = (val >> 4) & 0x0F;
@@ -951,7 +998,7 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
                 s->delay_count = 0;
                 s->irq_waiting = 0;
                 /* Notify CYW43 intercept of SM restart */
-                if (cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm)
+                if (pio_is_gspi(pio_num, sm))
                     cyw43_pio_sm_restart();
                 /* W6300 bridge parser restart (per-transaction reset):
                  * the driver calls pio_sm_restart() at the start of
@@ -970,6 +1017,9 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
                 }
             }
         }
+
+        if (gspi && (p->ctrl & ~was & (1u << cyw43.pio_sm)))
+            cyw43_pio_sm_go(1);
 
         /* CLKDIV_RESTART [11:8]: restart clock dividers (strobe, self-clearing) */
         uint8_t clkdiv_restart = (val >> 8) & 0x0F;
@@ -1069,6 +1119,13 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
              * instruction is OUT X/Y (32 bits), pop+discard one TXF word
              * instead of executing a shift that would drain real data. */
             s->instr = val & 0xFFFF;
+            /* gSPI set-up: "out x, 32" and "out y, 32" take the bit counts the
+             * driver put into TXF, and the jump into the program ends it. */
+            if (pio_is_gspi(pio_num, sm)) {
+                if ((val & 0xE0FFu) == 0x6020u && cyw43_pio_sm_out_xy(0)) break;
+                if ((val & 0xE0FFu) == 0x6040u && cyw43_pio_sm_out_xy(1)) break;
+                if (((val >> 13) & 0x07) == PIO_OP_JMP) cyw43_pio_sm_go(0);
+            }
             if (((val >> 13) & 0x07) == PIO_OP_OUT) {
                 uint8_t dest = (val >> 5) & 0x07;
                 uint8_t bc = val & 0x1F;
