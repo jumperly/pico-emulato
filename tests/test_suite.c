@@ -10026,6 +10026,106 @@ TEST(test_m33_sio_gpio_registers) {
     PASS();
 }
 
+/* The GPIO coprocessor p0 as the pico-sdk writes it: mcr / mrc p0, #op, r0, c0, crm and
+ * mcrr / mrrc p0, #op, r0, r1, crm. */
+static int gpioc_mcr(int op, uint32_t r0, int crm) {
+    cpu.r[0] = r0;
+    return thumb32_step(0x10000100, (uint16_t)(0xEE00 | (op << 5)), (uint16_t)(0x0010 | crm));
+}
+static uint32_t gpioc_mrc(int crm) {
+    cpu.r[0] = 0xDEADBEEF;
+    thumb32_step(0x10000100, 0xEE10, (uint16_t)(0x0010 | crm));
+    return cpu.r[0];
+}
+static int gpioc_mcrr(int op, uint32_t r0, uint32_t r1, int crm) {
+    cpu.r[0] = r0;
+    cpu.r[1] = r1;
+    return thumb32_step(0x10000100, 0xEC41, (uint16_t)((op << 4) | crm));
+}
+
+TEST(test_m33_gpio_coprocessor) {
+    /* RP2350 datasheet 3.6.1: every operation stands for an access of the SIO GPIO registers.
+     * gpio_xor_mask, gpio_set_mask, gpio_put_masked and gpio_get_all of the SDK are MCR / MRC,
+     * gpio_put and gpio_set_dir are MCRR #4. */
+    int saved_mode = membus_rp2350_mode, saved_arm = membus_rp2350_arm;
+    membus_rp2350_mode = 1;
+    membus_rp2350_arm = 1;
+    reset_cpu();
+    gpio_init();
+    cpu.r[15] = 0x10000100;
+
+    /* The masks: put, xor, set, clear of OUT (c0) and OE (c4), nothing else touched. */
+    ASSERT_TRUE(gpioc_mcr(0, 0xF0, 4), "MCR #0 c4 is taken");
+    ASSERT_EQ(0xF0, gpio_state.gpio_oe, "OE put");
+    ASSERT_EQ(0, gpio_state.gpio_out, "OUT is another register");
+    gpioc_mcr(1, 0x30, 4);
+    gpioc_mcr(2, 0x03, 4);
+    gpioc_mcr(3, 0x80, 4);
+    ASSERT_EQ(0x43, gpio_state.gpio_oe, "OE xor, set, clear");
+    gpioc_mcr(0, 0x0F, 0);
+    gpioc_mcr(1, 0x05, 0);
+    gpioc_mcr(2, 0x40, 0);
+    gpioc_mcr(3, 0x08, 0);
+    ASSERT_EQ(0x42, gpio_state.gpio_out, "OUT put, xor, set, clear");
+    ASSERT_EQ(0x42, gpioc_mrc(0), "OUT read");
+    ASSERT_EQ(0x43, gpioc_mrc(4), "OE read");
+    ASSERT_EQ(0x42, gpioc_mrc(8) & 0x43, "IN shows each driven pin at its own level");
+
+    /* The bank of GPIO32-47: c1 and c5, read through c9. */
+    gpioc_mcr(2, 0x6, 1);
+    gpioc_mcr(2, 0x2, 5);
+    ASSERT_EQ(0x6, gpioc_mrc(1), "HI OUT");
+    ASSERT_EQ(0x2, gpioc_mrc(5), "HI OE");
+    ASSERT_EQ(0x2, gpioc_mrc(9) & 0x2, "HI IN");
+    ASSERT_EQ(0x42, gpio_state.gpio_out, "the low bank is untouched");
+
+    /* One pin by its number: MCR #5-7 always, MCRR #5-7 if the second register is not zero. */
+    gpioc_mcr(5, 20, 0);
+    ASSERT_EQ(0x100042, gpio_state.gpio_out, "toggle up");
+    gpioc_mcr(5, 20, 0);
+    ASSERT_EQ(0x42, gpio_state.gpio_out, "toggle down");
+    gpioc_mcr(6, 33, 4);
+    ASSERT_EQ(0x2, gpio_state.gpio_oe_hi, "a pin of the upper bank");
+    gpioc_mcr(7, 33, 4);
+    ASSERT_EQ(0, gpio_state.gpio_oe_hi, "and off again");
+    gpioc_mcrr(4, 5, 1, 0);
+    ASSERT_EQ(0x62, gpio_state.gpio_out, "gpio_put(5, 1)");
+    gpioc_mcrr(4, 5, 0, 0);
+    ASSERT_EQ(0x42, gpio_state.gpio_out, "gpio_put(5, 0)");
+    gpioc_mcrr(5, 1, 0, 0);
+    ASSERT_EQ(0x42, gpio_state.gpio_out, "toggle if 0: nothing");
+    gpioc_mcrr(5, 1, 1, 0);
+    gpioc_mcrr(6, 2, 1, 0);
+    gpioc_mcrr(7, 6, 1, 0);
+    ASSERT_EQ(0x04, gpio_state.gpio_out, "toggle, set and clear if 1");
+    gpioc_mcrr(5, 0, 1, 4);
+    ASSERT_EQ(0x42, gpio_state.gpio_oe, "a direction toggles both ways");
+
+    /* Both banks at once, and the bank by its number. */
+    gpioc_mcrr(0, 0x11, 0x22, 0);
+    ASSERT_EQ(0x11, gpio_state.gpio_out, "both banks: low");
+    ASSERT_EQ(0x22, gpio_state.gpio_out_hi, "both banks: high");
+    gpioc_mcrr(9, 0xFF, 1, 0);
+    ASSERT_EQ(0xDD, gpio_state.gpio_out_hi, "xor of bank 1");
+    gpioc_mcrr(10, 0x100, 0, 0);
+    ASSERT_EQ(0x111, gpio_state.gpio_out, "set of bank 0");
+    cpu.r[0] = cpu.r[1] = 0;
+    thumb32_step(0x10000100, 0xEC51, 0x0000);
+    ASSERT_EQ(0x111, cpu.r[0], "MRRC low");
+    ASSERT_EQ(0xDD, cpu.r[1], "MRRC high");
+
+    /* Shapes that are not in the table are not the coprocessor's: no register changes. */
+    gpioc_mcr(4, 0xFFFFFFFF, 0);
+    gpioc_mcr(0, 0xFFFFFFFF, 8);
+    gpioc_mcrr(12, 0xFFFFFFFF, 0, 0);
+    ASSERT_EQ(0x111, gpio_state.gpio_out, "no such operation, IN is read only");
+
+    membus_rp2350_mode = saved_mode;
+    membus_rp2350_arm = saved_arm;
+    gpio_init();
+    PASS();
+}
+
 TEST(test_m33_thumb2_pushw_popw) {
     /* PUSH.W/POP.W T2 share the LDM/STM encoding (E92D/E8BD) with the
      * full R0-R12 + M(LR)/P(PC) list — NOT a 13-bit mask. E92D 41F0 =
@@ -11692,6 +11792,7 @@ int main(void) {
     RUN_TEST(test_m33_thumb2_exclusive_forms);
     RUN_TEST(test_m33_thumb2_hints);
     RUN_TEST(test_m33_sio_gpio_registers);
+    RUN_TEST(test_m33_gpio_coprocessor);
     RUN_TEST(test_m33_thumb2_vfp_nop);
     RUN_TEST(test_m33_thumb2_pushw_popw);
     RUN_TEST(test_m33_thumb2_ldrw_pcrel_veneer);

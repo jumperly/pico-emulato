@@ -19,6 +19,7 @@
 #include "instructions.h"
 #include "nvic.h"
 #include "thumb32.h"
+#include "gpio.h"
 #include "devtools.h"
 
 /* External globals from cpu.c */
@@ -1558,65 +1559,98 @@ static uint64_t dcp_mantissa(double d) {
     return man;
 }
 
+/* The GPIO coprocessor of the RP2350, p0 (datasheet 3.6.1, pico-sdk gpio_coproc.h). Each of its
+ * instructions stands for an access of the SIO GPIO registers:
+ *
+ *   MCR  p0, #0-3, Rt, c0, CRm       write, XOR, set, clear a register by the mask in Rt
+ *   MCR  p0, #5-7, Rt, c0, CRm       toggle, set, clear the pin whose number is in Rt
+ *   MRC  p0, #0,   Rt, c0, CRm       read a register
+ *   MCRR p0, #0-3, Rt, Rt2, CRm      the mask operations on both banks, Rt2:Rt
+ *   MCRR p0, #4,   Rt, Rt2, CRm      the pin in Rt gets the level in Rt2
+ *   MCRR p0, #5-7, Rt, Rt2, CRm      toggle, set, clear the pin in Rt if Rt2 is not zero
+ *   MCRR p0, #8-11, Rt, Rt2, CRm     the mask operations on the bank whose number is in Rt2
+ *   MRRC p0, #0,   Rt, Rt2, CRm      read both banks
+ *
+ * CRm is c0 / c1 for OUT of GPIO0-31 / 32-47, c4 / c5 for OE and c8 / c9 for IN. The SDK compiles
+ * gpio_put, gpio_set_dir, gpio_set_mask, gpio_xor_mask, gpio_get_all and the others to these on the
+ * M33. Returns 0 for any other shape. */
+static void gpioc_write(int op, int oe, int hi, uint32_t mask) {
+    static const uint8_t reg[4] = {0, 3, 1, 2}; /* OUT, OUT_XOR, OUT_SET, OUT_CLR of gpio.c */
+    gpio_write32(SIO_BASE + (hi ? 0x30u : 0x10u) + (oe ? 0x10u : 0u) + reg[op] * 4u, mask);
+}
+
+static uint32_t gpioc_read(int crm) {
+    switch (crm) {
+    case 0: return gpio_state.gpio_out;
+    case 1: return gpio_state.gpio_out_hi & 0xFFFFu;
+    case 4: return gpio_state.gpio_oe;
+    case 5: return gpio_state.gpio_oe_hi & 0xFFFFu;
+    case 8: return mem_read32(SIO_BASE + 0x04u);
+    default: return mem_read32(SIO_BASE + 0x08u);
+    }
+}
+
+static void gpioc_bit(int op, int oe, uint32_t pin, uint32_t val) {
+    if (pin >= NUM_GPIO_PINS || (op > 4 && !val)) return;
+    if (op == 5) {
+        uint32_t reg = oe ? (pin < 32 ? gpio_state.gpio_oe : gpio_state.gpio_oe_hi)
+                          : (pin < 32 ? gpio_state.gpio_out : gpio_state.gpio_out_hi);
+        val = !((reg >> (pin & 31u)) & 1u);
+    } else if (op == 7) {
+        val = 0;
+    }
+    if (oe) gpio_set_direction((uint8_t)pin, val ? 1 : 0);
+    else gpio_set_pin((uint8_t)pin, val ? 1 : 0);
+}
+
+static int t32_gpioc(uint16_t upper, uint16_t lower) {
+    if ((lower & 0x0F00) != 0) return 0;
+    int Rt = (lower >> 12) & 0xF, crm = lower & 0xF;
+    int oe = (crm & 4) != 0, hi = crm & 1;
+    int is_read = (upper & 0x10) != 0;
+    int writable = crm == 0 || crm == 1 || crm == 4 || crm == 5;
+
+    if ((upper & 0xFFE0) == 0xEC40) {
+        int Rt2 = upper & 0xF, op = (lower >> 4) & 0xF;
+        if (hi || Rt == 15 || Rt2 == 15) return 0;
+        if (is_read) {
+            if (op != 0 || !(writable || crm == 8)) return 0;
+            uint32_t lo = gpioc_read(crm), up = gpioc_read(crm + 1);
+            cpu.r[Rt] = lo;
+            cpu.r[Rt2] = up;
+            return 1;
+        }
+        if (!writable || op > 11) return 0;
+        uint32_t a = cpu.r[Rt], b = cpu.r[Rt2];
+        if (op < 4) {
+            gpioc_write(op, oe, 0, a);
+            gpioc_write(op, oe, 1, b);
+        } else if (op < 8) {
+            gpioc_bit(op, oe, a, b);
+        } else if (b < 2) {
+            gpioc_write(op - 8, oe, (int)b, a);
+        }
+        return 1;
+    }
+    /* MCR / MRC: CRn is c0, opc2 is 0 */
+    if ((upper & 0xFF0F) != 0xEE00 || (lower & 0x00F0) != 0x0010) return 0;
+    int op = (upper >> 5) & 7;
+    if (is_read) {
+        if (op != 0 || Rt == 15 || !(writable || crm == 8 || crm == 9)) return 0;
+        cpu.r[Rt] = gpioc_read(crm);
+        return 1;
+    }
+    if (!writable || op == 4 || (op > 4 && hi)) return 0;
+    if (op < 4) gpioc_write(op, oe, hi, cpu.r[Rt]);
+    else gpioc_bit(op, oe, cpu.r[Rt], 1);
+    return 1;
+}
+
 /* Execute a DCP instruction. Returns 1 if DCP-shaped (handled or explicit
  * NOP), 0 otherwise (caller falls through to VFP/misc/ldst). Covers the
  * MCRR/MRRC/CDP/MRC shapes; MRC2/MRRC2 handled by t32_dcp2. */
 static int t32_dcp(uint32_t pc, uint16_t upper, uint16_t lower) {
     (void)pc;
-    /* RP2350 GPIO coprocessor (p0): MCRR p0,#4,Rt,Rt2,c0/c4 (bit-out
-     * put / bit-oe put) and MCR p0,#5/6/7 (xor/set/clr). The SDK's
-     * gpio_put/digitalWrite compile to these (mcrr 0,4,r4,r5,cr0 =
-     * EC45 4040 for pin 17 val 1). Gate is hw2[11:8]==0000 (p0) —
-     * NOT 0100 (that's the DCP p4 shape below, e.g. WXDD opc1=4 NOP,
-     * which used to swallow these so CSn/RSTn never toggled and the
-     * W5500 never saw a frame: M33 eth.begin FAIL while M0+ is green
-     * — RP2040 has no GPIO coprocessor, its gpio_put uses SIO). Route
-     * p0 shapes to gpio_set_pin semantics first. */
-    if ((upper & 0xFFF0) == 0xEC40 && (lower & 0x0F00) == 0x0000) {
-        int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
-        int opc1 = (lower >> 4) & 0xF, crm = lower & 0xF;
-        if (crm == 0 || crm == 4) {
-            /* MCRR p0,#opc1: opc1=4 bit put, 5 xor2, 6 set2, 7 clr2.
-             * Rt=pin, Rt2=val. c0 = OUT, c4 = OE. */
-            extern void gpio_set_pin(uint8_t pin, uint8_t value);
-            uint32_t pin = cpu.r[Rt], val = cpu.r[Rt2];
-            if (pin < 48) {
-                if (opc1 == 4) {
-                    if (crm == 0) gpio_set_pin((uint8_t)pin, val ? 1 : 0);
-                    /* OE put (c4): only touch OE for pins we model as
-                     * outputs? gpio_set_pin only drives OUT; OE is set
-                     * via gpio_set_dir path — but Arduino pinMode on M33
-                     * ALSO uses MCRR (bit-oe put). Handle OE via dir. */
-                    else {
-                        extern void gpio_set_direction(uint8_t pin, uint8_t out);
-                        gpio_set_direction((uint8_t)pin, val ? 1 : 0);
-                    }
-                    return 1;
-                }
-                if (opc1 >= 5 && opc1 <= 7) {
-                    /* conditional xor/set/clr: (uint64_t)val << pin */
-                    if (val) {
-                        if (crm == 0) {
-                            extern uint32_t gpio_effective_pins(void);
-                            uint32_t cur = (gpio_effective_pins() >> pin) & 1u;
-                            if (opc1 == 5) gpio_set_pin((uint8_t)pin, cur ? 0 : 1);
-                            else gpio_set_pin((uint8_t)pin, opc1 == 6 ? 1 : 0);
-                        } else {
-                            extern void gpio_set_direction(uint8_t pin, uint8_t out);
-                            if (opc1 == 5) {
-                                /* OE xor: read current OE is complex; treat
-                                 * val!=0 as toggle toward output (pinMode
-                                 * OUTPUT always passes val=1). */
-                                gpio_set_direction((uint8_t)pin, 1);
-                            } else gpio_set_direction((uint8_t)pin, opc1 == 6 ? 1 : 0);
-                        }
-                    }
-                    return 1;
-                }
-            }
-            /* pin out of range or unknown opc1: fall through to DCP */
-        }
-    }
     /* MCRR writes: hw1=0xEC40|Rt2, hw2=Rt<<12|0x400|opc1<<4|CRm */
     if ((upper & 0xFFF0) == 0xEC40 && (lower & 0x0F00) == 0x0400) {
         int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF;
@@ -2520,6 +2554,7 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
         /* DCP double-coprocessorbundle first (MCRR/MRRC/CDP/MRC shapes are
          * disjoint from VFP's by lower[11:8]: 0x4 vs 0xA/B/F). */
         if (t32_dcp(pc, upper, lower)) return 1;
+        if (t32_gpioc(upper, lower)) return 1;
         /* VFP single/double-precision (M33 FPU): real execution via
          * t32_vfp; unrecognized coprocessor shapes stay NOP (previous
          * behavior: the blanket skip below also covered MVE etc.).

@@ -93,10 +93,7 @@ void gpio_inject_level(uint8_t pin, uint8_t value) {
  * Driven input pins are excluded (see gpio_driven_mask). */
 static void gpio_sync_in_to_out(uint32_t mask) {
     uint32_t m = mask & ~gpio_driven_mask;
-    if (gpio_state.gpio_out & m)
-        gpio_state.gpio_in |= m;
-    else
-        gpio_state.gpio_in &= ~m;
+    gpio_state.gpio_in = (gpio_state.gpio_in & ~m) | (gpio_state.gpio_out & m);
 }
 
 /* Initialize GPIO subsystem */
