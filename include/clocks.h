@@ -193,6 +193,7 @@ typedef struct {
     uint32_t rosc_phase;
     uint32_t rosc_count;
     uint32_t rosc_random_state;  /* LFSR for RANDOMBIT */
+    uint32_t rosc_random;        /* RANDOM (RP2350) */
 } clocks_state_t;
 
 /* Functions */

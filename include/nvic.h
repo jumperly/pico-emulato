@@ -157,6 +157,7 @@
 #define RP2350_IRQ_IO_IRQ_BANK0     21
 #define RP2350_IRQ_IO_IRQ_QSPI      23
 #define RP2350_IRQ_SIO_IRQ_FIFO     25
+#define RP2350_IRQ_SIO_IRQ_BELL     26
 #define RP2350_IRQ_CLOCKS_IRQ       30
 #define RP2350_IRQ_SPI0_IRQ         31
 #define RP2350_IRQ_SPI1_IRQ         32
@@ -165,6 +166,7 @@
 #define RP2350_IRQ_ADC_IRQ_FIFO     35
 #define RP2350_IRQ_I2C0_IRQ         36
 #define RP2350_IRQ_I2C1_IRQ         37
+#define RP2350_IRQ_TRNG_IRQ         39
 #define RP2350_IRQ_COUNT            52
 
 #define NUM_EXTERNAL_IRQS           32     /* 26 wired on RP2040 + user IRQs 26-31
@@ -177,6 +179,18 @@
 #define NUM_EXTERNAL_IRQS_M33       64
 #define NUM_EXCEPTIONS              16     /* System exceptions (0-15) */
 #define NUM_TOTAL_IRQS              (NUM_EXCEPTIONS + NUM_EXTERNAL_IRQS)  /* 48 total */
+
+/* Debug Exception and Monitor Control Register (M33): TRCENA switches the
+ * DWT on. */
+#define SCB_DEMCR                   (NVIC_BASE + 0xDFC)
+#define DEMCR_TRCENA                (1u << 24)
+
+/* Data Watchpoint and Trace unit (M33): the cycle counter only. */
+#define DWT_BASE                    0xE0001000u
+#define DWT_CTRL                    0x00u
+#define DWT_CYCCNT                  0x04u
+#define DWT_CTRL_CYCCNTENA          (1u << 0)
+#define DWT_CTRL_NUMCOMP            (4u << 28)
 
 /* Priority levels (Cortex-M0+ supports 4 levels, using bits 6-7 of IPR) */
 #define IRQ_PRIORITY_0              0      /* Highest priority */
@@ -223,6 +237,11 @@ typedef struct {
     uint32_t hfsr;                  /* HFSR: HardFault status incl. FORCED (M33) */
     uint32_t mmfar;                 /* MMFAR/BFAR fault addresses (M33) */
     uint32_t bfar;
+    uint32_t line[2];               /* Level-sensitive lines that are up (nvic_set_line) */
+    uint32_t demcr;                 /* DEMCR (M33) */
+    uint32_t dwt_ctrl;              /* DWT_CTRL (M33) */
+    uint32_t dwt_count;             /* CYCCNT while stopped, or at dwt_since */
+    uint64_t dwt_since;             /* global_cycle_count when the counter last started */
 } nvic_state_t;
 
 /* M33 MPU state: 8 regions, PMSAv8 RBAR/RLAR encoding. */
@@ -271,6 +290,13 @@ void nvic_disable_irq(uint32_t irq);
 void nvic_set_pending(uint32_t irq);
 void nvic_clear_pending(uint32_t irq);
 void nvic_set_priority(uint32_t irq, uint8_t priority);
+
+/* The priority bits the NVIC has: 2 on the Cortex-M0+ (RP2040), 4 on the
+ * Cortex-M33 (RP2350). The others read 0 and are ignored. */
+static inline uint8_t nvic_priority_mask(void) {
+    extern int membus_rp2350_mode;
+    return membus_rp2350_mode ? 0xF0u : 0xC0u;
+}
 
 /* Two-word bit helpers: word = irq>>5, bit = irq&31. All NVIC bit
  * operations (enable/pending/iabr/active) go through these so IRQs
@@ -348,6 +374,22 @@ void nvic_write_register(uint32_t addr, uint32_t val);
 void nvic_signal_irq(uint32_t irq);
 /* Signal one core's NVIC only (a per-core interrupt line) */
 void nvic_signal_irq_core(int core, uint32_t irq);
+
+/* State of a level-sensitive line into `core`'s NVIC. It pends on a rising
+ * edge, or while it is up and its interrupt is not active; one that stays up
+ * while its handler runs pends again when the handler returns, and ICPR does
+ * not clear one that is up (ST PM0223 Rev 10 4.2.7; the M33 is the same). */
+void nvic_set_line(int core, uint32_t irq, int up);
+/* `core` returns from exception `vector`. */
+void nvic_line_exception_return(int core, uint32_t vector);
+
+/* The priority an exception must beat on `core` now: that of the active
+ * exception, or BASEPRI when it is higher (Armv8-M ARM, execution priority). */
+uint8_t nvic_execution_priority(int core);
+
+/* DWT registers of the active core (M33) */
+uint32_t dwt_read(uint32_t offset);
+void dwt_write(uint32_t offset, uint32_t val);
 
 /* Get effective priority of an exception vector number */
 uint8_t nvic_get_exception_priority(uint32_t vector_num);

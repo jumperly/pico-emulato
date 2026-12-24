@@ -20,26 +20,35 @@
 #include "devtools.h"
 
 /* ========================================================================
- * XIP Cache Control State (0x14000000)
+ * XIP Cache Control State (0x14000000 on RP2040, 0x400C8000 on RP2350)
  *
- * Stub implementation: cache is always "ready" and "empty".
- * Real RP2040 has 16KB XIP cache that caches flash reads.
+ * There is no cache: a flush is done at once and no access is a miss. The
+ * streaming reads of flash work.
  * ======================================================================== */
 
 #define XIP_CTRL_OFFSET    0x00  /* Cache enable (bit 3=POWER_DOWN, bit 1=ERR_BADWRITE, bit 0=EN) */
-#define XIP_FLUSH_OFFSET   0x04  /* Write 1 to flush (strobe, self-clearing) */
-#define XIP_STAT_OFFSET    0x08  /* bit 2=FIFO_EMPTY, bit 1=FLUSH_READY */
+#define XIP_FLUSH_OFFSET   0x04  /* Write 1 to flush (strobe, self-clearing); none on RP2350 */
+#define XIP_STAT_OFFSET    0x08
+#define XIP_STAT_FLUSH_READY 1u  /* none on RP2350 */
+#define XIP_STAT_FIFO_EMPTY  2u
+#define XIP_STAT_FIFO_FULL   4u
 #define XIP_CTR_HIT_OFFSET 0x0C  /* Cache hit counter */
 #define XIP_CTR_ACC_OFFSET 0x10  /* Cache access counter */
 #define XIP_STREAM_ADDR    0x14  /* Stream address */
 #define XIP_STREAM_CTR     0x18  /* Stream counter */
 #define XIP_STREAM_FIFO    0x1C  /* Stream FIFO (read-only) */
+#define XIP_CTRL_BASE_RP2350 0x400C8000u
+/* The stream FIFO on the peripheral bus, where the DMA reads it */
+#define XIP_AUX_BASE_RP2040  0x50400000u
+#define XIP_AUX_BASE_RP2350  0x50500000u
 
 static uint32_t xip_ctrl_reg = 0x00000003;  /* EN=1, ERR_BADWRITE=1 (RP2040 default) */
 static uint32_t xip_ctr_hit = 0;
 static uint32_t xip_ctr_acc = 0;
 static uint32_t xip_stream_addr = 0;
 static uint32_t xip_stream_ctr = 0;
+static uint32_t xip_stream_fifo[2];
+static unsigned xip_stream_level = 0;
 
 /* XIP SRAM: 16KB cache memory usable as SRAM */
 static uint8_t xip_sram[XIP_SRAM_SIZE];
@@ -573,30 +582,92 @@ static void xip_ssi_write(uint32_t offset, uint32_t val) {
     }
 }
 
+/* A stream: STREAM_CTR words of flash from STREAM_ADDR on go through a FIFO
+ * of two words in the background, and DREQ_XIP_STREAM asks the DMA to fetch
+ * them (RP2040 datasheet 2.6.3.4, RP2350 4.4.3). Flash answers at once here,
+ * so the FIFO is full while words are left. */
+static void xip_stream_fill(void) {
+    while (xip_stream_ctr && xip_stream_level < 2) {
+        xip_stream_fifo[xip_stream_level++] = mem_read32(xip_stream_addr);
+        xip_stream_addr += 4;
+        xip_stream_ctr--;
+    }
+}
+
+static uint32_t xip_stream_pop(void) {
+    if (!xip_stream_level) return 0;
+    uint32_t word = xip_stream_fifo[0];
+    xip_stream_fifo[0] = xip_stream_fifo[1];
+    xip_stream_level--;
+    xip_stream_fill();
+    return word;
+}
+
+int xip_stream_dreq(void) { return xip_stream_level != 0; }
+
+void xip_reset(void) {
+    xip_ctrl_reg = membus_rp2350_mode ? 0x83u : 0x03u;
+    xip_ctr_hit = xip_ctr_acc = 0;
+    xip_stream_addr = xip_stream_ctr = 0;
+    xip_stream_level = 0;
+}
+
+/* Offset in the XIP control block, or -1 */
+static int xip_ctrl_offset(uint32_t addr) {
+    if (membus_rp2350_arm)
+        return (addr & ~0x3FFFu) == XIP_CTRL_BASE_RP2350 ? (int)(addr & 0xFFFu) : -1;
+    return addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20 ? (int)(addr - XIP_CTRL_BASE) : -1;
+}
+
+/* STREAM of XIP_AUX. On RP2350 the QMI direct mode FIFOs follow it: not
+ * modelled. */
+static int xip_aux_match(uint32_t addr) {
+    return addr == (membus_rp2350_arm ? XIP_AUX_BASE_RP2350 : XIP_AUX_BASE_RP2040);
+}
+
 static uint32_t xip_ctrl_read(uint32_t offset) {
     switch (offset) {
     case XIP_CTRL_OFFSET:    return xip_ctrl_reg;
     case XIP_FLUSH_OFFSET:   return 0;  /* Always reads as 0 (strobe register) */
-    case XIP_STAT_OFFSET:    return (1u << 2) | (1u << 1);  /* FIFO_EMPTY=1, FLUSH_READY=1 */
+    case XIP_STAT_OFFSET:
+        return (membus_rp2350_mode ? 0u : XIP_STAT_FLUSH_READY) |
+               (xip_stream_level == 0 ? XIP_STAT_FIFO_EMPTY : 0u) |
+               (xip_stream_level == 2 ? XIP_STAT_FIFO_FULL : 0u);
     case XIP_CTR_HIT_OFFSET: return xip_ctr_hit;
     case XIP_CTR_ACC_OFFSET: return xip_ctr_acc;
     case XIP_STREAM_ADDR:    return xip_stream_addr;
     case XIP_STREAM_CTR:     return xip_stream_ctr;
-    case XIP_STREAM_FIFO:    return 0;  /* No stream data */
+    case XIP_STREAM_FIFO:    return xip_stream_pop();
     default: return 0;
     }
 }
 
 static void xip_ctrl_write(uint32_t offset, uint32_t val) {
     switch (offset) {
-    case XIP_CTRL_OFFSET:    xip_ctrl_reg = val & 0x0B; break;  /* EN, ERR_BADWRITE, POWER_DOWN */
+    case XIP_CTRL_OFFSET:    xip_ctrl_reg = val & (membus_rp2350_mode ? 0xFFBu : 0x0Bu); break;
     case XIP_FLUSH_OFFSET:   break;  /* Strobe: accept and ignore (no actual cache) */
-    case XIP_CTR_HIT_OFFSET: xip_ctr_hit = val; break;
-    case XIP_CTR_ACC_OFFSET: xip_ctr_acc = val; break;
-    case XIP_STREAM_ADDR:    xip_stream_addr = val; break;
-    case XIP_STREAM_CTR:     xip_stream_ctr = val; break;
+    case XIP_CTR_HIT_OFFSET: xip_ctr_hit = 0; break;  /* any write clears */
+    case XIP_CTR_ACC_OFFSET: xip_ctr_acc = 0; break;
+    case XIP_STREAM_ADDR:    xip_stream_addr = val & ~3u; break;
+    case XIP_STREAM_CTR:
+        xip_stream_ctr = val & 0x3FFFFFu;  /* 0 stops the stream; the FIFO keeps its words */
+        xip_stream_fill();
+        break;
     default: break;
     }
+}
+
+/* The atomic aliases of the RP2350 block; the RP2040 one has none. */
+static void xip_ctrl_bus_write(uint32_t addr, uint32_t offset, uint32_t val) {
+    if (membus_rp2350_arm && offset == XIP_CTRL_OFFSET) {
+        switch (addr & 0x3000u) {
+        case 0x1000: val ^= xip_ctrl_reg; break;
+        case 0x2000: val |= xip_ctrl_reg; break;
+        case 0x3000: val = xip_ctrl_reg & ~val; break;
+        default: break;
+        }
+    }
+    xip_ctrl_write(offset, val);
 }
 
 /* ========================================================================
@@ -926,6 +997,43 @@ static void sio_interp_write(int interp_idx, uint32_t reg_offset, uint32_t val) 
 }
 
 static uint32_t sio_fifo_sticky[NUM_CORES] = {0};
+static uint8_t sio_doorbell_in[NUM_CORES]; /* RP2350: bells rung for each core */
+
+/* The FIFO interrupt of a core is VLD, WOF or ROE of its FIFO_ST. RP2040:
+ * SIO_IRQ_PROC0 and PROC1 (15, 16), both wired to both NVICs (datasheet
+ * 2.3.1.4). RP2350: SIO_IRQ_FIFO (25), the core's own line, the same number
+ * on both (3.1.5). */
+void sio_update_fifo_irq(int core) {
+    int up = !fifo_is_empty(core) || sio_fifo_sticky[core];
+    if (membus_rp2350_mode) nvic_set_line(core, RP2350_IRQ_SIO_IRQ_FIFO, up);
+    else for (int c = 0; c < NUM_CORES; c++)
+        nvic_set_line(c, IRQ_SIO_IRQ_PROC0 + (uint32_t)core, up);
+}
+
+/* RP2350 doorbells (datasheet 3.1.6): eight flags for each core, any of them
+ * raises its SIO_IRQ_BELL (26) until all are clear. */
+#define SIO_DOORBELL_OUT_SET 0x180u
+#define SIO_DOORBELL_OUT_CLR 0x184u
+#define SIO_DOORBELL_IN_SET  0x188u
+#define SIO_DOORBELL_IN_CLR  0x18Cu
+
+static int sio_doorbell_match(uint32_t addr) {
+    return membus_rp2350_arm && addr >= SIO_BASE + SIO_DOORBELL_OUT_SET &&
+           addr <= SIO_BASE + SIO_DOORBELL_IN_CLR;
+}
+
+/* The core whose flags a doorbell register shows: IN is the own core's */
+static int sio_doorbell_core(uint32_t offset) {
+    int core = get_active_core() == CORE1 ? CORE1 : CORE0;
+    return offset >= SIO_DOORBELL_IN_SET ? core : 1 - core;
+}
+
+static void sio_doorbell_write(uint32_t offset, uint32_t val) {
+    int core = sio_doorbell_core(offset);
+    if (offset & 4u) sio_doorbell_in[core] &= (uint8_t)~val;
+    else sio_doorbell_in[core] |= (uint8_t)val;
+    nvic_set_line(core, RP2350_IRQ_SIO_IRQ_BELL, sio_doorbell_in[core] != 0);
+}
 
 static inline int sio_current_core(void) {
     int core_id = get_active_core();
@@ -1049,11 +1157,20 @@ static uint32_t sio_fifo_status(int core_id) {
     if (!fifo_is_empty(core_id)) {
         status |= SIO_FIFO_ST_VLD;
     }
-    if (!fifo_is_full(core_id)) {
+    /* RDY: this core's TX FIFO, which the other core reads, has room. */
+    if (!fifo_is_full(1 - core_id)) {
         status |= SIO_FIFO_ST_RDY;
     }
 
     return status;
+}
+
+void sio_reset(void) {
+    memset(sio_fifo_sticky, 0, sizeof(sio_fifo_sticky));
+    memset(sio_doorbell_in, 0, sizeof(sio_doorbell_in));
+    memset(sio_interp, 0, sizeof(sio_interp));
+    memset(sio_dividers, 0, sizeof(sio_dividers));
+    for (int c = 0; c < NUM_CORES; c++) sio_dividers[c].csr = SIO_DIV_CSR_READY;
 }
 
 /* The RP2350 SIO puts GPIO_HI registers (GPIO32-47) between the low-bank
@@ -1102,7 +1219,9 @@ static void sio_write32(uint32_t offset, uint32_t val) {
 
     switch (offset) {
     case SIO_FIFO_ST_OFFSET:
-        sio_fifo_sticky[core_id] &= ~(val & (SIO_FIFO_ST_ROE | SIO_FIFO_ST_WOF));
+        /* "To clear the ROE and WOF flags, write any value to FIFO_ST" */
+        sio_fifo_sticky[core_id] = 0;
+        sio_update_fifo_irq(core_id);
         break;
     case SIO_FIFO_WR_OFFSET:
         if (other_core == CORE1 && sio_core1_bootrom_handle_fifo_write(val)) {
@@ -1110,6 +1229,7 @@ static void sio_write32(uint32_t offset, uint32_t val) {
         }
         if (!fifo_try_push(other_core, val)) {
             sio_fifo_sticky[core_id] |= SIO_FIFO_ST_WOF;
+            sio_update_fifo_irq(core_id);
         }
         break;
     case SIO_DIV_UDIVIDEND_OFFSET:
@@ -1168,6 +1288,7 @@ static uint32_t sio_read32(uint32_t offset) {
     case SIO_FIFO_RD_OFFSET:
         if (!fifo_try_pop(core_id, &val)) {
             sio_fifo_sticky[core_id] |= SIO_FIFO_ST_ROE;
+            sio_update_fifo_irq(core_id);
             return 0;
         }
         return val;
@@ -1228,8 +1349,9 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) return;
 
     /* XIP cache control registers */
-    if (addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20) {
-        xip_ctrl_write(addr - XIP_CTRL_BASE, val);
+    int xip_offset = xip_ctrl_offset(addr);
+    if (xip_offset >= 0) {
+        xip_ctrl_bus_write(addr, (uint32_t)xip_offset, val);
         return;
     }
 
@@ -1292,6 +1414,10 @@ void mem_write32(uint32_t addr, uint32_t val) {
         nvic_write_register(addr, val);
         return;
     }
+    if (membus_rp2350_arm && addr >= DWT_BASE && addr < DWT_BASE + 0x1000) {
+        dwt_write(addr - DWT_BASE, val);
+        return;
+    }
 
     /* RP2350 TIMER0/TIMER1 writes (M33/RV32). Mirrors the read routing:
      * checked FIRST so the shifted RP2350 map wins over the legacy
@@ -1332,6 +1458,10 @@ void mem_write32(uint32_t addr, uint32_t val) {
     /* SIO core-local registers */
     if (addr >= SIO_BASE && addr < SIO_BASE + 0x100) {
         sio_write32(addr - SIO_BASE, val);
+        return;
+    }
+    if (sio_doorbell_match(addr)) {
+        sio_doorbell_write(addr - SIO_BASE, val);
         return;
     }
 
@@ -1933,9 +2063,9 @@ uint32_t mem_read32(uint32_t addr) {
     }
 
     /* XIP cache control registers */
-    if (addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20) {
-        return xip_ctrl_read(addr - XIP_CTRL_BASE);
-    }
+    int xip_offset = xip_ctrl_offset(addr);
+    if (xip_offset >= 0) return xip_ctrl_read((uint32_t)xip_offset);
+    if (xip_aux_match(addr)) return xip_stream_pop();
 
     /* XIP SRAM */
     if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
@@ -1966,6 +2096,8 @@ uint32_t mem_read32(uint32_t addr) {
     if (addr >= NVIC_BASE && addr < NVIC_BASE + 0x1000) {
         return nvic_read_register(addr);
     }
+    if (membus_rp2350_arm && addr >= DWT_BASE && addr < DWT_BASE + 0x1000)
+        return dwt_read(addr - DWT_BASE);
 
     /* RP2350 TIMER0/TIMER1 (M33/RV32): full models in rp2350_periph
      * (TIMER0 shares the RP2040 time base; TIMER1 is independent).
@@ -1996,6 +2128,8 @@ uint32_t mem_read32(uint32_t addr) {
     if (addr >= SIO_BASE && addr < SIO_BASE + 0x100) {
         return sio_read32(addr - SIO_BASE);
     }
+    if (sio_doorbell_match(addr))
+        return sio_doorbell_in[sio_doorbell_core(addr - SIO_BASE)];
 
     /* GPIO registers */
     if (gpio_bus_match(addr)) {

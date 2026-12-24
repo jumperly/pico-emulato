@@ -464,6 +464,10 @@ void fifo_push(int core_id, uint32_t val);  /* Write to other core */
 
 int fifo_try_pop(int core_id, uint32_t *val);     /* Non-blocking read */
 int fifo_try_push(int core_id, uint32_t val);     /* Non-blocking write */
+void sio_update_fifo_irq(int core);               /* The line of `core`'s FIFO interrupt */
+void sio_reset(void);                             /* FIFO flags, doorbells, interpolators, dividers */
+void xip_reset(void);                             /* cache controls and the flash stream */
+int xip_stream_dreq(void);                        /* the stream FIFO holds a word */
 
 /* ========================================================================
  * Firmware Loading

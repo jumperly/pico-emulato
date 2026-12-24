@@ -34,23 +34,15 @@
 /* Cortex-M33 CPUID value */
 #define M33_CPUID  0x410FD210  /* ARM Cortex-M33 r0p0 */
 
-/* BASEPRI register — blocks interrupts at or below this priority.
- * 0 = no masking (all interrupts pass). Non-zero = mask threshold.
- * Only the top N bits are implemented (depends on priority bits). */
-#define M33_BASEPRI_MASK  0xFF
+/* BASEPRI register: holds off the exceptions of this priority and lower
+ * ones; 0 masks nothing. The RP2350 has the top 4 bits. */
+#define M33_BASEPRI_MASK  0xF0
 
 /* Initialize M33-specific state (BASEPRI, CPUID, etc.)
  * Call after standard cpu_init() to overlay M33 features. */
 void m33_init_overlay(void);
 
-/* Read/write BASEPRI for MSR/MRS */
-extern uint32_t m33_basepri;
-
-/* Check if an interrupt at 'priority' is masked by BASEPRI.
- * Returns 1 if blocked, 0 if allowed. */
-static inline int m33_basepri_blocks(uint32_t priority) {
-    if (m33_basepri == 0) return 0;  /* No masking */
-    return priority >= m33_basepri;
-}
+/* BASEPRI of each core (MSR / MRS; nvic_execution_priority) */
+extern uint32_t m33_basepri[2];
 
 #endif /* M33_CPU_H */

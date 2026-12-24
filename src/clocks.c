@@ -36,10 +36,13 @@ void clocks_reset(void) {
     /* RP2040 boots with all peripherals held in reset */
     clocks_state.reset = resets_all_mask();
 
-    /* Clock dividers default to 1:0 (no division) */
+    /* CLK_*_DIV resets to 1. INT is 31:8 on RP2040 and starts at bit 16 on
+     * RP2350. A HAL that leaves a divider alone (embassy-rp, CLK_PERI)
+     * counts on it: the baud rates follow clk_peri. */
     for (int i = 0; i < NUM_CLOCK_GENERATORS; i++) {
-        clocks_state.clk_div[i] = (1u << 8); /* Integer part = 1 */
+        clocks_state.clk_div[i] = membus_rp2350_mode ? 1u << 16 : 1u << 8;
     }
+    clocks_state.rosc_random = 0x3f04b16du;
 
     /* XOSC defaults */
     clocks_state.xosc_startup = 0x00C4; /* Default startup delay */
@@ -459,9 +462,21 @@ void psm_write(uint32_t addr, uint32_t val, uint32_t alias) {
  * ROSC (Ring Oscillator) - 0x40060000
  * ======================================================================== */
 
-static uint32_t rosc_read(uint32_t addr) {
+/* The RP2350 has RANDOM, the seed of the drive strength randomiser, at 0x0C:
+ * DORMANT and all registers after it sit one word higher than on RP2040
+ * (RP2350 datasheet 8.3.7, RP2040 2.17.8). */
+#define ROSC_REG_RANDOM 0x100u /* no such register on RP2040 */
+
+static uint32_t rosc_register(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
+    if (!membus_rp2350_mode || offset < 0x0C) return offset;
+    return offset == 0x0C ? ROSC_REG_RANDOM : offset - 4;
+}
+
+static uint32_t rosc_read(uint32_t addr) {
+    uint32_t offset = rosc_register(addr);
     switch (offset) {
+    case ROSC_REG_RANDOM: return clocks_state.rosc_random;
     case 0x00: return clocks_state.rosc_ctrl;
     case 0x04: return clocks_state.rosc_freqa;
     case 0x08: return clocks_state.rosc_freqb;
@@ -488,8 +503,11 @@ static uint32_t rosc_read(uint32_t addr) {
 }
 
 static void rosc_write(uint32_t addr, uint32_t val, uint32_t alias) {
-    uint32_t offset = addr & 0xFFF;
+    uint32_t offset = rosc_register(addr);
     switch (offset) {
+    case ROSC_REG_RANDOM:
+        clocks_state.rosc_random = apply_alias_write(clocks_state.rosc_random, val, alias);
+        break;
     case 0x00:
         clocks_state.rosc_ctrl = apply_alias_write(clocks_state.rosc_ctrl, val, alias);
         break;

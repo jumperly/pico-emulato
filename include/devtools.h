@@ -517,7 +517,7 @@ static inline void mem_heatmap_record_write(uint32_t addr) {
 #define TRNG_SAMPLE_CNT1 0x130
 #define TRNG_TRNG_BUSY   0x1B8
 #define TRNG_RNG_VERSION 0x1C0
-#define TRNG_ISR_EHR_VALID (1u << 3)
+#define TRNG_ISR_EHR_VALID (1u << 0)   /* RP2350 datasheet, RNG_ISR and RNG_IMR */
 int  trng_match(uint32_t addr);
 uint32_t trng_read(uint32_t offset);
 void trng_write(uint32_t offset, uint32_t val);

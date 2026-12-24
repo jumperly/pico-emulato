@@ -7,6 +7,7 @@
 #include "emulator.h"
 #include "corepool.h"
 #include "devtools.h"
+#include "rp2350_arm/m33_cpu.h"
 
 /* CPUID value (M0+ default, M33 overlay changes this) */
 uint32_t nvic_cpuid_value = 0x410CC601;  /* Cortex-M0+ default */
@@ -164,17 +165,83 @@ uint8_t nvic_get_exception_priority(uint32_t vector_num) {
         case EXC_HARDFAULT:
             return 0; /* Fixed highest priority */
         case EXC_SVCALL:
-            return (ns->shpr2 >> 24) & 0xC0;
+            return (uint8_t)(ns->shpr2 >> 24);
         case EXC_PENDSV:
-            return (ns->shpr3 >> 16) & 0xC0;
+            return (uint8_t)(ns->shpr3 >> 16);
         case EXC_SYSTICK:
-            return (ns->shpr3 >> 24) & 0xC0;
+            return (uint8_t)(ns->shpr3 >> 24);
         default:
             if (vector_num >= 16 && (vector_num - 16) < NUM_EXTERNAL_IRQS_M33) {
-                return ns->priority[vector_num - 16] & 0xC0;
+                return ns->priority[vector_num - 16];
             }
             return 0xFF;
     }
+}
+
+uint8_t nvic_execution_priority(int core) {
+    uint8_t priority = 0xFF;
+    if (cpu.current_irq != 0xFFFFFFFF)
+        priority = nvic_get_exception_priority(cpu.current_irq);
+    if (membus_rp2350_arm && m33_basepri[core] && m33_basepri[core] < priority)
+        priority = (uint8_t)m33_basepri[core];
+    return priority;
+}
+
+/* ========================================================================
+ * Level-sensitive lines
+ * ======================================================================== */
+
+void nvic_set_line(int core, uint32_t irq, int up) {
+    if (irq >= NUM_EXTERNAL_IRQS_M33 || (core != 0 && core != 1)) return;
+    nvic_state_t *ns = &nvic_states[core];
+    int was = nvic_bit_test(ns->line, irq);
+    if (!up) {
+        nvic_bit_clear(ns->line, irq);
+        return;
+    }
+    nvic_bit_set(ns->line, irq);
+    if (!nvic_bit_test(ns->pending, irq) && (!was || !nvic_bit_test(ns->iabr, irq)))
+        nvic_signal_irq_core(core, irq);
+}
+
+void nvic_line_exception_return(int core, uint32_t vector) {
+    if (vector < 16u || vector - 16u >= NUM_EXTERNAL_IRQS_M33) return;
+    if (nvic_bit_test(nvic_states[core].line, vector - 16u))
+        nvic_signal_irq_core(core, vector - 16u);
+}
+
+/* ========================================================================
+ * DWT cycle counter (Armv8-M ARM, DWT_CYCCNT): system clock cycles while
+ * DEMCR.TRCENA and DWT_CTRL.CYCCNTENA are set. Each core has its own.
+ * ======================================================================== */
+
+static int dwt_running(const nvic_state_t *ns) {
+    return (ns->demcr & DEMCR_TRCENA) && (ns->dwt_ctrl & DWT_CTRL_CYCCNTENA);
+}
+
+static uint32_t dwt_cycles(const nvic_state_t *ns) {
+    return ns->dwt_count +
+           (dwt_running(ns) ? (uint32_t)(global_cycle_count - ns->dwt_since) : 0u);
+}
+
+/* Keep the count over a change of the bits that run it. */
+static void dwt_hold(nvic_state_t *ns) {
+    ns->dwt_count = dwt_cycles(ns);
+    ns->dwt_since = global_cycle_count;
+}
+
+uint32_t dwt_read(uint32_t offset) {
+    const nvic_state_t *ns = nvic_cur();
+    if (offset == DWT_CTRL) return DWT_CTRL_NUMCOMP | ns->dwt_ctrl;
+    if (offset == DWT_CYCCNT) return dwt_cycles(ns);
+    return 0;
+}
+
+void dwt_write(uint32_t offset, uint32_t val) {
+    nvic_state_t *ns = nvic_cur();
+    dwt_hold(ns);
+    if (offset == DWT_CTRL) ns->dwt_ctrl = val & 0x0FFFFFFFu;
+    if (offset == DWT_CYCCNT) ns->dwt_count = val;
 }
 
 /* Enable an IRQ on current core (set in ISER) */
@@ -226,7 +293,7 @@ void nvic_clear_pending(uint32_t irq) {
 void nvic_set_priority(uint32_t irq, uint8_t priority) {
     if (irq < NUM_EXTERNAL_IRQS_M33) {
         nvic_state_t *ns = nvic_cur();
-        ns->priority[irq] = priority & 0xC0;
+        ns->priority[irq] = priority & nvic_priority_mask();
         /* Recompute fast-path flag */
         ns->priorities_nondefault = 0;
         for (uint32_t i = 0; i < NUM_EXTERNAL_IRQS_M33; i++) {
@@ -266,7 +333,7 @@ uint32_t nvic_get_pending_irq(void) {
         while (bits) {
             uint32_t bit = (uint32_t)__builtin_ctz(bits);
             uint32_t irq = (uint32_t)(w * 32) + bit;
-            uint8_t prio = ns->priority[irq] & 0xC0;
+            uint8_t prio = ns->priority[irq];
 
             if (prio < highest_priority_value ||
                 (prio == highest_priority_value && irq < highest_priority_irq)) {
@@ -374,7 +441,7 @@ uint32_t nvic_read_register(uint32_t addr) {
                     for (int i = 0; i < 4; i++) {
                         uint32_t irq_idx = offset * 4 + i;
                         if (irq_idx < NUM_EXTERNAL_IRQS_M33) {
-                            result |= ((uint32_t)(ns->priority[irq_idx] & 0xC0u)) << (i * 8);
+                            result |= (uint32_t)ns->priority[irq_idx] << (i * 8);
                         }
                     }
                     return result;
@@ -432,6 +499,10 @@ uint32_t nvic_read_register(uint32_t addr) {
             if (!membus_rp2350_mode) return 0;
             return ns->shcsr;
         }
+
+        case SCB_DEMCR:
+            if (!membus_rp2350_mode) return 0;
+            return ns->demcr;
 
         case SCB_CFSR:
             if (!membus_rp2350_mode) return 0;
@@ -594,6 +665,7 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
                     if (grp == bank0 / 32u && (val & bank0_bit) &&
                         gpio_irq_line_up(get_active_core()))
                         val &= ~bank0_bit;
+                    val &= ~ns->line[grp];
                     ns->pending[grp] &= ~val;
                     if (cpu.debug_enabled)
                         printf("[NVIC] Core %d: Write ICPR%u: 0x%X, pending mask now=0x%X%08X\n",
@@ -625,13 +697,13 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
                     for (int i = 0; i < 4; i++) {
                         uint32_t irq_idx = offset * 4 + i;
                         if (irq_idx < NUM_EXTERNAL_IRQS_M33) {
-                            ns->priority[irq_idx] = (uint8_t)((val >> (i * 8)) & 0xC0u);
+                            ns->priority[irq_idx] = (uint8_t)(val >> (i * 8)) & nvic_priority_mask();
                         }
                     }
                     /* Recompute fast-path flag (H9/L7: only effective bits) */
                     ns->priorities_nondefault = 0;
                     for (uint32_t i = 0; i < NUM_EXTERNAL_IRQS_M33; i++) {
-                        if ((ns->priority[i] & 0xC0u) != 0) { ns->priorities_nondefault = 1; break; }
+                        if (ns->priority[i] != 0) { ns->priorities_nondefault = 1; break; }
                     }
                 }
             }
@@ -660,7 +732,7 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
         case SCB_SHPR1:
             /* M33 fault priorities (MemManage/BusFault/UsageFault at
              * bytes 0-2). M0+: RAZ/WI. */
-            if (membus_rp2350_mode) ns->shpr1 = val & 0x00C0C0C0u;
+            if (membus_rp2350_mode) ns->shpr1 = val & (nvic_priority_mask() * 0x010101u);
             break;
 
         case SCB_SHCSR: {
@@ -674,6 +746,13 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             ns->shcsr = (ns->shcsr & ~0x00070000u) | (val & 0x00070000u);
             break;
         }
+
+        case SCB_DEMCR:
+            if (membus_rp2350_mode) {
+                dwt_hold(ns);
+                ns->demcr = val;
+            }
+            break;
 
         case SCB_CFSR:
             /* W1C fault status bits (M33 only). */
@@ -746,11 +825,11 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             break;
 
         case SCB_SHPR2:
-            ns->shpr2 = val & 0xC0000000;
+            ns->shpr2 = val & ((uint32_t)nvic_priority_mask() << 24);
             break;
 
         case SCB_SHPR3:
-            ns->shpr3 = val & 0xC0C00000;
+            ns->shpr3 = val & ((uint32_t)nvic_priority_mask() * 0x01010000u);
             break;
 
         case SCB_AIRCR:

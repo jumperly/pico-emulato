@@ -4,6 +4,7 @@
 #include "instructions.h"
 #include "nvic.h"
 #include "devtools.h"
+#include "rp2350_arm/m33_cpu.h"
 
 /* pc_updated flag: instruction handlers set this when they modify cpu.r[15] */
 extern int pc_updated;
@@ -905,16 +906,11 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
             cpu.primask = val & 1;
             break;
         case 0x11: /* BASEPRI (M33/M4 only) */
-        case 0x12: /* BASEPRI_MAX — write only if new value > current */
+        case 0x12: /* BASEPRI_MAX: takes a value that masks more, never 0 */
         {
-            extern uint32_t m33_basepri;
-            if (sysm == 0x12) {
-                /* BASEPRI_MAX: only increase the threshold */
-                if ((val & 0xFF) > m33_basepri || m33_basepri == 0)
-                    m33_basepri = val & 0xFF;
-            } else {
-                m33_basepri = val & 0xFF;
-            }
+            uint32_t *basepri = &m33_basepri[get_active_core()];
+            uint32_t level = val & M33_BASEPRI_MASK;
+            if (sysm == 0x11 || (level && (!*basepri || level < *basepri))) *basepri = level;
             break;
         }
         case 0x13: /* FAULTMASK */
@@ -969,11 +965,8 @@ void instr_mrs_32(uint8_t rd, uint8_t sysm) {
             break;
         case 0x11: /* BASEPRI (M33/M4 only) */
         case 0x12: /* BASEPRI_MAX */
-        {
-            extern uint32_t m33_basepri;
-            val = m33_basepri;
+            val = m33_basepri[get_active_core()];
             break;
-        }
         case 0x13: /* FAULTMASK */
             val = cpu.faultmask;
             break;

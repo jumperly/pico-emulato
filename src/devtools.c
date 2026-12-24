@@ -1294,9 +1294,10 @@ void vreg_write(uint32_t offset, uint32_t val) {
 
 /* TRNG: Arm TrustZone RNG block. xorshift128+ entropy stream feeds a
  * 192-bit EHR (6 words). RND_SOURCE_ENABLE starts collection; when 6
- * words are ready VALID/EHR_VALID set, ISR EHR_VALID sets, IRQ 39 fires
- * if unmasked in IMR. Reading EHR words consumes them (new collection
- * starts if the source is still enabled). SW_RESET clears everything. */
+ * words are ready VALID/EHR_VALID set and ISR EHR_VALID sets; IRQ 39 is up
+ * while a flag of ISR is unmasked in IMR. Reading EHR words consumes them (new
+ * collection starts if the source is still enabled). SW_RESET clears
+ * everything. */
 static uint64_t trng_s[2] = { 0x9E3779B97F4A7C15ULL, 0xDEADBEEFCAFEBABEULL };
 static uint32_t trng_imr = 0xFu; /* all masked at reset (no IRQs) */
 static uint32_t trng_isr = 0;
@@ -1318,6 +1319,12 @@ void trng_init(void) {
     memset(trng_ehr, 0, sizeof(trng_ehr));
 }
 
+/* TRNG_IRQ goes to both NVICs. */
+static void trng_update_irq(void) {
+    int up = (trng_isr & ~trng_imr & 0xFu) != 0;
+    for (int c = 0; c < 2; c++) nvic_set_line(c, RP2350_IRQ_TRNG_IRQ, up);
+}
+
 static uint32_t trng_next(void) {
     /* xorshift128+ */
     uint64_t x = trng_s[0];
@@ -1333,8 +1340,7 @@ static void trng_collect(void) {
     trng_ehr_valid = 1;
     trng_ehr_idx = 0;
     trng_isr |= TRNG_ISR_EHR_VALID;
-    if (!(trng_imr & (1u << 3)))
-        nvic_signal_irq(39); /* TRNG_IRQ on RP2350 */
+    trng_update_irq();
 }
 
 int trng_match(uint32_t addr) {
@@ -1369,6 +1375,7 @@ uint32_t trng_read(uint32_t offset) {
              * if the source is still enabled. */
             trng_ehr_valid = 0;
             trng_isr &= ~TRNG_ISR_EHR_VALID;
+            trng_update_irq();
             if (trng_src_en) trng_collect();
         }
         return v;
@@ -1379,9 +1386,13 @@ uint32_t trng_read(uint32_t offset) {
 void trng_write(uint32_t offset, uint32_t val) {
     offset &= 0xFFF;
     switch (offset) {
-    case TRNG_RNG_IMR: trng_imr = val & 0xFu; break;
+    case TRNG_RNG_IMR:
+        trng_imr = val & 0xFu;
+        trng_update_irq();
+        break;
     case TRNG_RNG_ICR:
         trng_isr &= ~val; /* W1C */
+        trng_update_irq();
         break;
     case TRNG_TRNG_CONFIG: trng_config = val; break;
     case TRNG_RND_SRC_EN:
@@ -1392,6 +1403,7 @@ void trng_write(uint32_t offset, uint32_t val) {
         uint32_t keep_imr = trng_imr;
         trng_init();
         trng_imr = keep_imr;
+        trng_update_irq();
         break;
     }
     default: break;

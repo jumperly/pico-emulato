@@ -155,6 +155,8 @@ static void reset_cpu(void) {
     trng_init();
     sha256_init();
     hstx_init();
+    xip_reset();
+    sio_reset();
 }
 
 static void write_le16(uint8_t *buf, size_t offset, uint16_t val) {
@@ -3146,10 +3148,9 @@ TEST(test_xip_ctrl_defaults) {
 
 TEST(test_xip_stat_ready) {
     reset_cpu();
-    /* STAT: FIFO_EMPTY=1 (bit 2), FLUSH_READY=1 (bit 1) */
-    uint32_t stat = mem_read32(XIP_CTRL_BASE + 0x08);
-    ASSERT_TRUE(stat & (1u << 2), "XIP STAT FIFO_EMPTY");
-    ASSERT_TRUE(stat & (1u << 1), "XIP STAT FLUSH_READY");
+    /* STAT (RP2040 datasheet, table of the XIP registers): FIFO_FULL 2,
+     * FIFO_EMPTY 1, FLUSH_READY 0 */
+    ASSERT_EQ(3, mem_read32(XIP_CTRL_BASE + 0x08), "XIP STAT: FIFO_EMPTY and FLUSH_READY");
     PASS();
 }
 
@@ -3165,8 +3166,8 @@ TEST(test_xip_counter_readback) {
     reset_cpu();
     mem_write32(XIP_CTRL_BASE + 0x0C, 100);  /* CTR_HIT */
     mem_write32(XIP_CTRL_BASE + 0x10, 200);  /* CTR_ACC */
-    ASSERT_EQ(100, mem_read32(XIP_CTRL_BASE + 0x0C), "XIP CTR_HIT readback");
-    ASSERT_EQ(200, mem_read32(XIP_CTRL_BASE + 0x10), "XIP CTR_ACC readback");
+    ASSERT_EQ(0, mem_read32(XIP_CTRL_BASE + 0x0C), "any write clears CTR_HIT");
+    ASSERT_EQ(0, mem_read32(XIP_CTRL_BASE + 0x10), "any write clears CTR_ACC");
     PASS();
 }
 
@@ -9625,23 +9626,27 @@ TEST(test_m33_cpuid) {
 
 TEST(test_m33_basepri) {
     reset_cpu();
-    extern uint32_t m33_basepri;
-    m33_basepri = 0;
-    /* MSR BASEPRI, R0 (SYSm=0x11) — set BASEPRI to 0x40 */
-    cpu.r[0] = 0x40;
+    m33_basepri[CORE0] = m33_basepri[CORE1] = 0;
+    /* MSR BASEPRI, R0 (SYSm=0x11): the top four bits */
+    cpu.r[0] = 0x4F;
     instr_msr_32(0, 0x11);
-    ASSERT_EQ(0x40, m33_basepri, "BASEPRI should be set to 0x40");
+    ASSERT_EQ(0x40, m33_basepri[CORE0], "BASEPRI should be set to 0x40");
     /* MRS R1, BASEPRI (SYSm=0x11) */
     instr_mrs_32(1, 0x11);
     ASSERT_EQ(0x40, cpu.r[1], "MRS BASEPRI should read 0x40");
-    /* BASEPRI_MAX: only increases threshold */
-    cpu.r[0] = 0x20;
-    instr_msr_32(0, 0x12);  /* BASEPRI_MAX */
-    ASSERT_EQ(0x40, m33_basepri, "BASEPRI_MAX with lower value should not decrease");
+    /* BASEPRI_MAX takes a value that masks more, a lower number, and never 0
+     * (Armv8-M ARM, MSR (register)). */
     cpu.r[0] = 0x80;
     instr_msr_32(0, 0x12);
-    ASSERT_EQ(0x80, m33_basepri, "BASEPRI_MAX with higher value should increase");
-    m33_basepri = 0;
+    ASSERT_EQ(0x40, m33_basepri[CORE0], "BASEPRI_MAX does not mask less");
+    cpu.r[0] = 0;
+    instr_msr_32(0, 0x12);
+    ASSERT_EQ(0x40, m33_basepri[CORE0], "nor nothing");
+    cpu.r[0] = 0x20;
+    instr_msr_32(0, 0x12);
+    ASSERT_EQ(0x20, m33_basepri[CORE0], "it masks more");
+    ASSERT_EQ(0, m33_basepri[CORE1], "each core has its own");
+    m33_basepri[CORE0] = 0;
     PASS();
 }
 

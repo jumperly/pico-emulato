@@ -17,12 +17,12 @@
 #include "emulator.h"
 #include "nvic.h"
 
-/* BASEPRI register (per M33 spec, affects interrupt delivery) */
-uint32_t m33_basepri = 0;
+/* BASEPRI of each core (affects interrupt delivery) */
+uint32_t m33_basepri[2];
 
 /* M33 overlay: call after cpu_init() to configure M33-specific state */
 void m33_init_overlay(void) {
-    m33_basepri = 0;
+    m33_basepri[0] = m33_basepri[1] = 0;
     nvic_cpuid_value = M33_CPUID;
     fprintf(stderr, "[M33] Cortex-M33 overlay initialized (BASEPRI=0, CPUID=0x%08X)\n",
             M33_CPUID);

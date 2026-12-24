@@ -365,6 +365,8 @@ static void reset_runtime_peripherals(void) {
     hstx_init();
     usb_init();
     rtc_init();
+    xip_reset();
+    sio_reset();
 }
 
 /* Override putchar to capture UART TX output from emulator */
@@ -387,6 +389,9 @@ int picoemu_init(int arch) {
     picoemu_gpio_event_clear();
     picoemu_host_i2c_counts[0] = picoemu_host_i2c_counts[1] = 0;
     current_arch = arch;
+    /* The reset values of the peripherals below depend on the chip. */
+    membus_rp2350_mode = arch != ARCH_M0PLUS;
+    membus_rp2350_arm = arch == ARCH_M33;
     cpu_init();
     memset(cpu.flash, 0xFF, FLASH_SIZE_MAX);
     timing_set_clock_mhz(1);

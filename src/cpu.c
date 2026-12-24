@@ -26,6 +26,7 @@
 #include "devtools.h"
 #include "rp2350_rv/rp2350_periph.h"
 #include "rp2350_rv/rp2350_memmap.h"
+#include "rp2350_arm/m33_cpu.h"
 
 /* ========================================================================
  * Single-Core Global State
@@ -1149,7 +1150,7 @@ void cpu_exception_entry(uint32_t vector_num) {
 
         uint32_t pending_irq = nvic_get_pending_irq();
         if (pending_irq != 0xFFFFFFFF) {
-            uint8_t pri = ns->priority[pending_irq] & 0xC0;
+            uint8_t pri = ns->priority[pending_irq];
             if (pri < our_pri) late_vector = pending_irq + 16;
         }
         if (late_vector == 0xFFFFFFFF && systick_states[ac].pending) {
@@ -1237,6 +1238,7 @@ void cpu_exception_return(uint32_t lr_value) {
         /* A level line (IO_IRQ_BANK0) still up when its handler returns
          * pends again; the tail-chain below then re-enters the handler. */
         gpio_irq_exception_return(ac, cpu.current_irq);
+        nvic_line_exception_return(ac, cpu.current_irq);
 
         /* ================================================================
          * Tail-chaining: before unstacking, check if another exception is
@@ -1252,13 +1254,15 @@ void cpu_exception_return(uint32_t lr_value) {
                 if (prev_irq != 0xFFFFFFFF)
                     return_pri = nvic_get_exception_priority(prev_irq);
             }
+            if (membus_rp2350_arm && m33_basepri[ac] && m33_basepri[ac] < return_pri)
+                return_pri = (uint8_t)m33_basepri[ac];
 
             /* Check for pending exceptions that can preempt the return context */
             uint32_t pending_irq = nvic_get_pending_irq();
             uint32_t tail_vector = 0xFFFFFFFF;
 
             if (pending_irq != 0xFFFFFFFF) {
-                uint8_t pri = ns->priority[pending_irq] & 0xC0;
+                uint8_t pri = ns->priority[pending_irq];
                 if (pri < return_pri) tail_vector = pending_irq + 16;
             }
             if (tail_vector == 0xFFFFFFFF && systick_states[ac].pending) {
@@ -1531,16 +1535,13 @@ pc_valid:
                           ns->pendsv_pending;
 
         if (any_pending) {
-            /* Get active exception priority (0xFF if no active exception) */
-            uint8_t active_pri = 0xFF;
-            if (cpu.current_irq != 0xFFFFFFFF) {
-                active_pri = nvic_get_exception_priority(cpu.current_irq);
-            }
+            /* What an exception must beat (0xFF: nothing active or masked) */
+            uint8_t active_pri = nvic_execution_priority(ac);
 
             /* Check external IRQs */
             uint32_t pending_irq = nvic_get_pending_irq();
             if (pending_irq != 0xFFFFFFFF) {
-                uint8_t pending_pri = ns->priority[pending_irq] & 0xC0;
+                uint8_t pending_pri = ns->priority[pending_irq];
                 if (pending_pri < active_pri) {
                     if (cpu.debug_enabled) {
                         printf("[CPU] *** INTERRUPT: IRQ %u (pri=0x%02X) preempting (active_pri=0x%02X) ***\n",
@@ -2173,6 +2174,7 @@ void cpu_reset_core(int core_id) {
     c->current_irq = 0xFFFFFFFF;
     c->vtor = 0x10000100;
     c->primask = 0;
+    m33_basepri[core_id] = 0;
     c->control = 0;
     c->it_base = 0;
     c->it_mask = 0;
@@ -2342,11 +2344,13 @@ void sio_set_core1_reset(int assert_reset) {
         core1_bootrom.waiting_for_launch = 0;
         core1_bootrom.launch_count = 0;
         memset(&fifo[CORE1], 0, sizeof(fifo[CORE1]));
+        sio_update_fifo_irq(CORE1);
     } else {
         cores[CORE1].is_halted = 1;
         core1_bootrom.waiting_for_launch = 1;
         core1_bootrom.launch_count = 0;
         memset(&fifo[CORE1], 0, sizeof(fifo[CORE1]));
+        sio_update_fifo_irq(CORE1);
         fifo_try_push(CORE0, 0);
         bootrom_last_push_us = timer_state.time_us;
     }
@@ -2387,6 +2391,7 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         cores[CORE1].current_irq = 0xFFFFFFFF;
         cores[CORE1].primask = 0;
         cores[CORE1].control = 0;
+        m33_basepri[CORE1] = 0;
         cores[CORE1].is_halted = 0;
         core1_bootrom.waiting_for_launch = 0;
         core1_bootrom.launch_count = 0;
@@ -2450,9 +2455,13 @@ int fifo_is_empty(int core_id) {
     return fifo[core_id].count == 0;
 }
 
+/* Words a FIFO between the cores holds (RP2040 datasheet 2.3.1.4: eight,
+ * RP2350 3.1.5: four). A core that writes more waits for RDY. */
+static uint32_t fifo_depth(void) { return membus_rp2350_mode ? 4u : 8u; }
+
 int fifo_is_full(int core_id) {
     if (core_id >= NUM_CORES) return 1;
-    return fifo[core_id].count >= FIFO_DEPTH;
+    return fifo[core_id].count >= fifo_depth();
 }
 
 uint32_t fifo_pop(int core_id) {
@@ -2467,6 +2476,7 @@ uint32_t fifo_pop(int core_id) {
     uint32_t val = fifo[core_id].messages[fifo[core_id].read_ptr];
     fifo[core_id].read_ptr = (fifo[core_id].read_ptr + 1) % FIFO_DEPTH;
     fifo[core_id].count--;
+    sio_update_fifo_irq(core_id);
 
     return val;
 }
@@ -2474,7 +2484,7 @@ uint32_t fifo_pop(int core_id) {
 void fifo_push(int core_id, uint32_t val) {
     if (core_id >= NUM_CORES) return;
 
-    if (fifo[core_id].count >= FIFO_DEPTH) {
+    if (fifo_is_full(core_id)) {
         if (cpu.debug_enabled)
             printf("[FIFO] WARNING: Push on full FIFO for core %d, dropping\n", core_id);
         return;
@@ -2483,6 +2493,7 @@ void fifo_push(int core_id, uint32_t val) {
     fifo[core_id].messages[fifo[core_id].write_ptr] = val;
     fifo[core_id].write_ptr = (fifo[core_id].write_ptr + 1) % FIFO_DEPTH;
     fifo[core_id].count++;
+    sio_update_fifo_irq(core_id);
 }
 
 int fifo_try_pop(int core_id, uint32_t *val) {
@@ -2495,23 +2506,18 @@ int fifo_try_pop(int core_id, uint32_t *val) {
     *val = fifo[core_id].messages[fifo[core_id].read_ptr];
     fifo[core_id].read_ptr = (fifo[core_id].read_ptr + 1) % FIFO_DEPTH;
     fifo[core_id].count--;
+    sio_update_fifo_irq(core_id);
 
     return 1;
 }
 
 int fifo_try_push(int core_id, uint32_t val) {
-    if (core_id >= NUM_CORES) return 0;
-
-    if (fifo[core_id].count >= FIFO_DEPTH) {
-        return 0;
-    }
+    if (core_id >= NUM_CORES || fifo_is_full(core_id)) return 0;
 
     fifo[core_id].messages[fifo[core_id].write_ptr] = val;
     fifo[core_id].write_ptr = (fifo[core_id].write_ptr + 1) % FIFO_DEPTH;
     fifo[core_id].count++;
-
-    /* Signal SIO IRQ for the receiving core */
-    nvic_signal_rp2350_irq(core_id == CORE0 ? IRQ_SIO_IRQ_PROC0 : IRQ_SIO_IRQ_PROC1);
+    sio_update_fifo_irq(core_id);
 
     return 1;
 }
