@@ -12568,6 +12568,30 @@ static void wait_ends_with_the_run(void) {
 }
 CHIP_TEST(test_wait_ends_with_the_run, ON_RP2350) { wait_ends_with_the_run(); }
 
+/* The registers of the FPU follow the core that uses them, however often the
+ * cores change in between. */
+CHIP_TEST(test_fpu_follows_its_core, ON_RP2350) {
+    /* vmov s0, r0; nop; nop; adds r0, #1; vmov r1, s0 */
+    static const uint16_t code[] = { 0xEE00, 0x0A10, 0xBF00, 0xBF00, 0x3001, 0xEE10, 0x1A10 };
+    for (int c = 0; c < 2; c++) {
+        cores[c].xpsr = 0x01000000;
+        cores[c].current_irq = 0xFFFFFFFF;
+        cores[c].is_halted = 0;
+        cores[c].r[0] = 0x3F800000u + (uint32_t)c;
+        cores[c].r[15] = WAIT_CODE;
+    }
+    for (uint32_t i = 0; i < sizeof(code) / 2; i++) mem_write16(WAIT_CODE + 2 * i, code[i]);
+    for (int i = 0; i < 5; i++) {
+        cpu_step_live(CORE0);
+        cpu_step_live(CORE1);
+    }
+    cpu_leave_live();
+    ASSERT_EQ(0x3F800000u, cores[CORE0].r[1], "S0 of core 0");
+    ASSERT_EQ(0x3F800001u, cores[CORE1].r[1], "S0 of core 1");
+    ASSERT_EQ(WAIT_CODE + 14, cores[CORE1].r[15], "the end of the program");
+    PASS();
+}
+
 /* A call through a null function pointer, a return to an even address and
  * loads of one into PC: bit 0 clears EPSR.T, and the next instruction faults
  * (ARMv6-M ARM and ARMv8-M ARM, BXWritePC; UFSR.INVSTATE). */
@@ -13536,6 +13560,7 @@ int main(void) {
     RUN_TEST(test_waiting_loops_rp2040);
     RUN_TEST(test_waiting_loops_rp2350);
     RUN_TEST(test_wait_ends_with_the_run);
+    RUN_TEST(test_fpu_follows_its_core);
     RUN_TEST(test_trng_interrupt);
     RUN_TEST(test_sha256_digest);
     END_CATEGORY("Blocks by the Datasheets");

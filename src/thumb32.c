@@ -2189,7 +2189,11 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
     pc_updated = 1;
 
     uint8_t top5 = upper >> 11;  /* bits[15:11] of upper */
-    if ((upper & 0xEC00) == 0xEC00) cpu_effects++; /* the coprocessors have registers of their own */
+    int coprocessor = (upper & 0xEC00) == 0xEC00; /* and the FPU, with registers of their own */
+    if (coprocessor) {
+        cpu_effects++;
+        cpu_take_fpu();
+    }
 
     /* ------------------------------------------------------------------ */
     /* Group 11101: E8xx-EFxx                                              */
@@ -2198,13 +2202,13 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
         /* MVE-Helium vector shapes (EE/EF/FE uppers) precede the scalar
          * coprocessor decodes below (VLDRW/VSTRW share ED shapes with
          * VFP single loads; VDUP/VADDV/VMLAVA share EE shapes). */
-        if (t32_mve(pc, upper, lower)) return 1;
+        if (coprocessor && t32_mve(pc, upper, lower)) return 1;
         /* PKHBT / PKHTB (EACx). */
         if (t32_misc(pc, upper, lower)) return 1;
         /* DCP double-coprocessorbundle first (MCRR/MRRC/CDP/MRC shapes are
          * disjoint from VFP's by lower[11:8]: 0x4 vs 0xA/B/F). */
-        if (t32_dcp(pc, upper, lower)) return 1;
-        if (t32_gpioc(upper, lower)) return 1;
+        if (coprocessor && t32_dcp(pc, upper, lower)) return 1;
+        if (coprocessor && t32_gpioc(upper, lower)) return 1;
         /* VFP single/double-precision (M33 FPU): real execution via
          * t32_vfp; unrecognized coprocessor shapes stay NOP (previous
          * behavior: the blanket skip below also covered MVE etc.).
@@ -2302,13 +2306,13 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
         /* MVE-Helium FFxx/FExx shapes (VSUB/VEOR/VSHR/VSRI/VSLI vector ALU
          * + VPST/VPT headers) precede the scalar decodes: FF02 0844 as
          * LDR.W would corrupt memory instead of subtracting vectors. */
-        if (t32_mve(pc, upper, lower)) return 1;
+        if (coprocessor && t32_mve(pc, upper, lower)) return 1;
         /* DCP MRC2/MRRC2 first (FE10/FC50 shapes are disjoint from VSEL's
          * FE+0x0Axx and from misc/ldst by full-pattern match). */
-        if (t32_dcp2(pc, upper, lower)) return 1;
+        if (coprocessor && t32_dcp2(pc, upper, lower)) return 1;
         /* VSEL, VMAXNM, VRINT, VCVT of FPv5 (FE uppers). Must precede
          * misc/ldst: as LDR.W they would corrupt memory. */
-        if (t32_vfp_fe(upper, lower)) { fp_context_used(); return 1; }
+        if (coprocessor && t32_vfp_fe(upper, lower)) { fp_context_used(); return 1; }
         if ((upper & 0xFF00) == 0xFA00) return t32_dp_reg(upper, lower);
         if ((upper & 0xFF80) == 0xFB00) return t32_multiply(upper, lower);
         if ((upper & 0xFF80) == 0xFB80) return t32_multiply_long(upper, lower);

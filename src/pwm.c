@@ -288,10 +288,10 @@ uint32_t pwm_irq_cycles(void) {
 /* Counter progression from shared system-clock cycles. Hardware
  * double-buffering of CC and TOP remains separate work. */
 void pwm_tick(uint32_t cycles) {
-    if (!pwm_state.en || !cycles) return;
-    for (int i = 0; i < pwm_nslices(); ++i) {
+    if (!cycles) return;
+    for (uint32_t on = pwm_state.en; on; on &= on - 1) {
+        int i = __builtin_ctz(on);
         pwm_slice_t *s = &pwm_state.slice[i];
-        if (!(s->csr & PWM_CSR_EN)) continue;
         uint32_t div = pwm_divider(s);
         uint64_t acc = (uint64_t)pwm_div_acc[i] + pwm_count(i, cycles) * 16;
         uint64_t ticks = acc / div;
@@ -317,7 +317,7 @@ void pwm_tick(uint32_t cycles) {
         pwm_state.intr |= 1u << i;
         dma_pwm_wraps((unsigned)i, wraps);
     }
-    pwm_signal_irq();
+    if (pwm_state.en) pwm_signal_irq();
 }
 
 /* JS tap: frequency/duty readback (see pwm.h). DIV is 8.4 fixed-point:

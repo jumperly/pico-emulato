@@ -9,6 +9,7 @@
  */
 
 #include <stdint.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -823,6 +824,8 @@ static void fp_switch_to(int core_id) {
     fp_live_core = core_id;
 }
 
+void cpu_take_fpu(void) { fp_switch_to(get_active_core()); }
+
 void cpu_init(void) {
     memset(cpu.r, 0, sizeof(cpu.r));
     cpu.xpsr = 0x01000000; /* Thumb bit */
@@ -1121,6 +1124,7 @@ void cpu_exception_entry(uint32_t vector_num) {
      * S0-S15 and FPSCR saved above the basic frame. The core does it with
      * the first FP instruction of the handler; the result is the same. */
     if (cpu.control & CONTROL_FPCA) {
+        cpu_take_fpu();
         sp -= 8; mem_write32(sp, cpu.vfp_fpscr);
         for (int i = 15; i >= 0; i--) { sp -= 4; mem_write32(sp, cpu.vfp_s[i]); }
         cpu.control &= ~CONTROL_FPCA;
@@ -1352,6 +1356,7 @@ void cpu_exception_return(uint32_t lr_value) {
         if (lr_value & EXC_RETURN_FTYPE) {
             cpu.control &= ~CONTROL_FPCA;
         } else {
+            cpu_take_fpu();
             for (int i = 0; i < 16; i++) { cpu.vfp_s[i] = mem_read32(sp); sp += 4; }
             cpu.vfp_fpscr = mem_read32(sp); sp += 8;
             cpu.control |= CONTROL_FPCA;
@@ -2048,41 +2053,15 @@ void cpu_step_core(int core_id) {
 }
 
 /* Copying the registers of a core into `cpu` and back for every instruction
- * took a third of the time of a busy program. */
+ * took a third of the time of a busy program. The FPU stays with the core that
+ * used it last (cpu_take_fpu). */
 static int live_core = -1;
-static cpu_bind_context_t live_outer;
 
-static void live_load(const cpu_state_dual_t *c) {
-    memcpy(cpu.r, c->r, sizeof(cpu.r));
-    cpu.xpsr = c->xpsr;
-    cpu.vtor = c->vtor;
-    cpu.step_count = c->step_count;
-    cpu.debug_enabled = c->debug_enabled;
-    cpu.debug_asm = c->debug_asm;
-    cpu.current_irq = c->current_irq;
-    cpu.primask = c->primask;
-    cpu.faultmask = c->faultmask;
-    cpu.control = c->control;
-    cpu.it_base = c->it_base;
-    cpu.it_mask = c->it_mask;
-    cpu.it_pos = c->it_pos;
-    cpu.it_len = c->it_len;
-}
-
-static void live_store(cpu_state_dual_t *c) {
-    memcpy(c->r, cpu.r, sizeof(cpu.r));
-    c->xpsr = cpu.xpsr;
-    c->vtor = cpu.vtor;
-    c->step_count = cpu.step_count;
-    c->current_irq = cpu.current_irq;
-    c->primask = cpu.primask;
-    c->faultmask = cpu.faultmask;
-    c->control = cpu.control;
-    c->it_base = cpu.it_base;
-    c->it_mask = cpu.it_mask;
-    c->it_pos = cpu.it_pos;
-    c->it_len = cpu.it_len;
-}
+/* From r to it_len both structures hold the same fields in the same order. */
+#define LIVE_BYTES (offsetof(cpu_state_t, it_len) + 1 - offsetof(cpu_state_t, r))
+_Static_assert(LIVE_BYTES == offsetof(cpu_state_dual_t, it_len) + 1 - offsetof(cpu_state_dual_t, r) &&
+               offsetof(cpu_state_t, control) - offsetof(cpu_state_t, r) ==
+               offsetof(cpu_state_dual_t, control) - offsetof(cpu_state_dual_t, r), "registers of a core");
 
 /* ========================================================================
  * Waiting Loops
@@ -2228,13 +2207,10 @@ static void wait_loop_arrival(int core) {
 void cpu_step_live(int core_id) {
     if (core_id >= NUM_CORES || cores[core_id].is_halted) return;
     if (live_core != core_id) {
-        if (live_core < 0) {
-            cpu_bind_core_context(core_id, &live_outer);
-        } else {
-            live_store(&cores[live_core]);
-            live_load(&cores[core_id]);
-            fp_switch_to(core_id);
-        }
+        if (live_core >= 0) memcpy(cores[live_core].r, cpu.r, LIVE_BYTES);
+        else if (membus_rp2350_mode && rp2350_sram_ptr) mem_set_ram_ptr(rp2350_sram_ptr, 0x20000000, 520 * 1024);
+        else mem_set_ram_ptr(cpu.ram, RAM_BASE, RAM_SIZE);
+        memcpy(cpu.r, cores[core_id].r, LIVE_BYTES);
         live_core = core_id;
     }
     set_active_core(core_id);
@@ -2245,10 +2221,7 @@ void cpu_step_live(int core_id) {
 }
 
 void cpu_leave_live(void) {
-    if (live_core < 0) return;
-    int halted = cores[live_core].is_halted;
-    cpu_unbind_core_context(live_core, &live_outer);
-    cores[live_core].is_halted = halted;
+    if (live_core >= 0) memcpy(cores[live_core].r, cpu.r, LIVE_BYTES);
     live_core = -1;
 }
 

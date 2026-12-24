@@ -420,6 +420,10 @@ void cpu_step_core(int core_id);
 void cpu_step_live(int core_id);
 void cpu_leave_live(void);
 
+/* The FP and coprocessor registers in `cpu` become those of the running core:
+ * before an instruction uses them. */
+void cpu_take_fpu(void);
+
 /* Waiting loops (cpu.c). cpu_effects counts what instructions did besides
  * their registers: stores that changed memory, writes to registers, reads that
  * a register does not answer twice alike, exceptions, events. cpu_outside

@@ -736,6 +736,8 @@ int pio_has_work(void) {
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
         pio_block_t *p = &pio_state[b];
         uint32_t enabled = p->ctrl;
+        if (!enabled && !(p->sm[0].exec_pending | p->sm[1].exec_pending |
+                          p->sm[2].exec_pending | p->sm[3].exec_pending)) continue;
         /* The CYW43 driver leaves its gSPI state machine enabled between
          * transfers (it is stopped only to set up the next one). The gSPI
          * model serves that machine's FIFOs itself (FSTAT, RXF, TXF,
