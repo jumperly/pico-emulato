@@ -213,7 +213,8 @@ typedef struct {
     /* Dual-core extensions */
     int core_id;                    /* 0 or 1 */
     int is_halted;                  /* Execution state */
-    int is_wfi;                     /* Core sleeping (WFI/WFE), skip until interrupt */
+    int is_wfi;                     /* Core sleeping: CORE_SLEEP_*, 0 = running */
+    int event;                      /* Event Register (WFE / SEV) */
     uint32_t exception_sp;          /* Saved SP for exception handling */
     int in_handler_mode;            /* True if currently in ISR */
 
@@ -227,7 +228,14 @@ typedef struct {
 
 } cpu_state_dual_t;
 
+#define CORE_SLEEP_WFI 1            /* until an interrupt */
+#define CORE_SLEEP_WFE 2            /* until an interrupt or an event */
+
 extern cpu_state_dual_t cores[NUM_CORES];
+
+/* WFE and SEV of the active core (ARMv6-M, B1.5.18). */
+void cpu_wait_for_event(void);
+void cpu_send_event(void);
 extern uint32_t shared_ram[SHARED_RAM_SIZE / 4];
 extern uint32_t spinlocks[SPINLOCK_SIZE];
 

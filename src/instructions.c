@@ -1026,7 +1026,7 @@ void instr_wfi(uint16_t instr) {
     /* Mark active core as sleeping — dual_core_step will skip until interrupt */
     int c = get_active_core();
     if (c < NUM_CORES) {
-        cores[c].is_wfi = 1;
+        cores[c].is_wfi = CORE_SLEEP_WFI;
     }
     if (cpu.debug_enabled) {
         printf("[CPU] WFI - Core %d sleeping until interrupt\n", c);
@@ -1035,19 +1035,12 @@ void instr_wfi(uint16_t instr) {
 
 void instr_wfe(uint16_t instr) {
     (void)instr;
-    /* WFE: sleep until event (treated same as WFI for now) */
-    int c = get_active_core();
-    if (c < NUM_CORES) {
-        cores[c].is_wfi = 1;
-    }
+    cpu_wait_for_event();
 }
 
 void instr_sev(uint16_t instr) {
     (void)instr;
-    /* SEV: wake all cores from WFE */
-    for (int i = 0; i < NUM_CORES; i++) {
-        cores[i].is_wfi = 0;
-    }
+    cpu_send_event();
 }
 
 void instr_yield(uint16_t instr) {

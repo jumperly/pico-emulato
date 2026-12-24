@@ -884,6 +884,8 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
     }
     /* DSB/DMB/ISB: upper=0xF3BF, lower=0x8Fxx */
     if ((upper & 0xFFFF) == 0xF3BF && (lower & 0xFF00) == 0x8F00) {
+        /* CLREX (F3BF 8F2F) drops this core's reservation. */
+        if ((lower & 0xF0) == 0x20) arm_excl_clear(get_active_core());
         /* Memory barriers are NOPs in emulator */
         return 1;
     }
@@ -894,6 +896,8 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
         int Rm = lower & 0xF;
         int32_t divisor = (int32_t)cpu.r[Rm];
         if (divisor == 0) cpu.r[Rd] = 0;
+        /* INT32_MIN / -1 overflows to INT32_MIN; the host division would trap. */
+        else if (divisor == -1) cpu.r[Rd] = 0u - cpu.r[Rn];
         else cpu.r[Rd] = (uint32_t)((int32_t)cpu.r[Rn] / divisor);
         return 1;
     }
@@ -1218,20 +1222,18 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
         return 1;
     }
     /* BLX register is 16-bit (handled elsewhere) */
-    /* NOP/IT/YIELD etc. 32-bit hints: upper = 0xF3AF, lower = 0x8000..80xx.
-     * Decode the real WFI/WFE/SEV ( speculate: some toolchains emit the
-     * 32-bit HINT form); anything else stays a NOP. Matches the 16-bit
-     * instr_wfi/wfe/sev semantics in instructions.c. */
+    /* NOP/YIELD etc. 32-bit hints: upper = 0xF3AF, lower = 0x80nn with the
+     * number of the hint in bits 7:0 (WFE 2, WFI 3, SEV 4); anything else stays
+     * a NOP. Same semantics as the 16-bit forms in instructions.c. */
     if ((upper & 0xFFFF) == 0xF3AF && (lower & 0xFF00) == 0x8000) {
         uint8_t hint = lower & 0xFFu;
-        if (hint == 0x30) {          /* WFI */
+        if (hint == 2) {             /* WFE */
+            cpu_wait_for_event();
+        } else if (hint == 3) {      /* WFI */
             int c = get_active_core();
-            if (c < NUM_CORES) cores[c].is_wfi = 1;
-        } else if (hint == 0x20) {   /* WFE (no event latch: sleep) */
-            int c = get_active_core();
-            if (c < NUM_CORES) cores[c].is_wfi = 1;
-        } else if (hint == 0x40) {   /* SEV: wake all cores */
-            for (int i = 0; i < NUM_CORES; i++) cores[i].is_wfi = 0;
+            if (c < NUM_CORES) cores[c].is_wfi = CORE_SLEEP_WFI;
+        } else if (hint == 4) {      /* SEV */
+            cpu_send_event();
         }
         return 1;
     }
@@ -2419,6 +2421,79 @@ static int t32_vsel(uint32_t pc, uint16_t upper, uint16_t lower) {
     return 1;
 }
 
+/* Loads and stores of the "exclusive, acquire / release, table branch" group
+ * (ARMv8-M ARM, C2.3.1), all in the E8 space next to LDRD / STRD:
+ *
+ *   E84n  Rt Rd imm8          STREX   [Rn, #imm8 * 4]   (Rt != 15)
+ *   E84n  1111 Rd A T 000000  TT / TTT / TTA / TTAT
+ *   E85n  Rt 1111 imm8        LDREX   [Rn, #imm8 * 4]
+ *   E8Cn  Rt 1111 op Rd       stores, E8Dn the matching loads, op:
+ *     0000 / 0001  TBB / TBH (loads with Rt = 15)
+ *     01sz         STREXB / H, LDREXB / H
+ *     10sz         STLB / STLH / STL, LDAB / LDAH / LDA
+ *     11sz         STLEXB / STLEXH / STLEX, LDAEXB / LDAEXH / LDAEX
+ *
+ * LLVM uses the word forms with an offset and the STLEX / LDREXB forms for
+ * Rust atomics; before, LDREX [r6, #24] was taken for LDRD and loaded the PC.
+ * Barriers need nothing more: a core's accesses are seen in program order.
+ * Returns 0 for an unallocated or UNPREDICTABLE shape (a HardFault). */
+static int t32_exclusive(uint32_t pc, uint16_t upper, uint16_t lower) {
+    int Rn = upper & 0xF;
+    int Rt = (lower >> 12) & 0xF;
+    int is_load = (upper >> 4) & 1;
+
+    if ((upper & 0xFFE0) == 0xE840) {
+        uint32_t addr = cpu.r[Rn] + (uint32_t)(lower & 0xFF) * 4u;
+        int Rd = (lower >> 8) & 0xF;
+        if (is_load) {
+            if (Rd != 15 || Rt == 15) return 0;
+            uint32_t v = mem_read32(addr);
+            arm_excl_set(get_active_core(), addr);
+            cpu.r[Rt] = v;
+            return 1;
+        }
+        if (Rt == 15) {
+            /* TT: SAU attribution and MPU permission of the address in Rn (0
+             * = Secure and readable, the answer while neither is programmed).
+             * A and T select the Non-secure and the unprivileged view. */
+            if ((lower & 0x3F) != 0 || Rd == 15) return 0;
+            cpu.r[Rd] = tt_answer(cpu.r[Rn], (lower & 0xC0) != 0);
+            return 1;
+        }
+        if (Rd == 15) return 0;
+        int ok = arm_excl_store(get_active_core(), addr);
+        if (ok) mem_write32(addr, cpu.r[Rt]);
+        cpu.r[Rd] = ok ? 0 : 1;
+        return 1;
+    }
+
+    /* E8Cn / E8Dn */
+    int op = (lower >> 4) & 0xF;
+    int sz = op & 3;
+    int Rd = lower & 0xF;
+    if (is_load && Rt == 15 && (lower & 0x0FE0) == 0) {
+        t32_tbb_tbh(pc, upper, lower);
+        return 1;
+    }
+    if ((lower & 0x0F00) != 0x0F00 || op < 4 || op == 6 || sz == 3) return 0;
+    uint32_t addr = cpu.r[Rn];
+    int exclusive = (op & 4) != 0;
+    if (is_load) {
+        uint32_t v = sz == 0 ? mem_read8(addr) : sz == 1 ? mem_read16(addr) : mem_read32(addr);
+        if (exclusive) arm_excl_set(get_active_core(), addr);
+        if (Rt != 15) cpu.r[Rt] = v;
+        return 1;
+    }
+    int ok = !exclusive || arm_excl_store(get_active_core(), addr);
+    if (ok) {
+        if (sz == 0) mem_write8(addr, cpu.r[Rt] & 0xFF);
+        else if (sz == 1) mem_write16(addr, cpu.r[Rt] & 0xFFFF);
+        else mem_write32(addr, cpu.r[Rt]);
+    }
+    if (exclusive && Rd != 15) cpu.r[Rd] = ok ? 0 : 1;
+    return 1;
+}
+
 /* ========================================================================
  * Main 32-bit Thumb-2 dispatcher
  * Called with current pc (address of upper halfword), upper and lower halfwords.
@@ -2468,122 +2543,9 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
             if (t32_vfp(pc, upper, lower)) return 1;
             /* else fall through to TT / exclusives / LDM/STM below */
         }
-        /* ARMv8-M TT (Test Target, TrustZone): upper = 0xE840|Rn,
-         * lower = 0xF2Rd0 (e.g. E842 F200 = tt r2, r2, used by the
-         * RP2350 SDK ROM table trampoline). Reports SAU attribution +
-         * MPU permission for the address in Rn (0 = Secure/readable,
-         * the historical answer when SAU/MPU are unprogrammed). The
-         * TTT/TTE variants (lower 0xF2Rd4/0xF2Rd8, unprivileged /
-         * exclusive views) share this decode. */
-        if ((upper & 0xFFF0) == 0xE840 && (lower & 0xFF0F) == 0xF200) {
-            int tt_alt = ((lower >> 4) & 0xF) != 0;
-            int tt_rn = upper & 0xF;
-            int tt_rd = (lower >> 8) & 0xF;
-            if (tt_rd != 15) cpu.r[tt_rd] = tt_answer(cpu.r[tt_rn], tt_alt);
-            return 1;
-        }
-        /* ARMv8-M load-acquire/store-release exclusive (M33 only; the SDK
-         * uses LDAEXB/STREXB for spinlocks/mutexes). Misdecoding these as
-         * LDRD/STRD or shifted-register DP clobbered PC (Rd=15 phantom)
-         * and hung littleos_pico2 in a ROM walk. Single-core simplification:
-         * LDAEXx = plain load, STREXx = plain store reporting success (0).
-         * upper = 0xE8C0|Rn (STREX) or 0xE8D0|Rn (LDAEX);
-         * lower = Rt:1111:01sz:Rd for STREX, Rt:1111:11sz:1111 for LDAEX
-         * (sz: 00=byte 01=half 10=word). */
-        if (((upper & 0xFFF0) == 0xE8C0 || (upper & 0xFFF0) == 0xE8D0) &&
-            (lower & 0x0F00) == 0x0F00 &&
-            (((upper & 0x0010) != 0) == ((lower & 0x0080) != 0))) {
-            int is_load = (upper & 0x0010) != 0;
-            int sz = (lower >> 4) & 0x3;
-            int Rn = upper & 0xF;
-            int Rt = (lower >> 12) & 0xF;
-            int Rd = lower & 0xF;
-            uint32_t addr = cpu.r[Rn];
-            if (is_load) {
-                uint32_t v = 0;
-                if (sz == 0) v = mem_read8(addr);
-                else if (sz == 1) v = mem_read16(addr);
-                else if (sz == 2) v = mem_read32(addr);
-                if (Rt != 15) cpu.r[Rt] = v;
-                arm_excl_set(get_active_core(), addr);
-            } else {
-                int ok = arm_excl_store(get_active_core(), addr);
-                if (ok) {
-                    if (sz == 0) mem_write8(addr, cpu.r[Rt] & 0xFF);
-                    else if (sz == 1) mem_write16(addr, cpu.r[Rt] & 0xFFFF);
-                    else if (sz == 2) mem_write32(addr, cpu.r[Rt]);
-                }
-                if (Rd != 15) cpu.r[Rd] = ok ? 0 : 1;
-            }
-            return 1;
-        }
-        /* Load-acquire / store-release byte/halfword/word (M33): STLB,
-         * STLH, LDAB, LDAH (and LDAPR word form). Upper = 0xE8C0|Rn
-         * (store) or 0xE8D0|Rn (load); lower = (Rt<<12)|0xF8F (byte),
-         * 0xF9F (half) or 0xFAF (word). Without this, STLB fell into
-         * LDRD/STRD decoding and sprayed PC+4 across RAM as a
-         * double-word store (littleos_pico2 spinlock-array corruption).
-         * Barriers are NOPs; single-core-correct plain accesses. */
-        if (((upper & 0xFFF0) == 0xE8C0 || (upper & 0xFFF0) == 0xE8D0) &&
-            (lower & 0x0F00) == 0x0F00 && (lower & 0x000F) == 0x000F) {
-            int sub = (lower >> 4) & 0xF;
-            if (sub >= 0x8 && sub <= 0xA) {
-                int is_ldab = (upper & 0x0010) != 0;
-                int sz2 = sub - 0x8;
-                int Rn2 = upper & 0xF;
-                int Rt2 = (lower >> 12) & 0xF;
-                uint32_t addr2 = cpu.r[Rn2];
-                if (is_ldab) {
-                    uint32_t v = 0;
-                    if (sz2 == 0) v = mem_read8(addr2);
-                    else if (sz2 == 1) v = mem_read16(addr2);
-                    else v = mem_read32(addr2);
-                    if (Rt2 != 15) cpu.r[Rt2] = v;
-                } else {
-                    if (sz2 == 0) mem_write8(addr2, cpu.r[Rt2] & 0xFF);
-                    else if (sz2 == 1) mem_write16(addr2, cpu.r[Rt2] & 0xFFFF);
-                    else mem_write32(addr2, cpu.r[Rt2]);
-                }
-                return 1;
-            }
-        }
-        /* Table branch TBB/TBH: upper = 0xE8D0|Rn, lower = 0xF00H|Rm
-         * (H=0 TBB, H=1 TBH; E8DF F001 / E8DF F011 verified against as).
-         * This must precede the LDRD/STRD dispatch below: TBB/TBH uppers
-         * have bit6 set, so the old bit6 routing sent every table-branch
-         * to LDRD/STRD (littleos_pico2 switch jumped to 0x002C0149).
-         * Lower top nibble 0xF is unique here (LDRD/STRD never use Rt=15;
-         * LDREX/STREX live at 0xE84x/0xE85x, handled next). */
-        if ((upper & 0xFFF0) == 0xE8D0 && (lower & 0xF000) == 0xF000) {
-            t32_tbb_tbh(pc, upper, lower);
-            return 1;
-        }
-        /* LDREX (word): upper = 0xE850|Rn, lower = (Rt<<12)|0xF00
-         * (E853 2000 = ldrex r2, [r3]). Sets the exclusive reservation;
-         * Rt==15 is UNPREDICTABLE and excluded (that shape belongs to LDMIA). */
-        if ((upper & 0xFFF0) == 0xE850 && (lower & 0xF000) != 0xF000 &&
-            (lower & 0x0FFF) == 0x0F00) {
-            int ldx_rt = (lower >> 12) & 0xF;
-            uint32_t ldx_addr = cpu.r[upper & 0xF];
-            if (ldx_rt != 15) cpu.r[ldx_rt] = mem_read32(ldx_addr);
-            arm_excl_set(get_active_core(), ldx_addr);
-            return 1;
-        }
-        /* STREX (word): upper = 0xE840|Rn, lower = (Rt<<12)|(Rd<<8)
-         * (E846 5400 = strex r4, r5, [r6]). Succeeds only with a live
-         * reservation; otherwise reports failure (Rd=1) without storing.
-         * Guards exclude TT (lower 0xF2xx, also checked first above) and
-         * UNPREDICTABLE Rd==15 shapes. */
-        if ((upper & 0xFFF0) == 0xE840 && (lower & 0xF000) != 0xF000 &&
-            (lower & 0x00FF) == 0x0000 && ((lower >> 8) & 0xF) != 0xF) {
-            int st_rt = (lower >> 12) & 0xF;
-            int st_rd = (lower >> 8) & 0xF;
-            uint32_t st_addr = cpu.r[upper & 0xF];
-            int st_ok = arm_excl_store(get_active_core(), st_addr);
-            if (st_ok) mem_write32(st_addr, cpu.r[st_rt]);
-            if (st_rd != 15) cpu.r[st_rd] = st_ok ? 0 : 1;
-            return 1;
-        }
+        /* TT, table branch, exclusives and load-acquire / store-release. */
+        if ((upper & 0xFFE0) == 0xE840 || (upper & 0xFFE0) == 0xE8C0)
+            return t32_exclusive(pc, upper, lower);
         uint8_t bits_10_9 = (upper >> 9) & 3;
         if (bits_10_9 == 0) {
             /* Load/Store Multiple or Double */

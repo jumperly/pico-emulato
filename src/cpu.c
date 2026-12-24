@@ -1009,8 +1009,27 @@ static inline int it_check_skip(uint32_t pc) {
 static uint32_t exc_callee_saved[2][MAX_EXCEPTION_DEPTH][8];
 static uint32_t exc_callee_vec[2][MAX_EXCEPTION_DEPTH];
 
+/* The Event Register of a core remembers one event: SEV of any core, an
+ * exception entry or an exception return. A WFE that finds it set clears it
+ * and goes on, so an interrupt between the check of a condition and the WFE is
+ * not slept through (the thread executor of Embassy, __wfe loops of pico-sdk). */
+void cpu_wait_for_event(void) {
+    int c = get_active_core();
+    if (c >= NUM_CORES) return;
+    if (cores[c].event) cores[c].event = 0;
+    else cores[c].is_wfi = CORE_SLEEP_WFE;
+}
+
+void cpu_send_event(void) {
+    for (int i = 0; i < NUM_CORES; i++) {
+        if (cores[i].is_wfi == CORE_SLEEP_WFE) cores[i].is_wfi = 0;
+        else cores[i].event = 1;
+    }
+}
+
 void cpu_exception_entry(uint32_t vector_num) {
     int ac = get_active_core();
+    cores[ac].event = 1;
     uint32_t *exception_stack = cores[ac].exception_stack;
     int *p_exception_depth = &cores[ac].exception_depth;
     uint32_t vector_offset = vector_num * 4;
@@ -1187,6 +1206,7 @@ void cpu_exception_entry(uint32_t vector_num) {
 
 void cpu_exception_return(uint32_t lr_value) {
     int ac = get_active_core();
+    cores[ac].event = 1;
     uint32_t *exception_stack = cores[ac].exception_stack;
     int *p_exception_depth = &cores[ac].exception_depth;
     uint32_t return_mode = lr_value & 0x0F;
@@ -2128,6 +2148,7 @@ void cpu_reset_core(int core_id) {
      * desyncs one board's lane forever. (is_wfi was missed here
      * before: a reset during sleep never woke.) */
     c->is_wfi = 0;
+    c->event = 0;
     c->faultmask = 0;
     c->in_handler_mode = 0;
     c->current_irq = 0xFFFFFFFF;
