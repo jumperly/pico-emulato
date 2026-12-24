@@ -473,6 +473,12 @@ TEST(test_arm_excl_monitor) {
     arm_excl_set(0, 0x20001000);
     arm_excl_observe_store(1, 0x20002000);  /* other addr: kept */
     ASSERT_EQ(1, arm_excl_store(0, 0x20001000), "unrelated store keeps reservation");
+    reset_cpu();
+    install_vector_handler(16, FLASH_BASE + 0x260);
+    cpu_exception_entry(16);
+    arm_excl_set(0, 0x20001000);
+    cpu_exception_return(0xFFFFFFF9u);
+    ASSERT_EQ(0, arm_excl_store(0, 0x20001000), "a reservation of a handler ends with it");
     arm_excl_clear(0);
     PASS();
 }
@@ -12947,6 +12953,105 @@ static void process_stack(void) {
 CHIP_TEST(test_process_stack_rp2040, ON_RP2040) { process_stack(); }
 CHIP_TEST(test_process_stack_rp2350, ON_RP2350) { process_stack(); }
 
+/* An interrupt before each instruction of an IT block. The frame keeps the
+ * conditions of that instruction and of those after it (ARMv8-M ARM, EPSR.IT
+ * and ITAdvance), and the flags that come back are those of the program, also
+ * when the handler ends with a conditional return. */
+CHIP_TEST(test_interrupt_in_it_block, ON_RP2350) {
+    static const uint16_t code[] = {
+        0x2B00,         /* cmp r3, #0 */
+        0xBF15,         /* itete ne */
+        0x3001,         /* addne r0, #1 */
+        0x3101,         /* addeq r1, #1 */
+        0xF102, 0x0201, /* addne.w r2, r2, #1 */
+        0x3401,         /* addeq r4, #1 */
+        0xBF00,         /* nop */
+    };
+    static const uint16_t handler[2][4] = {
+        { 0x2000, 0xBF08, 0x4770, 0xE7FE }, /* movs r0, #0; it eq; bxeq lr; b . */
+        { 0x2001, 0xBF18, 0x4770, 0xE7FE }, /* movs r0, #1; it ne; bxne lr; b . */
+    };
+    static const uint32_t state[] = { 0, 0, 0x02001400, 0x04000800, 0x1400, 0x0800, 0 };
+    const uint32_t at = RAM_BASE + 0x400, end = at + 14, irq = RAM_BASE + 0x500, stack = RAM_BASE + 0x3000;
+    for (uint32_t v = 0; v < 8 * 7; v++) {
+        uint32_t before = v / 8, equal = v & 1, chained = v >> 1 & 1, fp = v >> 2 & 1;
+        chip_begin(ON_RP2350);
+        for (uint32_t i = 0; i < 8; i++) mem_write16(at + 2 * i, code[i]);
+        for (uint32_t i = 0; i < 4; i++) mem_write16(irq + 2 * i, handler[equal][i]);
+        mem_write32(RAM_BASE + 4 * 16, irq | 1u);
+        mem_write32(RAM_BASE + 4 * 17, irq | 1u);
+        nvic_enable_irq(0);
+        nvic_enable_irq(1);
+        cpu.vtor = RAM_BASE;
+        cpu.xpsr = 0x01000000;
+        cpu.current_irq = 0xFFFFFFFF;
+        cpu.control = fp ? CONTROL_FPCA : 0;
+        cpu.r[0] = 10; cpu.r[1] = 20; cpu.r[2] = 30; cpu.r[4] = 40;
+        cpu.r[3] = equal ? 0 : 5;
+        cpu.r[13] = stack;
+        cpu.r[15] = at;
+        for (uint32_t i = 0; i < before; i++) cpu_step();
+        nvic_set_pending(0);
+        if (chained) nvic_set_pending(1);
+        cpu_step();
+        ASSERT_EQ(irq, cpu.r[15], "the interrupt comes first");
+        ASSERT_EQ(state[before], mem_read32(cpu.r[13] + 0x1C) & 0x0600FC00u, "EPSR.IT of the frame");
+        for (int i = 0; i < 40 && (cpu.r[15] != end || cpu.current_irq != 0xFFFFFFFF); i++) cpu_step();
+        ASSERT_EQ(end, cpu.r[15], "the end of the program");
+        ASSERT_EQ(stack, cpu.r[13], "SP");
+        ASSERT_EQ(equal ? 0x61000000u : 0x21000000u, cpu.xpsr, "the flags of the comparison");
+        ASSERT_EQ(10 + !equal, cpu.r[0], "addne");
+        ASSERT_EQ(20 + equal, cpu.r[1], "addeq");
+        ASSERT_EQ(30 + !equal, cpu.r[2], "addne.w");
+        ASSERT_EQ(40 + equal, cpu.r[4], "the second addeq");
+    }
+    cpu.control = 0;
+    PASS();
+}
+
+/* A task switch in the middle of an IT block: the conditions belong to the
+ * frame of the task, not to the exception that switches. */
+CHIP_TEST(test_it_block_of_a_task, ON_RP2350) {
+    static const uint16_t block[] = { 0x2B00, 0xBF14, 0x2401, 0x2402, 0xBF00 }; /* cmp r3, #0; ite ne; movne r4, #1; moveq r4, #2 */
+    const uint32_t code = RAM_BASE + 0x400, other_code = RAM_BASE + 0x480;
+    const uint32_t task = RAM_BASE + 0x2000, other = RAM_BASE + 0x1800;
+    for (uint32_t i = 0; i < 5; i++) mem_write16(code + 2 * i, block[i]);
+    mem_write16(other_code, 0x3601); /* adds r6, #1 */
+    mem_write16(other_code + 2, 0xBF00);
+    for (uint32_t i = 0; i < 8; i++) mem_write32(other - 32 + 4 * i, 0);
+    mem_write32(other - 8, other_code);
+    mem_write32(other - 4, 0x41000000);
+    mem_write32(RAM_BASE + 4 * EXC_PENDSV, (RAM_BASE + 0x500) | 1u);
+    cpu.vtor = RAM_BASE;
+    cpu.xpsr = 0x01000000;
+    cpu.current_irq = 0xFFFFFFFF;
+    cpu.sp_other = RAM_BASE + 0x3000;
+    cpu.control = CONTROL_SPSEL;
+    cpu.r[13] = task;
+    cpu.r[15] = code;
+    cpu.r[3] = 5; cpu.r[4] = 0; cpu.r[6] = 0;
+    cpu_step();
+    cpu_step();
+    cpu_exception_entry(EXC_PENDSV);
+    cpu.r[1] = other - 32;
+    instr_msr_32(1, 0x09);
+    cpu_exception_return(0xFFFFFFFDu);
+    cpu_step();
+    ASSERT_EQ(1, cpu.r[6], "the other task is in no block");
+    ASSERT_EQ(other_code + 2, cpu.r[15], "and goes on");
+    cpu_exception_entry(EXC_PENDSV);
+    cpu.r[1] = task - 32;
+    instr_msr_32(1, 0x09);
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(code + 4, cpu.r[15], "back in the block");
+    cpu_step();
+    cpu_step();
+    ASSERT_EQ(1, cpu.r[4], "movne ran, moveq did not");
+    ASSERT_EQ(code + 8, cpu.r[15], "behind the block");
+    cpu.control = 0;
+    PASS();
+}
+
 /* A call through a null function pointer, a return to an even address and
  * loads of one into PC: bit 0 clears EPSR.T, and the next instruction faults
  * (ARMv6-M ARM and ARMv8-M ARM, BXWritePC; UFSR.INVSTATE). */
@@ -13923,6 +14028,8 @@ int main(void) {
     RUN_TEST(test_fpu_follows_its_core);
     RUN_TEST(test_process_stack_rp2040);
     RUN_TEST(test_process_stack_rp2350);
+    RUN_TEST(test_interrupt_in_it_block);
+    RUN_TEST(test_it_block_of_a_task);
     RUN_TEST(test_trng_interrupt);
     RUN_TEST(test_sha256_digest);
     END_CATEGORY("Blocks by the Datasheets");

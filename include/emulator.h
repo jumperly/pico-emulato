@@ -205,9 +205,6 @@ typedef struct {
     uint8_t it_pos;
     uint8_t it_len;
 
-    /* Saved IT state across exception nesting (parallel to exception_stack) */
-    uint32_t it_stack[MAX_EXCEPTION_DEPTH];
-
     /* Exception nesting (per-core) */
     uint32_t exception_stack[MAX_EXCEPTION_DEPTH];
     int exception_depth;
