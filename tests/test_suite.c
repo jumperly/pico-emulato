@@ -7139,6 +7139,9 @@ static uint32_t gspi_swap32(uint32_t v) {
     return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
 }
 
+/* 0 while every machine waits for something outside the PIO */
+static int pio_has_work(void) { return pio_quiet_cycles() != UINT64_MAX; }
+
 static void gspi_run_pico_sdk(void) {
     gspi_begin(5);
     uint32_t tx[260], rx[8];
@@ -7428,6 +7431,290 @@ TEST(test_pio_rest_wakes_on_pins_and_flags) {
     ASSERT_TRUE(cycles >= 100 && cycles < 1000, "rests only after the slow machine had its turns");
     ASSERT_EQ(1, gpio_get_pin(3), "the flag woke the slow machine");
     ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "and is taken");
+    PASS();
+}
+
+/* A machine on its own ticks shows nothing outside. Random programs, 1 to 3
+ * machines of a block at a time, with what a program and the circuit do to them
+ * meanwhile: the same edges, flags and words at the same cycles whether each
+ * cycle runs or the quiet ones pass at once. */
+static uint32_t quiet_seed;
+static uint32_t quiet_random(uint32_t n) {
+    quiet_seed ^= quiet_seed << 13;
+    quiet_seed ^= quiet_seed >> 17;
+    quiet_seed ^= quiet_seed << 5;
+    return quiet_seed % n;
+}
+
+/* Mostly what counting loops are made of, at instruction `at`. */
+static uint16_t quiet_instr(uint32_t at) {
+    static const uint16_t kinds[] = {
+        0x0040, 0x0040, 0x0080, 0x0080, 0x00A0, 0x00A0, /* jmp x--, y--, x!=y */
+        0x0000, 0x0020, 0x0060, 0x00E0, 0x00C0,         /* jmp, !x, !y, !osre, pin */
+        0xA042, 0xA042, 0xA042,                         /* nop */
+        0xE020, 0xE040, 0xA027, 0xA046, 0xA022, 0xA041, /* set x, set y, mov between registers */
+        0xA000, 0x4000, 0x6000, 0x6020, 0x6040,         /* mov, in, out, out x, out y */
+        0xE000, 0xE000, 0xE080,                         /* set pins, set pindirs */
+        0x8000, 0x8080, 0x80A0, 0x2000, 0xC000,         /* push, pull, pull block, wait, irq */
+    };
+    uint16_t instr = kinds[quiet_random(sizeof(kinds) / sizeof(kinds[0]))];
+    uint32_t low = quiet_random(32), any = quiet_random(256);
+    switch (instr >> 13) {
+    case PIO_OP_JMP: instr |= quiet_random(8) ? (at - quiet_random(5)) & 31u : low; break;
+    case PIO_OP_MOV: if (instr == 0xA000) instr |= any; break;
+    case PIO_OP_IN: case PIO_OP_WAIT: instr |= any; break;
+    case PIO_OP_IRQ: instr |= any & 0x7F; break;
+    case PIO_OP_OUT: instr |= instr & 0xE0 ? low : any; break;
+    case PIO_OP_PUSH_PULL: if (instr != 0x80A0) instr |= any & 0x60; break;
+    default: instr |= low; break;
+    }
+    return quiet_random(2) ? instr : (uint16_t)(instr | quiet_random(32) << 8);
+}
+
+#define QUIET_CYCLES 3000u
+typedef struct { uint64_t log, end; uint32_t steps; } quiet_run_t;
+
+static void quiet_log(uint64_t *log, uint64_t value) { *log = (*log ^ value) * 0x100000001B3ull; *log ^= *log >> 29; }
+
+static uint64_t quiet_visible(void) {
+    const pio_block_t *p = &pio_state[0];
+    uint64_t seen = (uint64_t)gpio_state.gpio_oe << 32 | gpio_state.gpio_out;
+    quiet_log(&seen, (uint64_t)p->fdebug << 32 | p->irq);
+    for (int i = 0; i < PIO_NUM_SM; i++) quiet_log(&seen, p->sm[i].tx_fifo.count | p->sm[i].rx_fifo.count << 8);
+    return seen;
+}
+
+static uint32_t quiet_clkdiv(void) {
+    switch (quiet_random(4)) {
+    case 0: return (1u + quiet_random(6)) << 16 | quiet_random(256) << 8;
+    case 1: return quiet_random(400) << 16;
+    default: return 1u << 16;
+    }
+}
+
+/* What the program and the circuit do between two cycles. */
+static void quiet_act(uint64_t *log) {
+    uint32_t sm = quiet_random(3), at = sm * PIO_SM_STRIDE;
+    uint32_t word = quiet_random(3) ? quiet_random(500) : quiet_random(UINT32_MAX);
+    switch (quiet_random(12)) {
+    case 0: gpio_set_input_pin((uint8_t)(8 + quiet_random(4)), (int)(word & 1)); break;
+    case 1: quiet_log(log, pio_read32(0, PIO_RXF0 + 4 * sm)); break;
+    case 2: pio_write32(0, PIO_IRQ, 1u << (word & 7)); break;
+    case 3: pio_write32(0, PIO_IRQ_FORCE, 1u << (word & 7)); break;
+    case 4: mem_write32(SIO_BASE + (membus_rp2350_mode ? 0x28 : 0x1C), 1u << (word & 7)); break;
+    case 5: quiet_log(log, pio_read32(0, PIO_SM0_ADDR + at) << 16 | pio_read32(0, PIO_SM0_INSTR + at)); break;
+    case 6: pio_write32(0, PIO_SM0_INSTR + at, quiet_instr(word & 31)); break;
+    case 7: pio_write32(0, PIO_SM0_CLKDIV + at, quiet_clkdiv()); break;
+    case 8: pio_write32(0, PIO_CTRL, (quiet_random(3) ? 7u : word & 7) | (word >> 3 & 7) << 8); break;
+    default: pio_write32(0, PIO_TXF0 + 4 * sm, word); break;
+    }
+}
+
+static quiet_run_t quiet_run(uint32_t seed, int at_once) {
+    quiet_run_t run = { 0xCBF29CE484222325ull, 0xCBF29CE484222325ull, 0 };
+    pio_block_t *p = &pio_state[0];
+    gpio_init();
+    pio_init();
+    quiet_seed = seed * 2654435761u | 1u;
+    for (uint32_t i = 0; i < PIO_INSTR_MEM_SIZE; i++) pio_write32(0, PIO_INSTR_MEM0 + 4 * i, quiet_instr(i));
+    for (uint32_t i = 0; i < 3; i++) {
+        uint32_t at = i * PIO_SM_STRIDE, bottom = quiet_random(28);
+        uint32_t side = quiet_random(2) ? 0 : 1 + quiet_random(3);
+        pio_write32(0, PIO_SM0_CLKDIV + at, quiet_clkdiv());
+        pio_write32(0, PIO_SM0_EXECCTRL + at, bottom << 7 | (bottom + quiet_random(32 - bottom)) << 12 |
+                    quiet_random(12) << 24 | (side ? quiet_random(4) << 29 : 0));
+        pio_write32(0, PIO_SM0_SHIFTCTRL + at, quiet_random(16) << 16 | quiet_random(1024) << 20 | quiet_random(3) << 30);
+        pio_write32(0, PIO_SM0_PINCTRL + at, quiet_random(8) | quiet_random(8) << 5 | quiet_random(8) << 10 |
+                    quiet_random(12) << 15 | quiet_random(4) << 20 | quiet_random(4) << 26 | side << 29);
+        pio_write32(0, PIO_SM0_INSTR + at, bottom); /* jmp */
+    }
+    pio_forced_step();
+    gpio_state.gpio_oe = 0x0F;
+    pio_write32(0, PIO_CTRL, (2u << quiet_random(3)) - 1u);
+    uint64_t seen = quiet_visible();
+    for (uint32_t cycle = 0, next = 0; cycle < QUIET_CYCLES;) {
+        if (cycle == next) {
+            quiet_act(&run.log);
+            seen = quiet_visible();
+            next = cycle + 1 + quiet_random(quiet_random(2) ? 40 : 700);
+            if (next > QUIET_CYCLES) next = QUIET_CYCLES;
+        }
+        uint64_t quiet = at_once ? pio_quiet_cycles() : 0;
+        if (quiet) {
+            if (quiet > next - cycle) quiet = next - cycle;
+            if (cycle & 1) quiet = quiet / 2 + 1; /* in two pieces */
+            pio_rest(quiet);
+            cycle += (uint32_t)quiet;
+        } else {
+            pio_step();
+            run.steps++;
+            cycle++;
+        }
+        uint64_t now = quiet_visible();
+        if (now == seen) continue;
+        seen = now;
+        quiet_log(&run.log, cycle);
+        quiet_log(&run.log, now);
+    }
+    for (uint32_t i = 0; i < 3; i++) {
+        quiet_log(&run.end, pio_read32(0, PIO_SM0_ADDR + i * PIO_SM_STRIDE));
+        const pio_sm_t *s = &p->sm[i];
+        quiet_log(&run.end, (uint64_t)s->x << 32 | s->y);
+        quiet_log(&run.end, (uint64_t)s->isr << 32 | s->osr);
+        quiet_log(&run.end, (uint64_t)s->clk_frac_acc << 32 | (uint32_t)s->pc << 16 | (uint32_t)s->stalled << 8 | s->delay_count);
+        quiet_log(&run.end, (uint32_t)s->isr_count << 8 | s->osr_count);
+    }
+    return run;
+}
+
+static void pio_quiet_time(void) {
+    uint32_t all = 0, once = 0, moved = 0;
+    for (uint32_t seed = 1; seed <= 2000; seed++) {
+        quiet_run_t one = quiet_run(seed, 0), quiet = quiet_run(seed, 1);
+        if (one.log != quiet.log || one.end != quiet.end) printf("random program %u\n", seed);
+        ASSERT_TRUE(one.log == quiet.log, "the same edges, flags and words at the same cycles");
+        ASSERT_TRUE(one.end == quiet.end, "the same machines at the end");
+        all += one.steps;
+        once += quiet.steps;
+        moved += one.log != 0xCBF29CE484222325ull;
+    }
+    ASSERT_TRUE(moved > 1500, "the programs do something");
+    ASSERT_TRUE(once * 2 < all, "at least half of the cycles pass at once");
+    PASS();
+}
+/* Counting loops of each shape end at the same cycle, whatever the counts. */
+static uint32_t quiet_loop(const uint16_t *loop, uint32_t n, uint32_t x, uint32_t y, int at_once, uint32_t *steps) {
+    /* 0: pull block; mov x, osr; pull block; mov y, osr; 4: the loop; irq 0 */
+    uint16_t program[12] = { 0x80A0, 0xA027, 0x80A0, 0xA047 };
+    for (uint32_t i = 0; i < n; i++) program[4 + i] = loop[i];
+    program[4 + n] = 0xC000;
+    rest_begin(program, n + 5, 1u << 16, 0, 0);
+    pio_write32(0, PIO_TXF0, x);
+    pio_write32(0, PIO_TXF0, y);
+    uint32_t cycle = 0;
+    while (cycle < 3000 && !pio_state[0].irq) {
+        uint64_t quiet = at_once ? pio_quiet_cycles() : 0;
+        if (quiet > 3000 - cycle) quiet = 3000 - cycle;
+        if (quiet) pio_rest(quiet);
+        else { pio_step(); ++*steps; }
+        cycle += quiet ? (uint32_t)quiet : 1;
+    }
+    return cycle;
+}
+
+TEST(test_pio_counting_loops) {
+    static const struct { uint16_t code[4]; uint32_t n; const char *name; } loops[] = {
+        { { 0x0044 }, 1, "jmp x--" },
+        { { 0x0084 }, 1, "jmp y--" },
+        { { 0x0045, 0x0027, 0x0004 }, 3, "x--, then !x" },
+        { { 0x0026, 0x0044 }, 2, "!x, then x--" },
+        { { 0x00A6, 0x0007, 0x0044 }, 3, "x!=y, then x--" },
+        { { 0x0045, 0x00A4 }, 2, "x--, then x!=y" },
+        { { 0x0085, 0x00A4 }, 2, "y--, then x!=y" },
+        { { 0xE047, 0x0085, 0x0044 }, 3, "a loop in a loop" },
+        { { 0xA342, 0x0244 }, 2, "with delays" },
+        { { 0xA042, 0x0045, 0x0084 }, 3, "x-- and y--" },
+    };
+    static const uint32_t counts[] = { 0, 1, 2, 3, 4, 99, 100, 101, 700, 0xFFFFFFFFu };
+    uint32_t stepped = 0, quiet = 0;
+    for (uint32_t i = 0; i < sizeof(loops) / sizeof(loops[0]); i++)
+        for (uint32_t x = 0; x < 10; x++)
+            for (uint32_t y = 0; y < 10; y++) {
+                uint32_t all = quiet_loop(loops[i].code, loops[i].n, counts[x], counts[y], 0, &stepped);
+                uint32_t once = quiet_loop(loops[i].code, loops[i].n, counts[x], counts[y], 1, &quiet);
+                if (all != once) printf("%s from %u, %u: %u, at once %u\n", loops[i].name, counts[x], counts[y], all, once);
+                ASSERT_TRUE(all == once, "the loop ends at the same cycle");
+            }
+    ASSERT_TRUE(quiet * 20 < stepped, "without a step for each cycle");
+    PASS();
+}
+
+TEST(test_pio_quiet_time_rp2040) { reset_cpu(); pio_quiet_time(); }
+TEST(test_pio_quiet_time_rp2350) {
+    reset_cpu();
+    membus_rp2350_mode = 1;
+    pio_quiet_time();
+    membus_rp2350_mode = 0;
+    pio_init();
+}
+
+/* pwm.pio of pico-examples, which the Servo library of Arduino-Pico uses, at
+ * the full system clock: pulses of 1.5 ms every 20 ms at 150 MHz. */
+TEST(test_pio_servo_pulse_at_once) {
+    static const uint16_t program[7] = {
+        0x9080, /* 0: pull noblock  side 0 */
+        0xA027, /* 1: mov x, osr */
+        0xA046, /* 2: mov y, isr */
+        0x00A5, /* 3: jmp x!=y, 5 */
+        0x1806, /* 4: jmp 6         side 1 */
+        0xA042, /* 5: nop */
+        0x0083, /* 6: jmp y--, 3 */
+    };
+    rest_begin(program, 7, 1u << 16, 0, (2u << 29) | (2u << 10));
+    pio_write32(0, PIO_CTRL, 0);
+    pio_write32(0, PIO_SM0_EXECCTRL, (6u << 12) | (1u << 30));
+    pio_write32(0, PIO_TXF0, 999998);
+    pio_write32(0, PIO_SM0_INSTR, 0x80A0); /* pull */
+    pio_forced_step();
+    pio_write32(0, PIO_SM0_INSTR, 0x60C0); /* out isr, 32 */
+    pio_forced_step();
+    gpio_state.gpio_oe |= 1u << 2;
+    pio_write32(0, PIO_TXF0, 75000);
+    pio_write32(0, PIO_CTRL, 1);
+    uint64_t cycle = 0, rise = 0, fall = 0, period = 0;
+    int level = 0, steps = 0;
+    while (steps < 200 && !period) {
+        uint64_t quiet = pio_quiet_cycles();
+        if (quiet) pio_rest(quiet);
+        else { pio_step(); steps++; }
+        cycle += quiet ? quiet : 1;
+        int now = gpio_get_pin(2);
+        if (now && !level) { if (rise) period = cycle - rise; rise = cycle; }
+        if (!now && level) fall = cycle - rise;
+        level = now;
+    }
+    /* 3 cycles a round, 3 instructions before the first one */
+    ASSERT_EQ(3u * 75000u + 2u, (uint32_t)fall, "the pulse");
+    ASSERT_EQ(3u * 999999u + 3u, (uint32_t)period, "the period");
+    ASSERT_TRUE(steps < 40, "without a step for each cycle");
+    PASS();
+}
+
+/* Conversions end at the same cycles whether the time before them passes cycle
+ * by cycle or at once. */
+TEST(test_adc_quiet_time) {
+    static const struct { uint32_t mhz, div; } runs[] = {
+        { 125, 0 }, { 150, 0 }, { 133, 96u << 8 }, { 200, (479u << 8) | 128u }, { 125, 65535u << 8 },
+    };
+    reset_cpu();
+    for (unsigned i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        uint32_t at[2][8];
+        for (int once = 0; once < 2; once++) {
+            adc_init();
+            adc_set_timed(1);
+            mem_write32(ADC_FCS, ADC_FCS_EN);
+            mem_write32(ADC_DIV, runs[i].div);
+            mem_write32(ADC_CS, ADC_CS_EN | ADC_CS_START_MANY);
+            uint32_t cycle = 0, done = 0;
+            while (done < 8 && cycle < 2000000) {
+                uint64_t quiet = once ? adc_quiet_cycles(runs[i].mhz) : 0;
+                if (quiet) adc_rest(quiet);
+                else adc_tick(runs[i].mhz);
+                cycle += quiet ? (uint32_t)quiet : 1;
+                if (!adc_state.fifo_count) continue;
+                at[once][done++] = cycle;
+                (void)mem_read32(ADC_FIFO_REG);
+            }
+            ASSERT_EQ(8, done, "conversions");
+        }
+        ASSERT_TRUE(!memcmp(at[0], at[1], sizeof(at[0])), "at the same cycles");
+        uint32_t clocks = runs[i].div ? (runs[i].div >> 8) + 1u : 96u;
+        uint32_t span = at[0][7] - at[0][0], due = 7u * (clocks < 96u ? 96u : clocks) * runs[i].mhz / 48u;
+        ASSERT_TRUE(span + 8 >= due && span <= due + 8 + 7u * runs[i].mhz / 48u, "at the sample rate");
+    }
+    adc_set_timed(0);
+    adc_init();
+    ASSERT_TRUE(adc_quiet_cycles(125) == UINT64_MAX, "nothing to come");
     PASS();
 }
 
@@ -11968,6 +12255,7 @@ static void dma_by_pulses(void) {
     mem_write32(slice3 + PWM_CH_CSR, 0);
     dma_words(0, DMA_FROM, DMA_TO, 100, 0, by_chip(24, 32) + 3);
     dma_pwm_wraps(3, 80);
+    dma_pace(0);
     for (int i = 0; i < 100; i++) dma_tick();
     ASSERT_EQ(100 - 63, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT), "63 requests at most are kept");
     PASS();
@@ -13381,6 +13669,11 @@ int main(void) {
     RUN_TEST(test_cyw43_gspi_embassy_dma);
     RUN_TEST(test_pio_rest_keeps_the_clock_phase);
     RUN_TEST(test_pio_rest_wakes_on_pins_and_flags);
+    RUN_TEST(test_pio_counting_loops);
+    RUN_TEST(test_pio_quiet_time_rp2040);
+    RUN_TEST(test_pio_quiet_time_rp2350);
+    RUN_TEST(test_pio_servo_pulse_at_once);
+    RUN_TEST(test_adc_quiet_time);
     RUN_TEST(test_dma_waits_for_its_request);
     RUN_TEST(test_dma_serial_requests_rp2040);
     RUN_TEST(test_dma_serial_requests_rp2350);

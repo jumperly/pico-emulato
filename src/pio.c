@@ -218,8 +218,20 @@ static uint32_t read_pins(uint8_t base, uint8_t count) {
     return val;
 }
 
+/* Whether the output latches (with `dirs` the output enables) of these pins
+ * have these values already. */
+static int pins_hold(uint8_t base, uint8_t count, uint32_t val, int dirs) {
+    uint32_t npins = membus_rp2350_mode ? NUM_GPIO_PINS : NUM_GPIO_PINS_RP2040;
+    uint64_t latch = dirs ? gpio_state.gpio_oe | (uint64_t)gpio_state.gpio_oe_hi << 32
+                          : gpio_state.gpio_out | (uint64_t)gpio_state.gpio_out_hi << 32;
+    for (int i = 0; i < count && i < 32; i++)
+        if (((latch >> ((base + i) % npins)) ^ (val >> i)) & 1) return 0;
+    return 1;
+}
+
 static void write_pins(uint8_t base, uint8_t count, uint32_t val) {
     uint32_t npins = membus_rp2350_mode ? NUM_GPIO_PINS : NUM_GPIO_PINS_RP2040;
+    if (!pins_hold(base, count, val, 0)) pio_touch();
     for (int i = 0; i < count && i < 32; i++) {
         uint8_t pin = (uint8_t)((base + i) % npins);
         gpio_set_pin(pin, (val >> i) & 1);
@@ -228,6 +240,7 @@ static void write_pins(uint8_t base, uint8_t count, uint32_t val) {
 
 static void write_pindirs(uint8_t base, uint8_t count, uint32_t val) {
     uint32_t npins = membus_rp2350_mode ? NUM_GPIO_PINS : NUM_GPIO_PINS_RP2040;
+    if (!pins_hold(base, count, val, 1)) pio_touch();
     for (int i = 0; i < count && i < 32; i++) {
         uint8_t pin = (uint8_t)((base + i) % npins);
         gpio_set_direction(pin, (val >> i) & 1);
@@ -249,49 +262,42 @@ static void sm_advance_pc(pio_sm_t *s) {
  * PIO Instruction Execution
  * ======================================================================== */
 
-void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
-    pio_block_t *p = &pio_state[pio_num];
-    pio_sm_t *s = &p->sm[sm_num];
+/* The delay / side-set field of an instruction (bits [12:8]). Layout per
+ * RP2040 datasheet: optional side-set (EXECCTRL.SIDE_EN): [4]=enable,
+ * data=[3:4-N], delay=[3-N:0]; otherwise data=[4:5-N], delay=[4-N:0]. N clamps
+ * to 5. Side-set writes `count` pins (or pindirs with SIDE_PINDIR) every
+ * instruction that carries it; delay burns that many extra cycles afterwards. */
+typedef struct { uint8_t delay, count, data; } sm_side_t;
 
+static sm_side_t sm_side(const pio_sm_t *s, uint16_t instr) {
+    int ss_count = (s->pinctrl >> 29) & 0x07;
+    if (ss_count > 5) ss_count = 5;
+    uint8_t ds = (instr >> 8) & 0x1F;
+    sm_side_t side = { ds, 0, 0 };
+    if (ss_count > 0) {
+        side.delay = ds & ((1u << (5 - ss_count)) - 1);
+        if (!((s->execctrl >> 30) & 1)) {
+            side.count = (uint8_t)ss_count;
+            side.data = (ds >> (5 - ss_count)) & ((1u << ss_count) - 1);
+        } else if (ds & 0x10) {
+            int n = ss_count - 1; /* SDK count includes optional enable bit */
+            side.count = (uint8_t)n;
+            side.data = (ds >> (4 - n)) & ((1u << n) - 1);
+            side.delay = ds & ((1u << (4 - n)) - 1);
+        }
+    }
+    return side;
+}
+
+static uint8_t sm_side_base(const pio_sm_t *s) { return (s->pinctrl >> 10) & 0x1F; }
+static int sm_side_dirs(const pio_sm_t *s) { return (s->execctrl >> 29) & 1; }
+
+/* What `instr` does besides its side-set, to the state machine `s`: number
+ * `sm_num` of the block, or a copy of it (sm_ahead). */
+static void sm_operate(int pio_num, int sm_num, pio_sm_t *s, uint16_t instr) {
+    pio_block_t *p = &pio_state[pio_num];
     uint8_t opcode = (instr >> 13) & 0x07;
     uint8_t arg = instr & 0xFF;  /* Lower 8 bits */
-
-    /* Delay / side-set field (bits [12:8]). Layout per RP2040 datasheet:
-     * optional side-set (EXECCTRL.SIDE_EN): [4]=enable, data=[3:4-N],
-     * delay=[3-N:0]; otherwise data=[4:5-N], delay=[4-N:0]. N clamps to 5.
-     * Side-set writes pins (or pindirs with SIDE_PINDIR) every instruction
-     * that carries it; delay burns that many extra cycles afterwards. */
-    {
-        int ss_count = (s->pinctrl >> 29) & 0x07;
-        if (ss_count > 5) ss_count = 5;
-        int side_en = (s->execctrl >> 30) & 1;
-        int side_pindir = (s->execctrl >> 29) & 1;
-        uint8_t ds = (instr >> 8) & 0x1F;
-        uint8_t delay = ds;
-        if (ss_count > 0) {
-            if (side_en) {
-                if (ds & 0x10) {
-                    int n = ss_count - 1; /* SDK count includes optional enable bit */
-                    uint8_t data = (ds >> (4 - n)) & (n == 4 ? 0xF : ((1u << n) - 1));
-                    uint8_t base = (s->pinctrl >> 10) & 0x1F;
-                    if (side_pindir) write_pindirs(base, n, data);
-                    else write_pins(base, n, data);
-                    delay = ds & ((4 - n) > 0 ? ((1u << (4 - n)) - 1) : 0);
-                } else {
-                    delay = ds & ((1u << (5 - ss_count)) - 1);
-                }
-            } else {
-                uint8_t data = (ds >> (5 - ss_count)) & ((1u << ss_count) - 1);
-                uint8_t base = (s->pinctrl >> 10) & 0x1F;
-                if (side_pindir) write_pindirs(base, ss_count, data);
-                else write_pins(base, ss_count, data);
-                delay = ds & ((1u << (5 - ss_count)) - 1);
-            }
-        }
-        s->delay_count = delay;
-    }
-
-    s->stalled = 0;
 
     switch (opcode) {
 
@@ -624,6 +630,16 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
     sm_advance_pc(s);
 }
 
+void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
+    pio_sm_t *s = &pio_state[pio_num].sm[sm_num];
+    sm_side_t side = sm_side(s, instr);
+    if (sm_side_dirs(s)) write_pindirs(sm_side_base(s), side.count, side.data);
+    else write_pins(sm_side_base(s), side.count, side.data);
+    s->delay_count = side.delay;
+    s->stalled = 0;
+    sm_operate(pio_num, sm_num, s, instr);
+}
+
 /* ========================================================================
  * PIO Step: execute one cycle for all enabled SMs
  * ======================================================================== */
@@ -631,6 +647,7 @@ void pio_sm_exec(int pio_num, int sm_num, uint16_t instr) {
 static void sm_forced_step(int b, int sm) {
     pio_sm_t *s = &pio_state[b].sm[sm];
     uint8_t pc = s->pc;
+    s->quiet_epoch = 0;
     pio_sm_exec(b, sm, s->instr & 0xFFFF);
     s->exec_pending = s->stalled;
     unsigned opcode = s->instr >> 13, dest = (s->instr >> 5) & 7;
@@ -638,16 +655,22 @@ static void sm_forced_step(int b, int sm) {
 }
 
 /* ========================================================================
- * Rest: state machines that only wait
+ * Rest: time without pio_step
  *
  * A state machine held at its instruction (an empty or a full FIFO, a "wait"
  * whose condition is not met) repeats it on every tick of its clock with the
  * same result, until something outside it changes: a register of the block, a
  * FIFO, an IRQ flag, an output or an input pin. `pio_epoch` counts these
  * changes except the input pins, which are read when asked. A machine whose
- * last repeat changed nothing has "settled", and with every machine settled
- * the run loop passes the time of a sleeping guest without pio_step. The
- * clock dividers run on: `pio_rest` counts the cycles they have to catch up.
+ * last repeat changed nothing has "settled".
+ *
+ * A running machine has ticks that nobody but itself notices as well: delay
+ * cycles, "jmp x--" to itself, the count of a PWM program. sm_ahead finds them
+ * before they come (`quiet` ticks), the rounds of a count at once.
+ *
+ * The run loop passes the time that is quiet for every machine
+ * (pio_quiet_cycles) without pio_step: `pio_rest` counts the cycles the
+ * machines and their clock dividers have to catch up.
  * ======================================================================== */
 
 static uint32_t pio_epoch = 1;
@@ -666,15 +689,100 @@ static uint32_t sm_clock_divisor(const pio_sm_t *s) {
     return ((clk_int ? clk_int : 65536u) << 8) | ((s->clkdiv >> 8) & 0xFF);
 }
 
-/* Before anything reads the dividers or changes what they depend on. */
+/* The state machine the CYW43 model took over as the gSPI bus of the chip. */
+static int pio_is_gspi(int pio_num, int sm) {
+    return cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm;
+}
+
+/* 1 when `instr`, with the machine as it stands, changes nothing but the
+ * registers of the machine and looks at nothing outside it. */
+static int sm_is_private(pio_sm_t *s, uint16_t instr) {
+    sm_side_t side = sm_side(s, instr);
+    if (!pins_hold(sm_side_base(s), side.count, side.data, sm_side_dirs(s))) return 0;
+    unsigned dest = (instr >> 5) & 7, source = instr & 7, bits = instr & 0x1F ? instr & 0x1F : 32;
+    switch (instr >> 13) {
+    case PIO_OP_JMP:
+        return dest != 6; /* PIN */
+    case PIO_OP_IN:
+        return dest != 0 && !(sm_autopush(s) && s->isr_count + bits >= sm_push_thresh(s));
+    case PIO_OP_OUT:
+        return dest != 0 && dest != 4 && dest != 7 && !(sm_autopull(s) && s->osr_count >= sm_pull_thresh(s));
+    case PIO_OP_MOV:
+        return dest != 0 && dest != 3 && dest != 4 && source != 0 && source != 5;
+    case PIO_OP_SET:
+        return dest == 1 || dest == 2;
+    default:
+        return 0;
+    }
+}
+
+/* Takes `s`, state machine `sm` of block `b` or a copy of it, through up to
+ * `most` ticks in which it is on its own, and returns their number: when it is
+ * less, the next tick is for pio_step (or worth another look). `known` ticks
+ * have been looked at before.
+ *
+ * A loop of jumps and "nop"s that comes back to the same jump back with x or y
+ * one less takes the same way again until the count meets 0, or the other
+ * register if the loop compares them; one that comes back with both unchanged
+ * never ends. */
+static uint32_t sm_ahead(int b, int sm, pio_sm_t *s, uint32_t most, int known) {
+    int look = 64, compares = 0, loop = -1; /* the round began with this jump */
+    uint32_t t = 0, x = 0, y = 0, began = 0;
+    while (t < most) {
+        if (s->delay_count) {
+            uint32_t n = most - t < s->delay_count ? most - t : s->delay_count;
+            s->delay_count = (uint8_t)(s->delay_count - n);
+            t += n;
+            continue;
+        }
+        int pc = s->pc;
+        uint16_t instr = pio_state[b].instr_mem[pc] & 0xFFFF;
+        if (!known && (!look-- || !sm_is_private(s, instr))) break;
+        s->delay_count = sm_side(s, instr).delay;
+        sm_operate(b, sm, s, instr);
+        t++;
+        if ((instr >> 13) != PIO_OP_JMP) {
+            if ((instr & 0xE0FFu) != 0xA042u) loop = -1; /* not "nop" */
+            continue;
+        }
+        if (((instr >> 5) & 7) == 5) compares = 1; /* X!=Y */
+        if (s->pc > pc) continue;
+        int jump = pc << 5 | s->pc;
+        if (loop == jump) {
+            uint32_t left = (most - t) / (t - began);
+            int by_x = x == s->x + 1u && y == s->y, by_y = y == s->y + 1u && x == s->x;
+            if (by_x || by_y) {
+                uint32_t *count = by_x ? &s->x : &s->y, other = by_x ? y : x, was = *count + 1u;
+                uint32_t stop = compares && other <= was ? other : 0;
+                if (!was || *count <= stop) left = 0;
+                else if (*count - stop - 1u < left) left = *count - stop - 1u;
+                *count -= left;
+            } else if (x != s->x || y != s->y) left = 0;
+            t += left * (t - began);
+        }
+        loop = jump;
+        compares = 0;
+        x = s->x;
+        y = s->y;
+        began = t;
+    }
+    return t;
+}
+
+/* Before anything reads the machines or changes what they depend on. */
 static void pio_catch_up(void) {
     if (!pio_rest_cycles) return;
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b)
         for (int sm = 0; sm < PIO_NUM_SM; ++sm) {
             pio_sm_t *s = &pio_state[b].sm[sm];
-            uint32_t divisor = sm_clock_divisor(s);
-            if ((pio_state[b].ctrl & (1u << sm)) && divisor != 256u)
-                s->clk_frac_acc = (uint32_t)((s->clk_frac_acc + pio_rest_cycles * 256u) % divisor);
+            if (!(pio_state[b].ctrl & (1u << sm))) continue;
+            int64_t divisor = sm_clock_divisor(s);
+            int64_t ticks = s->clk_frac_acc + (int64_t)pio_rest_cycles * 256;
+            ticks = ticks > 0 ? ticks / divisor : 0;
+            s->clk_frac_acc = (int32_t)(s->clk_frac_acc + (int64_t)pio_rest_cycles * 256 - ticks * divisor);
+            if (!ticks || s->stalled || pio_is_gspi(b, sm)) continue;
+            sm_ahead(b, sm, s, (uint32_t)ticks, 1);
+            s->quiet -= (uint32_t)ticks;
         }
     pio_rest_cycles = 0;
 }
@@ -687,11 +795,6 @@ static int sm_is_waiting(int b, int sm) {
     if ((instr >> 13) == PIO_OP_WAIT && !(instr & 0x40))
         return gpio_get_pin(sm_wait_pin(s, instr & 0xFF)) != ((instr >> 7) & 1);
     return 1;
-}
-
-/* The state machine the CYW43 model took over as the gSPI bus of the chip. */
-static int pio_is_gspi(int pio_num, int sm) {
-    return cyw43.enabled && pio_num == cyw43.pio_num && sm == cyw43.pio_sm;
 }
 
 /* The gSPI model serves the FIFOs of its state machine word by word, so the
@@ -732,12 +835,32 @@ static int pio_gspi_is_parked(int pio_num, int sm) {
     }
 }
 
-int pio_has_work(void) {
+/* The cycles from now that state machine `sm` of block `b` leaves to others. */
+static uint64_t sm_quiet_cycles(int b, int sm) {
+    pio_sm_t *s = &pio_state[b].sm[sm];
+    if (pio_is_gspi(b, sm)) return 0;
+    if (s->quiet_epoch != pio_epoch) {
+        pio_catch_up();
+        s->quiet = 0;
+        if (!s->stalled) {
+            pio_sm_t next = *s;
+            s->quiet = sm_ahead(b, sm, &next, 1u << 30, 0);
+        }
+        s->quiet_epoch = pio_epoch;
+    }
+    /* The tick after the quiet ones is due in the next cycle but `cycles`. */
+    int64_t cycles = ((int64_t)(s->quiet + 1u) * sm_clock_divisor(s) - s->clk_frac_acc + 255) / 256 - 1;
+    return (uint64_t)cycles - pio_rest_cycles;
+}
+
+uint64_t pio_quiet_cycles(void) {
+    uint64_t least = UINT64_MAX;
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
         pio_block_t *p = &pio_state[b];
         uint32_t enabled = p->ctrl;
-        if (!enabled && !(p->sm[0].exec_pending | p->sm[1].exec_pending |
-                          p->sm[2].exec_pending | p->sm[3].exec_pending)) continue;
+        if (p->sm[0].exec_pending | p->sm[1].exec_pending | p->sm[2].exec_pending | p->sm[3].exec_pending)
+            return 0;
+        if (!enabled) continue;
         /* The CYW43 driver leaves its gSPI state machine enabled between
          * transfers (it is stopped only to set up the next one). The gSPI
          * model serves that machine's FIFOs itself (FSTAT, RXF, TXF,
@@ -747,17 +870,19 @@ int pio_has_work(void) {
         if (cyw43.pio_sm >= 0 && pio_is_gspi(b, cyw43.pio_sm) &&
             pio_gspi_is_parked(b, cyw43.pio_sm))
             enabled &= ~(1u << cyw43.pio_sm);
-        for (int sm = 0; sm < PIO_NUM_SM; ++sm) {
-            if (p->sm[sm].exec_pending) return 1;
-            if ((enabled & (1u << sm)) && !sm_is_waiting(b, sm)) return 1;
-        }
         /* An interrupt line is a level: while an enabled source holds it up,
          * pio_step signals it again after the handler. */
         if (enabled && (((p->irq0_inte | p->irq1_inte) & pio_compute_intr(p)) ||
                         p->irq0_intf || p->irq1_intf))
-            return 1;
+            return 0;
+        for (int sm = 0; sm < PIO_NUM_SM; ++sm) {
+            if (!(enabled & (1u << sm)) || sm_is_waiting(b, sm)) continue;
+            uint64_t cycles = sm_quiet_cycles(b, sm);
+            if (cycles < least) least = cycles;
+            if (!least) return 0;
+        }
     }
-    return 0;
+    return least;
 }
 
 void pio_forced_step(void) {
@@ -781,16 +906,12 @@ void pio_step(void) {
             if (!(p->ctrl & (1u << sm))) continue;  /* SM not enabled */
 
             /* Clock division: CLKDIV register is INT[31:16].FRAC[15:8] */
-            uint32_t divisor_fp = sm_clock_divisor(s);
-
-            /* INT=1,FRAC=0 means every cycle */
-            if (divisor_fp != 256u) {
-                s->clk_frac_acc += 256;  /* Add 1.0 in 16.8 fixed-point */
-                if (s->clk_frac_acc < divisor_fp) {
-                    continue;  /* Not time to execute yet */
-                }
-                s->clk_frac_acc -= divisor_fp;
-            }
+            int32_t divisor_fp = (int32_t)sm_clock_divisor(s);
+            s->clk_frac_acc += 256;  /* Add 1.0 in 16.8 fixed-point */
+            if (s->clk_frac_acc < divisor_fp) continue;  /* Not time to execute yet */
+            s->clk_frac_acc -= divisor_fp;
+            if (s->quiet) s->quiet--;
+            else s->quiet_epoch = 0;
 
             /* Skip if stalled */
             if (s->stalled) {
@@ -814,7 +935,6 @@ void pio_step(void) {
 
             /* Fetch and execute from instruction memory */
             uint16_t instr = p->instr_mem[s->pc] & 0xFFFF;
-            s->addr = s->pc;  /* Update addr register (visible to CPU) */
             pio_sm_exec(b, sm, instr);
         }
         /* Check IRQs after stepping all SMs in this block */
@@ -867,6 +987,7 @@ uint32_t pio_read32(int pio_num, uint32_t offset) {
     int mapped = pio_reg_offset(offset);
     if (mapped < 0) return 0;
     offset = (uint32_t)mapped;
+    pio_catch_up();
 
     switch (offset) {
     case PIO_CTRL:
@@ -1184,7 +1305,14 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
         pio_sm_t *s = &p->sm[sm];
 
         switch (reg) {
-        case 0x00: s->clkdiv = val; break;
+        case 0x00: {
+            /* The divider counts down from its value and takes the next one at
+             * the end of the period (RP2350 datasheet 11.5.5, figure 55). */
+            int32_t old = (int32_t)sm_clock_divisor(s), left = old - s->clk_frac_acc;
+            s->clkdiv = val;
+            s->clk_frac_acc = old == 256 && left <= 256 ? 0 : (int32_t)sm_clock_divisor(s) - left;
+            break;
+        }
         case 0x04: s->execctrl = val; break;
         case 0x08:
             if ((s->shiftctrl ^ val) & 0xc0000000u) {
@@ -1291,6 +1419,7 @@ int picoemu_pio_state(int block, int sm, uint32_t *pc, uint32_t *txlevel,
                       uint32_t *rxlevel, int *stalled) {
     pio_sm_t *s = pio_tap_sm(block, sm);
     if (!s) return -1;
+    pio_catch_up();
     if (pc) *pc = s->pc;
     if (txlevel) *txlevel = s->tx_fifo.count;
     if (rxlevel) *rxlevel = s->rx_fifo.count;

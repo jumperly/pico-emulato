@@ -795,6 +795,32 @@ static int picoemu_gdb_service_stopped(void) {
     return 2;
 }
 
+/* PIO, ADC and DMA through `cycles` system cycles from `began` on. Those in
+ * which none of them does anything that shows outside it pass at once. */
+static void host_peripherals(uint64_t began, uint64_t cycles) {
+    for (uint64_t c = 0; c < cycles;) {
+        uint64_t quiet = dma_has_work() ? 0 : pio_quiet_cycles();
+        if (quiet) {
+            uint64_t conversion = adc_quiet_cycles(timing_config.cycles_per_us);
+            if (conversion < quiet) quiet = conversion;
+            if (cycles - c < quiet) quiet = cycles - c;
+        }
+        if (quiet) {
+            pio_rest(quiet);
+            adc_rest(quiet);
+            c += quiet;
+            continue;
+        }
+        cpu_outside++;
+        host_peripheral_tick = 1;
+        host_peripheral_cycle = began + ++c;
+        pio_step();
+        adc_tick(timing_config.cycles_per_us);
+        dma_tick();
+    }
+    host_peripheral_tick = 0;
+}
+
 /* The cycle at which picoemu_run() returns; picoemu_step() has none. */
 static uint64_t host_run_end = UINT64_MAX;
 
@@ -979,7 +1005,7 @@ int picoemu_step(int n_instructions) {
                 /* Not past the next microsecond, a PIO edge, a DMA transfer, a
                  * PWM interrupt or the time the host asked for. */
                 if (host_buses) {
-                    sleep_cycles = cpu_quiet_cycles();
+                    sleep_cycles = cpu_quiet_cycles(0);
                     if (host_run_end - global_cycle_count < sleep_cycles)
                         sleep_cycles = (uint32_t)(host_run_end - global_cycle_count);
                 }
@@ -1045,19 +1071,13 @@ int picoemu_step(int n_instructions) {
                  * cycles elapses before returning to the circuit. */
                 uint64_t cycles = global_cycle_count - before_cycles;
                 watchdog_advance(cycles, timing_config.cycles_per_us);
+                /* The pulses that pace a DMA channel come in the last cycle: a
+                 * sleep ends with them. */
+                uint64_t last = cycles && dma_is_busy();
+                if (!cycles) pio_forced_step();
+                host_peripherals(before_cycles, cycles - last);
                 dma_pace(cycles);
-                if (pio_has_work() || dma_has_work() || adc_has_work()) {
-                    cpu_outside++;
-                    if (!cycles) pio_forced_step();
-                    for (uint64_t c = 0; c < cycles; ++c) {
-                        host_peripheral_tick = 1;
-                        host_peripheral_cycle = before_cycles + c + 1;
-                        pio_step();
-                        adc_tick(timing_config.cycles_per_us);
-                        dma_tick();
-                    }
-                    host_peripheral_tick = 0;
-                } else pio_rest(cycles);
+                host_peripherals(before_cycles + cycles - last, last);
                 dma_refresh_irq();
                 adc_refresh_irq();
                 /* Peripheral interrupts can become pending during a WFI

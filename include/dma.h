@@ -171,7 +171,10 @@ int      dma_has_work(void);
 /* System cycles until the wire of a SPI, UART or I2C, a PWM wrap or a pacing
  * timer raises the request of a busy channel, UINT32_MAX when none is due. */
 uint32_t dma_wait_cycles(void);
-/* The pacing timers count system cycles. */
+/* 1 while a channel has something to transfer, whether its request is up or not. */
+int      dma_is_busy(void);
+/* `cycles` system cycles are over: the pulses of the pacing timers and the PWM
+ * wraps in them reach the channels. */
 void     dma_pace(uint64_t cycles);
 /* PWM slice `slice` has wrapped `n` times. */
 void     dma_pwm_wraps(unsigned slice, uint64_t n);

@@ -444,8 +444,10 @@ extern uint64_t cpu_effects, cpu_outside;
  * loop at once; 0 for every instruction one by one. */
 extern uint64_t cpu_wait_end;
 
-/* Cycles in which nothing changes by itself that a program could notice. */
-uint32_t cpu_quiet_cycles(void);
+/* Cycles in which nothing changes by itself that a program could notice. The
+ * instruction under way has taken `passed` cycles already, which PIO, ADC and
+ * DMA have not seen yet. */
+uint32_t cpu_quiet_cycles(uint32_t passed);
 void cpu_reset_core(int core_id);
 int cpu_is_halted_core(int core_id);
 

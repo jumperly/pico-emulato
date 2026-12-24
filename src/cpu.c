@@ -2112,13 +2112,17 @@ typedef struct {
 } wait_loop_t;
 static wait_loop_t wait_loops[NUM_CORES];
 
-uint32_t cpu_quiet_cycles(void) {
-    if (pio_has_work() || dma_has_work() || adc_has_work()) return 1;
+uint32_t cpu_quiet_cycles(uint32_t passed) {
+    if (dma_has_work()) return 1;
     uint32_t acc = timing_config.cycle_accumulator, us = timing_config.cycles_per_us;
     uint32_t left = acc < us ? us - acc : 1; /* to the next microsecond */
-    uint32_t due = dma_wait_cycles();
-    if (due < left) left = due;
-    due = pwm_irq_cycles();
+    uint32_t due = dma_wait_cycles(), wrap = pwm_irq_cycles();
+    if (wrap < due) due = wrap;
+    /* What ends the quiet time comes in the cycle after it. */
+    uint64_t quiet = pio_quiet_cycles(), conversion = adc_quiet_cycles(us);
+    if (conversion < quiet) quiet = conversion;
+    if (quiet < due) due = (uint32_t)quiet + 1u;
+    due = due > passed ? due - passed : 0;
     if (due < left) left = due;
     return left ? left : 1;
 }
@@ -2142,8 +2146,9 @@ static uint32_t countdown_left(void) {
 }
 
 /* Take up to `most` iterations of the running core's loop, each `length`
- * instructions and `cost` cycles. Returns their number. */
-static uint32_t wait_loop_skip(int core, uint32_t length, uint32_t cost, uint32_t most) {
+ * instructions and `cost` cycles; the jump back took `passed` cycles. Returns
+ * their number. */
+static uint32_t wait_loop_skip(int core, uint32_t length, uint32_t cost, uint32_t most, uint32_t passed) {
     int peer = core ^ 1;
     wait_loop_t *other = &wait_loops[peer];
     int asleep = num_active_cores < 2 || cores[peer].is_wfi || cores[peer].is_halted;
@@ -2161,7 +2166,7 @@ static uint32_t wait_loop_skip(int core, uint32_t length, uint32_t cost, uint32_
     }
     if (cpu_wait_end <= global_cycle_count) return 0;
     uint64_t end = cpu_wait_end - global_cycle_count;
-    uint32_t left = cpu_quiet_cycles(), n;
+    uint32_t left = cpu_quiet_cycles(passed), n;
     if (end < left) left = (uint32_t)end;
     n = left / (asleep || core == CORE0 ? own : others);
     if (n > systick_left(core) / own) n = systick_left(core) / own;
@@ -2183,8 +2188,8 @@ static uint32_t wait_loop_skip(int core, uint32_t length, uint32_t cost, uint32_
     return n * turns;
 }
 
-/* The running core has just jumped back to cpu.r[15]. */
-static void wait_loop_arrival(int core) {
+/* The running core has just jumped back to cpu.r[15], in `passed` cycles. */
+static void wait_loop_arrival(int core, uint32_t passed) {
     wait_loop_t *l = &wait_loops[core];
     int quiet = l->effects == cpu_effects && !cpu.it_len;
     if (l->r[15] != cpu.r[15]) {
@@ -2201,10 +2206,10 @@ static void wait_loop_arrival(int core) {
         !memcmp(l->r, cpu.r, sizeof(cpu.r))) {
         l->length = length;
         l->cost = cost;
-        wait_loop_skip(core, length, cost, UINT32_MAX);
+        wait_loop_skip(core, length, cost, UINT32_MAX, passed);
     } else {
         uint32_t most = whole && length == 2 ? countdown_left() : 0;
-        uint32_t n = most ? wait_loop_skip(core, length, cost, most) : 0;
+        uint32_t n = most ? wait_loop_skip(core, length, cost, most, passed) : 0;
         if (n) {
             uint32_t *count = &cpu.r[(cpu_fetch16_fast(cpu.r[15]) >> 8) & 7u];
             *count -= n;
@@ -2236,9 +2241,11 @@ void cpu_step_live(int core_id) {
     }
     set_active_core(core_id);
     uint32_t pc = cpu.r[15];
+    uint64_t began = global_cycle_count;
     cpu_step();
     if (cpu.r[15] == 0xFFFFFFFF) cores[core_id].is_halted = 1;
-    else if (pc - cpu.r[15] <= WAIT_LOOP_SPAN && cpu_wait_end) wait_loop_arrival(core_id);
+    else if (pc - cpu.r[15] <= WAIT_LOOP_SPAN && cpu_wait_end)
+        wait_loop_arrival(core_id, (uint32_t)(global_cycle_count - began));
 }
 
 void cpu_leave_live(void) {

@@ -126,7 +126,6 @@ typedef struct {
     uint32_t clkdiv;
     uint32_t execctrl;
     uint32_t shiftctrl;
-    uint32_t addr;          /* Current PC (read-only to CPU) */
     uint32_t instr;         /* SM_INSTR register (force-exec) */
     uint32_t pinctrl;
 
@@ -143,13 +142,16 @@ typedef struct {
     uint8_t  delay_count;    /* Delay cycles remaining (delay/side-set field) */
     uint8_t  irq_waiting;
     uint32_t settled;        /* pio_epoch of the last retry that changed nothing */
+    uint32_t quiet;          /* Ticks ahead that change only this machine ... */
+    uint32_t quiet_epoch;    /* ... as seen in this pio_epoch */
 
     /* FIFOs */
     pio_fifo_t tx_fifo;     /* TX: CPU writes, SM pulls */
     pio_fifo_t rx_fifo;     /* RX: SM pushes, CPU reads */
 
-    /* Clock divider accumulator (16.8 fixed-point) */
-    uint32_t clk_frac_acc;
+    /* Clock divider: 1/256 system cycles since the last tick, below 0 while a
+     * period longer than the present one runs out */
+    int32_t clk_frac_acc;
 } pio_sm_t;
 
 /* ========================================================================
@@ -192,10 +194,11 @@ void     pio_step(void);
 int      pio_dreq(unsigned request);
 int      pio_irq_line(int pio_num, int n);  /* level of PIOx_IRQ_n */
 void     pio_forced_step(void);
-/* 0 while time may pass without pio_step: no state machine can do anything
- * before a register, a FIFO, an IRQ flag or a pin changes. */
-int      pio_has_work(void);
-/* `cycles` of the system clock went by without pio_step. */
+/* The cycles that may pass without pio_step: no state machine does anything
+ * that shows outside it. UINT64_MAX: not before a register, a FIFO, an IRQ
+ * flag or a pin changes. */
+uint64_t pio_quiet_cycles(void);
+/* `cycles` of the system clock, no more than that, went by without pio_step. */
 void     pio_rest(uint64_t cycles);
 /* Something a waiting state machine may see has changed. */
 void     pio_touch(void);

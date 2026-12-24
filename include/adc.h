@@ -122,7 +122,9 @@ int picoemu_adc_get(int channel);
 void adc_do_conversion(void);
 /* Product RP2040 mode: nominal 48 MHz ADC, advanced by shared sysclk. */
 void adc_set_timed(int enabled);
-int adc_has_work(void);
+/* The cycles that may pass, by adc_rest, before a conversion begins or ends. */
+uint64_t adc_quiet_cycles(uint32_t sys_mhz);
+void adc_rest(uint64_t cycles);
 void adc_tick(uint32_t sys_mhz);
 int adc_dreq(void);
 void adc_refresh_irq(void);

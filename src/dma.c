@@ -216,6 +216,8 @@ static unsigned channel_treq(const dma_channel_t *c, const dma_layout_t *l) {
 
 static uint8_t credits[DMA_NUM_CHANNELS];
 static uint32_t timer_phase[PACING_TIMERS];
+static uint64_t pwm_wraps[PWM_NUM_SLICES];  /* since the last dma_pace */
+static uint32_t pwm_wrapped;                /* the slices that have some */
 
 static int is_pulse(unsigned req, const dma_layout_t *l) {
     return (req >= l->dreq_pio_end + SERIAL_DREQS && req < l->dreq_adc - I2C_DREQS) ||
@@ -233,11 +235,17 @@ static void dreq_pulses(unsigned req, uint64_t n, const dma_layout_t *l) {
 
 void dma_pwm_wraps(unsigned slice, uint64_t n) {
     if (!paced || !busy_channels) return;
-    const dma_layout_t *l = layout();
-    dreq_pulses(l->dreq_pio_end + SERIAL_DREQS + slice, n, l);
+    pwm_wraps[slice] += n;
+    pwm_wrapped |= 1u << slice;
 }
 
 void dma_pace(uint64_t cycles) {
+    for (; pwm_wrapped; pwm_wrapped &= pwm_wrapped - 1) {
+        const dma_layout_t *l = layout();
+        unsigned slice = (unsigned)__builtin_ctz(pwm_wrapped);
+        dreq_pulses(l->dreq_pio_end + SERIAL_DREQS + slice, pwm_wraps[slice], l);
+        pwm_wraps[slice] = 0;
+    }
     for (unsigned t = 0; t < PACING_TIMERS; t++) {
         uint32_t x = dma_state.timer[t] >> 16, y = dma_state.timer[t] & 0xFFFFu;
         if (!x || !y) continue;
@@ -274,6 +282,8 @@ static int channel_ready(unsigned ch, const dma_layout_t *l) {
     if (req == l->dreq_adc + 1u) return xip_stream_dreq();
     return membus_rp2350_mode && req == DREQ_SHA256 && sha256_dreq();
 }
+
+int dma_is_busy(void) { return busy_channels != 0; }
 
 int dma_has_work(void) {
     if (!busy_channels) return 0;
@@ -315,6 +325,8 @@ void dma_init(void) {
     memset(wire_free, 0, sizeof(wire_free));
     memset(credits, 0, sizeof(credits));
     memset(timer_phase, 0, sizeof(timer_phase));
+    memset(pwm_wraps, 0, sizeof(pwm_wraps));
+    pwm_wrapped = 0;
     busy_channels = next_channel = 0;
     /* Default CHAIN_TO = self (no chaining) for each channel */
     int rp2350 = membus_rp2350_mode;
