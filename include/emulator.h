@@ -124,7 +124,7 @@ typedef struct {
                                      * TST); set per-step in cpu_step, cleared
                                      * by exempt handlers. Transient. */
     uint32_t vfp_s[32];             /* VFP single-precision reg file (bits) */
-    uint32_t vfp_fpscr;             /* FPSCR: only NZCV (bits 31:28) modeled */
+    uint32_t vfp_fpscr;             /* FPSCR: flags, AHP, DN, FZ and RMode as written; no exception flags */
     /* MVE-Helium vector state (M33, integer subset): 8x128-bit Q regs
      * overlaid on the VFP S file (Q[n] = S[4n..4n+3], little-endian),
      * plus VPR (predication/mask, P0) and FPSCR.QC. Saved across
@@ -344,6 +344,14 @@ void cpu_reset_from_flash(void);
 
 /* IT-block predication state (set by instr_it, checked in cpu_step) */
 void it_set_state(uint16_t instr);
+
+/* EXC_RETURN: 0xFFFFFFFx, and on the M33 0xFFFFFFEx for a frame with the
+ * floating point registers (bit 4, FType, is 0). */
+static inline int is_exc_return(uint32_t value) { return (value & 0xFFFFFFE0u) == 0xFFFFFFE0u; }
+#define EXC_RETURN_FTYPE 0x10u
+
+/* CONTROL.FPCA of the M33: the running code has used the FPU. */
+#define CONTROL_FPCA 0x4u
 
 void cpu_exception_entry(uint32_t vector_num);
 void cpu_exception_return(uint32_t lr_value);

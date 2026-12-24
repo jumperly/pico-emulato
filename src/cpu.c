@@ -1103,9 +1103,25 @@ void cpu_exception_entry(uint32_t vector_num) {
     }
 
     uint32_t sp = cpu.r[13];
+    uint32_t exc_return = 0xFFFFFFF9;
+
+    /* The frame starts on a double word: bit 9 of the stacked xPSR tells
+     * the return about the padding. */
+    uint32_t padding = sp & 4u;
+    sp -= padding;
+
+    /* Floating point context (M33): code that has used the FPU gets its
+     * S0-S15 and FPSCR saved above the basic frame. The core does it with
+     * the first FP instruction of the handler; the result is the same. */
+    if (cpu.control & CONTROL_FPCA) {
+        sp -= 8; mem_write32(sp, cpu.vfp_fpscr);
+        for (int i = 15; i >= 0; i--) { sp -= 4; mem_write32(sp, cpu.vfp_s[i]); }
+        cpu.control &= ~CONTROL_FPCA;
+        exc_return &= ~EXC_RETURN_FTYPE;
+    }
 
     /* Save old xPSR (with previous IPSR), then update IPSR for the new exception */
-    sp -= 4; mem_write32(sp, cpu.xpsr);
+    sp -= 4; mem_write32(sp, cpu.xpsr | (padding << 7));
     cpu.xpsr = (cpu.xpsr & ~0x1FFu) | (vector_num & 0x1FFu);
     sp -= 4; mem_write32(sp, cpu.r[15]);
     sp -= 4; mem_write32(sp, cpu.r[14]);
@@ -1180,7 +1196,7 @@ void cpu_exception_entry(uint32_t vector_num) {
     }
 
     cpu.r[15] = handler_addr & ~1u;
-    cpu.r[14] = 0xFFFFFFF9;
+    cpu.r[14] = exc_return;
 
     /* IRQ latency profiling: record handler entry time */
     if (__builtin_expect(irq_latency_enabled, 0) && vector_num >= 16) {
@@ -1278,7 +1294,8 @@ void cpu_exception_return(uint32_t lr_value) {
                 /* Jump to the new handler */
                 uint32_t handler = mem_read32(cpu.vtor + tail_vector * 4);
                 cpu.r[15] = handler & ~1u;
-                cpu.r[14] = 0xFFFFFFF9;
+                cpu.r[14] = lr_value & EXC_RETURN_FTYPE ? 0xFFFFFFF9 : 0xFFFFFFE9;
+                cpu.control &= ~CONTROL_FPCA;
                 cpu.xpsr = (cpu.xpsr & ~0x1FFu) | (tail_vector & 0x1FFu);
 
                 if (cpu.debug_enabled)
@@ -1322,6 +1339,15 @@ void cpu_exception_return(uint32_t lr_value) {
         uint32_t pc = mem_read32(sp); sp += 4;
         uint32_t xpsr = mem_read32(sp); sp += 4;
 
+        if (lr_value & EXC_RETURN_FTYPE) {
+            cpu.control &= ~CONTROL_FPCA;
+        } else {
+            for (int i = 0; i < 16; i++) { cpu.vfp_s[i] = mem_read32(sp); sp += 4; }
+            cpu.vfp_fpscr = mem_read32(sp); sp += 8;
+            cpu.control |= CONTROL_FPCA;
+        }
+        if (xpsr & 0x200u) sp += 4;  /* the padding of the entry */
+
         if (cpu.debug_enabled) {
             printf("[CPU] Popped: R0=0x%08X R1=0x%08X R2=0x%08X R3=0x%08X\n",
                    r0, r1, r2, r3);
@@ -1337,7 +1363,7 @@ void cpu_exception_return(uint32_t lr_value) {
         cpu.r[13] = sp;
         cpu.r[14] = lr;
         cpu.r[15] = pc & ~1u;
-        cpu.xpsr = xpsr;
+        cpu.xpsr = xpsr & ~0x200u;
 
         if (cpu.debug_enabled) {
             printf("[CPU] RESTORED: PC now=0x%08X SP now=0x%08X\n",
@@ -1593,13 +1619,6 @@ pc_valid:
 
     if (cpu.debug_enabled) {
         printf("[CPU] Step %3u: PC=0x%08X instr=0x%04X\n", cpu.step_count, pc, instr);
-    }
-
-    /* NOP: all-zero halfword */
-    if (instr == 0x0000) {
-        cpu.r[15] = pc + 2;
-        timing_tick(1);
-        return;
     }
 
     /* 32-bit instructions: top 5 bits = 11101/11110/11111 */
@@ -2154,6 +2173,7 @@ void cpu_reset_core(int core_id) {
     c->current_irq = 0xFFFFFFFF;
     c->vtor = 0x10000100;
     c->primask = 0;
+    c->control = 0;
     c->it_base = 0;
     c->it_mask = 0;
     c->it_pos = 0;

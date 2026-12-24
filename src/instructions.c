@@ -308,7 +308,7 @@ void instr_pop(uint16_t instr) {
         }
 
         /* Check if PC is a magic exception return value */
-        if ((pc_val & 0xFFFFFFF0) == 0xFFFFFFF0) {
+        if (is_exc_return(pc_val)) {
             if (cpu.debug_asm) {
                 printf("[POP] *** MAGIC VALUE DETECTED - EXCEPTION RETURN ***\n");
             }
@@ -443,7 +443,7 @@ void instr_bx(uint16_t instr) {
     }
 
     /* Check for Exception Return (Magic values like 0xFFFFFFF9) */
-    if ((target & 0xFFFFFFF0) == 0xFFFFFFF0) {
+    if (is_exc_return(target)) {
         if (cpu.debug_asm) {
             printf("[BX] *** EXCEPTION RETURN DETECTED ***\n");
         }
@@ -626,10 +626,10 @@ void instr_shift_logical_right(uint16_t instr) {
     uint8_t reg_src = (instr >> 3) & 0x07;
     uint8_t reg_dst = instr & 0x07;
 
-    if (imm == 0) {
-        cpu.r[reg_dst] = 0;
+    if (imm == 0) {  /* LSR #32 */
         if (cpu.r[reg_src] & 0x80000000) cpu.xpsr |= FLAG_C;
         else cpu.xpsr &= ~FLAG_C;
+        cpu.r[reg_dst] = 0;
     } else {
         if (cpu.r[reg_src] & (1u << (imm - 1))) {
             cpu.xpsr |= FLAG_C;
@@ -671,7 +671,7 @@ void instr_lsls_reg(uint16_t instr) {
     uint8_t shift = cpu.r[rs] & 0xFF;
 
     if (shift == 0) {
-        /* No change */
+        update_nz_flags_fast(cpu.r[rd]);  /* C stays */
     } else if (shift < 32) {
         if (cpu.r[rd] & (1u << (32 - shift))) cpu.xpsr |= FLAG_C;
         else cpu.xpsr &= ~FLAG_C;
@@ -695,7 +695,7 @@ void instr_lsrs_reg(uint16_t instr) {
     uint8_t shift = cpu.r[rs] & 0xFF;
 
     if (shift == 0) {
-        /* No change */
+        update_nz_flags_fast(cpu.r[rd]);  /* C stays */
     } else if (shift < 32) {
         if (cpu.r[rd] & (1u << (shift - 1))) cpu.xpsr |= FLAG_C;
         else cpu.xpsr &= ~FLAG_C;
@@ -719,7 +719,7 @@ void instr_asrs_reg(uint16_t instr) {
     uint8_t shift = cpu.r[rs] & 0xFF;
 
     if (shift == 0) {
-        /* No change */
+        update_nz_flags_fast(cpu.r[rd]);  /* C stays */
     } else if (shift < 32) {
         if (cpu.r[rd] & (1u << (shift - 1))) cpu.xpsr |= FLAG_C;
         else cpu.xpsr &= ~FLAG_C;
@@ -743,7 +743,7 @@ void instr_rors_reg(uint16_t instr) {
     uint8_t shift_full = cpu.r[rs] & 0xFF;
 
     if (shift_full == 0) {
-        /* No change */
+        update_nz_flags_fast(cpu.r[rd]);  /* C stays */
     } else {
         uint8_t shift = shift_full & 0x1F;
         uint32_t result;
@@ -921,7 +921,8 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
             cpu.faultmask = val & 1;
             break;
         case 0x14: /* CONTROL */
-            cpu.control = val & 0x3;
+            /* nPRIV, SPSEL; the M33 adds FPCA. */
+            cpu.control = val & (membus_rp2350_arm ? 0x3 | CONTROL_FPCA : 0x3);
             break;
         default:
             break;
