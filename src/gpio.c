@@ -7,6 +7,7 @@
 #include "devtools.h"
 #include "i2c.h"
 #include "i2c_bitbang.h"
+#include "pio.h"
 
 #ifdef __EMSCRIPTEN__
 /* A host-side ring captures every SIO/PIO output or output-enable edge in
@@ -425,6 +426,7 @@ uint32_t gpio_read32(uint32_t addr) {
 
 /* Write to GPIO register space */
 void gpio_write32(uint32_t addr, uint32_t val) {
+    pio_touch();  /* the PIO shares the output latches */
     /* SIO GPIO registers (fast access with atomic operations) */
     if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
         uint32_t old_pins = gpio_effective_pins();

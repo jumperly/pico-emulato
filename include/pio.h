@@ -142,6 +142,7 @@ typedef struct {
     uint8_t  exec_pending;   /* Force-exec instruction pending */
     uint8_t  delay_count;    /* Delay cycles remaining (delay/side-set field) */
     uint8_t  irq_waiting;
+    uint32_t settled;        /* pio_epoch of the last retry that changed nothing */
 
     /* FIFOs */
     pio_fifo_t tx_fifo;     /* TX: CPU writes, SM pulls */
@@ -190,7 +191,13 @@ void     pio_write32(int pio_num, uint32_t offset, uint32_t val);
 void     pio_step(void);
 int      pio_dreq(unsigned request);
 void     pio_forced_step(void);
+/* 0 while time may pass without pio_step: no state machine can do anything
+ * before a register, a FIFO, an IRQ flag or a pin changes. */
 int      pio_has_work(void);
+/* `cycles` of the system clock went by without pio_step. */
+void     pio_rest(uint64_t cycles);
+/* Something a waiting state machine may see has changed. */
+void     pio_touch(void);
 /* The CYW43 model has served the last word of a gSPI transfer. */
 void     pio_gspi_transfer_done(void);
 
