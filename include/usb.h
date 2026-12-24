@@ -144,6 +144,7 @@ typedef struct {
     usb_ctrl_state_t ctrl_state;
     int delay;                /* Steps to wait before next action */
     uint64_t reset_deadline;  /* global_cycle_count: the first request comes at the latest */
+    uint64_t address_deadline; /* the same for the request after SET_ADDRESS */
     uint64_t ctrl_deadline;   /* global_cycle_count: the end of the current request (0 = none) */
     int config_total_len;     /* Total configuration descriptor length */
     int cdc_iface;            /* CDC interface number (for class requests) */
@@ -163,6 +164,7 @@ typedef struct {
 
     /* Multi-packet IN accumulation */
     uint8_t in_accum[1024];  /* Accumulated IN data (L25: fits 1023B packets) */
+    int ep0_max_packet;      /* bMaxPacketSize0 of the device descriptor */
     int in_accum_len;        /* Bytes accumulated so far */
     int in_expected_len;     /* Total bytes expected (wLength from setup) */
 

@@ -72,6 +72,7 @@ static void usb_fire_irq(void) {
 
 /* Pauses of a USB host, in device time. */
 #define USB_HOST_RESET_US   20000u    /* 10 ms of reset, 10 ms of recovery (USB 2.0, 7.1.7.5) */
+#define USB_HOST_ADDRESS_US 2000u     /* "SetAddress() recovery interval of 2 ms" (USB 2.0, 9.2.6.3) */
 #define USB_HOST_REQUEST_US 5000000u  /* "5 seconds ... for any command" (USB 2.0, 9.2.6.1) */
 
 static uint64_t usb_cycles_from_now(uint32_t us) {
@@ -256,7 +257,8 @@ static void usb_ctrl_step(void) {
 
             /* Check if transfer is complete:
              * - received all expected bytes, OR
-             * - short packet (less than max packet size = 64), OR
+             * - short packet (less than the bMaxPacketSize0 of the device: 64,
+             *   or 8, the default of the usb-device crate), OR
              * - zero-length packet.
              *
              * NOTE: do NOT rewrite buf_ctrl LEN here. TinyUSB's ISR counts
@@ -265,7 +267,7 @@ static void usb_ctrl_step(void) {
              * underflows, endpoint re-arms, and the next arming panics with
              * "ep %d %s was already available"). Parsers read in_accum. */
             if (usb_state.in_accum_len >= usb_state.in_expected_len ||
-                pkt_len < 64 || pkt_len == 0) {
+                pkt_len < usb_state.ep0_max_packet || pkt_len == 0) {
                 usb_state.ctrl_state = USB_CTRL_WAIT_STATUS_OUT;
             }
             /* else: wait for next packet */
@@ -418,6 +420,7 @@ static void usb_enum_step(void) {
         usb_state.delay = 500;
         usb_state.reset_deadline = usb_cycles_from_now(USB_HOST_RESET_US);
         usb_state.ctrl_state = USB_CTRL_IDLE;
+        usb_state.ep0_max_packet = 64;
         break;
 
     case USB_ENUM_GET_DESC_8:
@@ -437,6 +440,10 @@ static void usb_enum_step(void) {
 
     case USB_ENUM_SET_ADDRESS:
         if (usb_state.ctrl_state == USB_CTRL_DONE) {
+            /* The first 8 bytes of the device descriptor end with the size of the
+             * packets of EP0: 8, 16, 32 or 64 (USB 2.0, 9.6.1). */
+            int size = usb_state.in_accum_len >= 8 ? usb_state.in_accum[7] : 64;
+            if (size == 8 || size == 16 || size == 32) usb_state.ep0_max_packet = size;
             /* Assign address 1 */
             usb_send_setup(0x00, 5, 1, 0, 0);
             usb_state.enum_state = USB_ENUM_GET_DESC_FULL;
@@ -447,10 +454,17 @@ static void usb_enum_step(void) {
     case USB_ENUM_GET_DESC_FULL:
         if (usb_state.ctrl_state == USB_CTRL_DONE) {
             usb_state.ctrl_state = USB_CTRL_IDLE;
-            /* GET_DEVICE_DESCRIPTOR, full 18 bytes */
-            usb_send_setup(0x80, 6, 0x0100, 0, 18);
-            usb_state.enum_state = USB_ENUM_GET_CONFIG_SHORT;
+            usb_state.address_deadline = usb_cycles_from_now(USB_HOST_ADDRESS_US);
         }
+        /* The device takes its address when it sees the end of the status stage.
+         * With the next SETUP there as well it may do so too late (usb-device
+         * goes back from "configured" to "addressed"): the host waits for the
+         * firmware, at most as long as a real one always does. */
+        if ((usb_state.buff_status & 1u) && global_cycle_count < usb_state.address_deadline)
+            break;
+        /* GET_DEVICE_DESCRIPTOR, full 18 bytes */
+        usb_send_setup(0x80, 6, 0x0100, 0, 18);
+        usb_state.enum_state = USB_ENUM_GET_CONFIG_SHORT;
         break;
 
     case USB_ENUM_GET_CONFIG_SHORT:
@@ -775,6 +789,7 @@ void usb_step(void) {
 
 void usb_init(void) {
     memset(&usb_state, 0, sizeof(usb_state_t));
+    usb_state.ep0_max_packet = 64;
     usb_state.ep_abort_done = 0xFFFFFFFF;
 }
 

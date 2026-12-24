@@ -4382,6 +4382,45 @@ TEST(test_usb_host_asks_for_listed_strings_only) {
     PASS();
 }
 
+TEST(test_usb_host_takes_the_packet_size_of_ep0) {
+    /* bMaxPacketSize0 = 8, the default of the usb-device crate: 18 bytes come in
+     * three packets, and only one shorter than 8 bytes ends a transfer. */
+    static const uint8_t device[18] = {18, 1, 0, 2, 2, 0, 0, 8, 0xC0, 0x16, 0xDD, 0x27, 0x10, 0, 1, 2, 3, 1};
+    usb_init();
+    mem_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, 1);
+    usb_state.enum_state = USB_ENUM_GET_DESC_8;
+    usb_step();
+    ASSERT_EQ(0x01000680, usb_setup_word(0), "device descriptor");
+    ASSERT_EQ(8, usb_setup_word(1) >> 16, "its first 8 bytes");
+    usb_answer_in(device, 8);
+    ASSERT_EQ(0x00010500, usb_setup_word(0), "SET_ADDRESS");
+    usb_step();
+    mem_write32(USBCTRL_REGS_BASE + USB_BUFF_STATUS, 3);
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL, USB_BUF_CTRL_AVAILABLE);
+    for (int i = 0; i < 200; i++) usb_step();
+    ASSERT_EQ(0x00010500, usb_setup_word(0), "no request before the end of the status stage is seen");
+    mem_write32(USBCTRL_REGS_BASE + USB_BUFF_STATUS, 1);
+    usb_step();
+    usb_step();
+    ASSERT_EQ(0x01000680, usb_setup_word(0), "device descriptor again");
+    ASSERT_EQ(18, usb_setup_word(1) >> 16, "all of it");
+    ASSERT_EQ(USB_CTRL_WAIT_DATA_IN, usb_state.ctrl_state, "the data stage");
+    for (int from = 0; from < 18; from += 8) {
+        int len = 18 - from < 8 ? 18 - from : 8;
+        ASSERT_EQ(USB_CTRL_WAIT_DATA_IN, usb_state.ctrl_state, "the host waits for a packet");
+        for (int i = 0; i < len; i++)
+            mem_write8(USBCTRL_DPRAM_BASE + USB_DPRAM_EP0_BUF + i, device[from + i]);
+        mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL,
+                    USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL | (uint32_t)len);
+        usb_step();
+    }
+    ASSERT_EQ(USB_CTRL_WAIT_STATUS_OUT, usb_state.ctrl_state, "the descriptor is complete");
+    ASSERT_EQ(18, usb_state.in_accum_len, "18 bytes");
+    ASSERT_TRUE(!memcmp(usb_state.in_accum, device, 18), "as the device sent them");
+    usb_init();
+    PASS();
+}
+
 static void usb_poll_host(int polls) {
     for (int i = 0; i < polls; i++) usb_step();
 }
@@ -12646,6 +12685,7 @@ int main(void) {
     RUN_TEST(test_usb_multipacket_in_keeps_per_packet_len);
     RUN_TEST(test_usb_stall_ends_control_transfer);
     RUN_TEST(test_usb_host_asks_for_listed_strings_only);
+    RUN_TEST(test_usb_host_takes_the_packet_size_of_ep0);
     RUN_TEST(test_usb_host_gives_time_after_bus_reset);
     END_CATEGORY("USB Controller");
 
