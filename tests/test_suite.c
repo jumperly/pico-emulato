@@ -1808,6 +1808,16 @@ TEST(test_uart_rx_timeout) {
     ASSERT_TRUE(uart_state[0].ris & UART_INT_RT, "RT fires after idle timeout");
     mem_write32(UART0_BASE + UART_ICR, UART_INT_RT);
     ASSERT_EQ(0, uart_state[0].ris & UART_INT_RT, "RT clears via ICR");
+    /* 32 bit periods of 16 clocks at the divisor 81 24/64 (115200 baud at
+     * 150 MHz): 41664 cycles, however the caller splits them. */
+    mem_write32(UART0_BASE + UART_IBRD, 81);
+    mem_write32(UART0_BASE + UART_FBRD, 24);
+    uart_rx_push(0, 'B');
+    uart_advance(41000);
+    uart_advance(663);
+    ASSERT_EQ(0, uart_state[0].ris & UART_INT_RT, "one cycle short");
+    uart_advance(150);
+    ASSERT_TRUE(uart_state[0].ris & UART_INT_RT, "RT after 32 bit periods");
     PASS();
 }
 
@@ -5681,6 +5691,7 @@ TEST(test_it_block_no_flag_update) {
     mem_write16(pc + 8, 0x2163); /* movs r1, #99 (skipped iff taken) */
     mem_write16(pc + 10, 0xBF00); /* nop */
     mem_write16(pc + 12, 0xBF00); /* nop */
+    mem_write16(pc + 14, 0xBF00); /* nop */
     cpu.r[0] = 0; cpu.r[1] = 0;
     cpu.xpsr |= 0x40000000u; /* Z=1 */
     cpu.xpsr &= ~0x20000000u;
@@ -5824,6 +5835,7 @@ TEST(test_ldrb_reg_ctype) {
     mem_write16(pc + 10, 0xF105); /* add.w r5, r5, #1 (hw1) */
     mem_write16(pc + 12, 0x0501); /* (hw2) */
     mem_write16(pc + 14, 0xBF00); /* nop */
+    mem_write16(pc + 16, 0xBF00); /* nop */
     /* Fake ctype table: index = char, value = class bits (_L=2,_N=4). */
     uint32_t tab = RAM_BASE + 0x2000;
     mem_write8(tab + 'a', 0x02);
@@ -6095,21 +6107,21 @@ TEST(test_vfp_cmp_vmrs) {
     cpu_step();
     ASSERT_TRUE((cpu.xpsr & 0x40000000u) != 0, "equal sets Z");
     ASSERT_TRUE((cpu.xpsr & 0x20000000u) != 0, "equal sets C");
-    /* NaN -> unordered N=0,Z=0,C=1 */
+    /* NaN -> unordered N=0,Z=0,C=1,V=1 */
     cpu.vfp_s[2] = 0x7FC00000u;
     cpu.xpsr &= ~0xF0000000u;
     cpu.r[15] = pc;
     cpu_step();
     cpu_step();
-    ASSERT_EQ(0x20000000u, cpu.xpsr & 0xF0000000u, "NaN compare is unordered");
-    /* greater-than -> all clear (C is EQ-or-unordered only, NOT borrow!) */
+    ASSERT_EQ(0x30000000u, cpu.xpsr & 0xF0000000u, "NaN compare is unordered");
+    /* greater-than -> C alone */
     cpu.vfp_s[1] = 0x40000000u;
     cpu.vfp_s[2] = 0x3F800000u;
     cpu.xpsr |= 0xF0000000u;
     cpu.r[15] = pc;
     cpu_step();
     cpu_step();
-    ASSERT_EQ(0, cpu.xpsr & 0xF0000000u, "GT clears all flags");
+    ASSERT_EQ(0x20000000u, cpu.xpsr & 0xF0000000u, "greater sets C alone");
     PASS();
 }
 
@@ -7177,6 +7189,247 @@ TEST(test_cyw43_gspi_pico_sdk) { gspi_run(gspi_run_pico_sdk, 0); }
 TEST(test_cyw43_gspi_embassy) { gspi_run(gspi_run_embassy, 0); }
 TEST(test_cyw43_gspi_pico_sdk_dma) { gspi_run(gspi_run_pico_sdk, 1); }
 TEST(test_cyw43_gspi_embassy_dma) { gspi_run(gspi_run_embassy, 1); }
+
+/* ========================================================================
+ * Rest: waiting state machines and requests of the serial blocks let the run
+ * loop of the product bridge pass the time of a sleeping guest in one step
+ * ======================================================================== */
+
+/* The WS2812 program of pico-examples (T1 2, T2 5, T3 3; one side-set pin). */
+static const uint16_t rest_ws2812[4] = {
+    0x6221, /* 0: out x, 1      side 0 [2] */
+    0x1123, /* 1: jmp !x, 3     side 1 [1] */
+    0x1400, /* 2: jmp 0         side 1 [4] */
+    0xA442, /* 3: nop           side 0 [4] */
+};
+
+/* State machine 0 of PIO0 runs `n` instructions from address 0. */
+static void rest_begin(const uint16_t *program, uint32_t n, uint32_t clkdiv, uint32_t shiftctrl, uint32_t pinctrl) {
+    reset_cpu();
+    gpio_init();
+    pio_init();
+    dma_init();
+    for (uint32_t i = 0; i < n; i++)
+        pio_write32(0, PIO_INSTR_MEM0 + 4 * i, program[i]);
+    pio_write32(0, PIO_SM0_CLKDIV, clkdiv);
+    pio_write32(0, PIO_SM0_EXECCTRL, (n - 1) << 12);
+    pio_write32(0, PIO_SM0_SHIFTCTRL, shiftctrl);
+    pio_write32(0, PIO_SM0_PINCTRL, pinctrl);
+    pio_write32(0, PIO_CTRL, 1);
+}
+
+/* Cycles until the PIO has nothing to do, at most `most`. */
+static int rest_settle(int most) {
+    int n = 0;
+    while (pio_has_work() && n < most) { pio_step(); n++; }
+    return n;
+}
+
+/* A word written `pause` cycles after the machine began to wait: the cycle its
+ * first bit rises. The pause goes by step by step, or in one piece. */
+static int rest_first_bit(int pause, int at_once) {
+    /* 800 kHz at 125 MHz: divider 15 160/256; autopull at 24 bits, shift left,
+     * joined TX FIFO; side-set of one pin from GPIO2. */
+    rest_begin(rest_ws2812, 4, (15u << 16) | (160u << 8), (1u << 30) | (24u << 25) | (1u << 17), (1u << 29) | (2u << 10));
+    gpio_state.gpio_oe |= 1u << 2;
+    if (rest_settle(1000) >= 1000) return -1;
+    if (at_once) pio_rest((uint64_t)pause);
+    else for (int i = 0; i < pause; i++) pio_step();
+    if (pio_has_work()) return -2;
+    pio_write32(0, PIO_TXF0, 0x80000000u);
+    if (!pio_has_work()) return -3;
+    int cycle = 0;
+    while (!gpio_get_pin(2) && cycle < 1000) { pio_step(); cycle++; }
+    return cycle;
+}
+
+TEST(test_pio_rest_keeps_the_clock_phase) {
+    static const int pauses[] = { 0, 1, 7, 15, 16, 156, 1000, 123457 };
+    for (unsigned i = 0; i < sizeof(pauses) / sizeof(pauses[0]); i++) {
+        int stepped = rest_first_bit(pauses[i], 0);
+        ASSERT_TRUE(stepped > 0 && stepped < 100, "the bit comes out");
+        ASSERT_EQ(stepped, rest_first_bit(pauses[i], 1), "the same cycle after a rest");
+    }
+    /* The frame goes out and the machine waits again. */
+    int out = rest_settle(10000);
+    ASSERT_TRUE(out > 24 * 150 && out < 24 * 160 + 100, "24 bits of 1.25 us, then rest");
+    /* A cleared TXSTALL flag has to come back: drivers wait for it. */
+    pio_write32(0, PIO_FDEBUG, 1u << 24);
+    ASSERT_EQ(1, pio_has_work(), "TXSTALL is still to be set");
+    rest_settle(100);
+    ASSERT_TRUE(pio_read32(0, PIO_FDEBUG) & (1u << 24), "TXSTALL is back");
+    /* An enabled interrupt that is up is a level, signalled again and again. */
+    pio_write32(0, PIO_IRQ0_INTE, 1u << 4);
+    for (int i = 0; i < 100; i++) pio_step();
+    ASSERT_EQ(1, pio_has_work(), "TX FIFO not full, enabled");
+    pio_write32(0, PIO_IRQ0_INTE, 0);
+    rest_settle(100);
+    ASSERT_EQ(0, pio_has_work(), "disabled");
+    PASS();
+}
+
+TEST(test_pio_rest_wakes_on_pins_and_flags) {
+    /* SM0: wait 0 gpio 5; set pins, 1. */
+    static const uint16_t on_pin[2] = { 0x2005, 0xE001 };
+    rest_begin(on_pin, 2, 1u << 16, 0, (1u << 26) | (3u << 5));
+    gpio_set_input_pin(5, 1);
+    gpio_state.gpio_oe |= 1u << 3;
+    ASSERT_TRUE(rest_settle(10) < 10, "waits for the pin");
+    pio_rest(1000000);
+    ASSERT_EQ(0, pio_has_work(), "still waits");
+    gpio_set_input_pin(5, 0);
+    ASSERT_EQ(1, pio_has_work(), "the pin fell");
+    pio_step();
+    pio_step();
+    ASSERT_EQ(1, gpio_get_pin(3), "GPIO3 set two cycles later");
+
+    /* SM0, a hundred times slower: wait 1 irq 4; set pins, 1. SM1: pull; irq 4.
+     * SM1 is back at its empty FIFO long before SM0 has a turn. */
+    static const uint16_t on_flag[4] = { 0x20C4, 0xE001, 0x80A0, 0xC004 };
+    rest_begin(on_flag, 4, 100u << 16, 0, (1u << 26) | (3u << 5));
+    pio_write32(0, PIO_SM0_EXECCTRL, 1u << 12);
+    pio_write32(0, PIO_SM0_EXECCTRL + PIO_SM_STRIDE, (3u << 12) | (2u << 7));
+    pio_write32(0, PIO_SM0_INSTR + PIO_SM_STRIDE, 0x0002);  /* jmp 2 */
+    pio_forced_step();
+    pio_write32(0, PIO_CTRL, 3);
+    gpio_state.gpio_oe |= 1u << 3;
+    ASSERT_TRUE(rest_settle(1000) < 1000, "both wait");
+    ASSERT_EQ(0, gpio_get_pin(3), "nothing yet");
+    pio_write32(0, PIO_TXF1, 1);
+    int cycles = rest_settle(1000);
+    ASSERT_TRUE(cycles >= 100 && cycles < 1000, "rests only after the slow machine had its turns");
+    ASSERT_EQ(1, gpio_get_pin(3), "the flag woke the slow machine");
+    ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "and is taken");
+    PASS();
+}
+
+TEST(test_dma_waits_for_its_request) {
+    /* SM0: wait 1 gpio 5; in null, 32 with autopush. A channel waits for RXF0. */
+    static const uint16_t program[2] = { 0x2085, 0x4060 };
+    rest_begin(program, 2, 1u << 16, 1u << 16, 0);
+    dma_set_paced(1);
+    gpio_set_input_pin(5, 0);
+    mem_write32(DMA_BASE + DMA_CH_READ_ADDR, PIO0_BASE + PIO_RXF0);
+    mem_write32(DMA_BASE + DMA_CH_WRITE_ADDR, RAM_BASE + 0x2000);
+    mem_write32(DMA_BASE + DMA_CH_TRANS_COUNT, 1);
+    mem_write32(DMA_BASE + DMA_CH_CTRL_TRIG, DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT) |
+                (4u << DMA_CTRL_TREQ_SEL_SHIFT));
+    ASSERT_TRUE(rest_settle(10) < 10, "the machine waits");
+    ASSERT_EQ(0, dma_has_work(), "and the channel with it");
+    ASSERT_EQ(UINT32_MAX, dma_wait_cycles(), "for as long as it takes");
+    gpio_set_input_pin(5, 1);
+    pio_step();
+    pio_step();
+    ASSERT_EQ(1, dma_has_work(), "a word is there");
+    dma_tick();
+    ASSERT_EQ(0, mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) & DMA_CTRL_BUSY, "moved");
+    dma_set_paced(0);
+    dma_init();
+    PASS();
+}
+
+static uint64_t rest_spi_at[8];
+static int rest_spi_bytes;
+static uint8_t rest_spi_reply(void *ctx, uint8_t mosi) {
+    (void)ctx;
+    if (rest_spi_bytes < 8) rest_spi_at[rest_spi_bytes++] = global_cycle_count;
+    return (uint8_t)~mosi;
+}
+
+/* Bytes between RAM and a data register on the DREQ `treq`. */
+static void rest_serial_dma(unsigned ch, uint32_t from, uint32_t to, uint32_t count, int out, unsigned treq) {
+    uint32_t base = DMA_BASE + ch * DMA_CH_STRIDE;
+    mem_write32(base + DMA_CH_READ_ADDR, from);
+    mem_write32(base + DMA_CH_WRITE_ADDR, to);
+    mem_write32(base + DMA_CH_TRANS_COUNT, count);
+    uint32_t incr = out ? DMA_CTRL_INCR_READ
+                        : membus_rp2350_mode ? DMA_CTRL_RP2350_INCR_WRITE : DMA_CTRL_INCR_WRITE;
+    mem_write32(base + DMA_CH_CTRL_TRIG, DMA_CTRL_EN | incr | (membus_rp2350_mode
+        ? (treq << DMA_CTRL_RP2350_TREQ_SEL_SHIFT) | (ch << DMA_CTRL_RP2350_CHAIN_TO_SHIFT)
+        : (treq << DMA_CTRL_TREQ_SEL_SHIFT) | (ch << DMA_CTRL_CHAIN_TO_SHIFT)));
+}
+
+static int rest_dma_done(void) {
+    uint32_t busy = membus_rp2350_mode ? DMA_CTRL_RP2350_BUSY : DMA_CTRL_BUSY;
+    return !((mem_read32(DMA_BASE + DMA_CH_CTRL_TRIG) |
+              mem_read32(DMA_BASE + DMA_CH_STRIDE + DMA_CH_CTRL_TRIG)) & busy);
+}
+
+/* Time passes as in the run loop: to the next request, then cycle by cycle. */
+static uint64_t rest_run(int most) {
+    uint64_t start = global_cycle_count;
+    while (!rest_dma_done() && most--) {
+        uint32_t due = dma_has_work() ? 1 : dma_wait_cycles();
+        global_cycle_count += due == UINT32_MAX || due == 0 ? 1 : due;
+        dma_tick();
+    }
+    return global_cycle_count - start;
+}
+
+static void rest_serial(int rp2350) {
+    reset_cpu();
+    membus_rp2350_mode = rp2350;
+    dma_init();
+    dma_set_paced(1);
+    unsigned first = rp2350 ? 24 : 16;
+    uint32_t spi = rp2350 ? RP2350_SPI0_BASE : SPI0_BASE, uart = rp2350 ? RP2350_UART1_BASE : UART1_BASE;
+    uint32_t src = RAM_BASE + 0x1000, dst = RAM_BASE + 0x2000;
+    for (uint32_t i = 0; i < 4; i++) mem_write8(src + i, (uint8_t)(0x10 + i));
+
+    /* SPI0, 8 bits, prescale 2 x (4 + 1): a frame is 80 cycles. */
+    spi_attach_device(0, rest_spi_reply, NULL, NULL);
+    rest_spi_bytes = 0;
+    mem_write32(spi + SPI_SSPCR0, (4u << 8) | 7u);
+    mem_write32(spi + SPI_SSPCPSR, 2);
+    mem_write32(spi + SPI_SSPCR1, SPI_CR1_SSE);
+    rest_serial_dma(0, src, spi + SPI_SSPDR, 4, 1, first);
+    rest_serial_dma(1, spi + SPI_SSPDR, dst, 4, 0, first + 1);
+    ASSERT_EQ(0, dma_has_work(), "no request without TXDMAE");
+    ASSERT_EQ(UINT32_MAX, dma_wait_cycles(), "and none is due");
+    mem_write32(spi + SPI_SSPDMACR, 3);
+    ASSERT_EQ(1, dma_has_work(), "the wire is free");
+    rest_run(1000);
+    ASSERT_TRUE(rest_dma_done(), "both channels are done");
+    ASSERT_EQ(4, rest_spi_bytes, "four bytes out");
+    for (int i = 1; i < 4; i++)
+        ASSERT_TRUE(rest_spi_at[i] - rest_spi_at[i - 1] >= 79 && rest_spi_at[i] - rest_spi_at[i - 1] <= 81,
+                    "at the bit rate of the block");
+    for (uint32_t i = 0; i < 4; i++) ASSERT_EQ((uint8_t)~(0x10 + i), mem_read8(dst + i), "the reply in RAM");
+    ASSERT_TRUE(mem_read32(spi + SPI_SSPSR) & SPI_SSPSR_BSY, "the last frame is on the wire");
+    global_cycle_count += 80;
+    ASSERT_EQ(0, mem_read32(spi + SPI_SSPSR) & SPI_SSPSR_BSY, "and gone");
+    spi_detach_all_devices();
+
+    /* UART1, 8N1 at the divisor 2 32/64: a frame is 400 cycles. */
+    mem_write32(uart + UART_IBRD, 2);
+    mem_write32(uart + UART_FBRD, 32);
+    mem_write32(uart + UART_LCR_H, 3u << 5);
+    mem_write32(uart + UART_CR, UART_CR_UARTEN | UART_CR_TXE);
+    mem_write32(uart + UART_DMACR, 3);
+    for (uint32_t i = 0; i < 4; i++) mem_write8(src + i, '.');
+    rest_serial_dma(0, src, uart + UART_DR, 4, 1, first + 6);
+    uint64_t took = rest_run(1000);
+    ASSERT_EQ(4, uart_state[1].tx_activity, "four characters out");
+    ASSERT_TRUE(took >= 1200 && took <= 1204, "at the baud rate");
+    rest_serial_dma(1, uart + UART_DR, dst, 2, 0, first + 7);
+    ASSERT_EQ(0, dma_has_work(), "nothing received");
+    uart_rx_push(1, 'h');
+    ASSERT_EQ(1, dma_has_work(), "a character came");
+    rest_run(3);
+    ASSERT_EQ(0, dma_has_work(), "taken, waits for the next");
+    uart_rx_push(1, 'i');
+    rest_run(3);
+    ASSERT_TRUE(rest_dma_done(), "both are here");
+    ASSERT_EQ('h', mem_read8(dst), "first");
+    ASSERT_EQ('i', mem_read8(dst + 1), "second");
+    dma_set_paced(0);
+    membus_rp2350_mode = 0;
+    dma_init();
+    PASS();
+}
+
+TEST(test_dma_serial_requests_rp2040) { rest_serial(0); }
+TEST(test_dma_serial_requests_rp2350) { rest_serial(1); }
 
 /* ========================================================================
  * Internal GATT responder tests (no guest needed: drive the ATT handler
@@ -10331,7 +10584,7 @@ TEST(test_m33_dsp_scalar) {
     cpu.r[1] = 0x7FFF7FFF; cpu.r[2] = 0x00020002; cpu.xpsr &= ~(1u << 27);
     thumb32_step(0x1000, 0xFA91, 0xF012);
     ASSERT_EQ(0x7FFF7FFF, cpu.r[0], "QADD16 saturates");
-    ASSERT_TRUE(cpu.xpsr & (1u << 27), "QADD16 sets Q flag");
+    ASSERT_EQ(0, cpu.xpsr & (1u << 27), "the parallel sums leave Q alone");
     cpu.r[1] = 0x01010101; cpu.r[2] = 0x01010101;
     thumb32_step(0x1000, 0xFA81, 0xF012); /* qadd8 */
     ASSERT_EQ(0x02020202, cpu.r[0], "QADD8");
@@ -10358,6 +10611,161 @@ TEST(test_m33_dsp_scalar) {
     thumb32_step(0x1000, 0xF321, 0x0007); /* ssat16 #8 */
     ASSERT_EQ(0x007F007F, cpu.r[0], "SSAT16");
     ASSERT_TRUE(cpu.xpsr & (1u << 27), "SSAT16 sets Q");
+    PASS();
+}
+
+TEST(test_m33_reference) {
+    /* Each instruction of the DSP extension and of the FPU, three cases
+     * with the results of QEMU's Cortex-M33 (tests/m33_reference). */
+    static const struct {
+        int fp; uint16_t upper, lower;
+        uint32_t n, m, a, d, flags, want_d, want_a, want_flags;
+    } rows[] = {
+#include "m33_reference/rows.inc"
+    };
+    int arm = membus_rp2350_arm, wrong = 0;
+    membus_rp2350_arm = 1;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uint32_t d, a, flags;
+        reset_cpu();
+        cpu.control = CONTROL_FPCA;
+        cpu.xpsr = 0x01000000u | (rows[i].fp ? rows[i].a : rows[i].flags);
+        if (rows[i].fp) {
+            cpu.vfp_s[2] = rows[i].n; cpu.vfp_s[5] = rows[i].m; cpu.vfp_s[8] = rows[i].d;
+            cpu.vfp_fpscr = rows[i].flags;
+        } else {
+            cpu.r[1] = rows[i].n; cpu.r[2] = rows[i].m; cpu.r[3] = rows[i].a; cpu.r[4] = rows[i].d;
+        }
+        int known = thumb32_step(RAM_BASE + 0x1000, rows[i].upper, rows[i].lower);
+        d = rows[i].fp ? cpu.vfp_s[8] : cpu.r[4];
+        a = rows[i].fp ? cpu.xpsr & 0xF80F0000u : cpu.r[3];
+        flags = rows[i].fp ? cpu.vfp_fpscr : cpu.xpsr & 0xF80F0000u;
+        if (known && d == rows[i].want_d && a == rows[i].want_a && flags == rows[i].want_flags) continue;
+        if (!wrong++)
+            printf("    %04X %04X n=%08X m=%08X a=%08X d=%08X flags=%08X: %s d %08X want %08X, a %08X want %08X, flags %08X want %08X\n",
+                   rows[i].upper, rows[i].lower, rows[i].n, rows[i].m, rows[i].a, rows[i].d, rows[i].flags,
+                   known ? "executed" : "unknown", d, rows[i].want_d, a, rows[i].want_a, flags, rows[i].want_flags);
+    }
+    membus_rp2350_arm = arm;
+    ASSERT_EQ(0, wrong, "rows that differ from the reference");
+    PASS();
+}
+
+TEST(test_m33_fp_exception_frame) {
+    /* Code that has used the FPU gets S0-S15 and FPSCR saved above the
+     * basic frame, EXC_RETURN tells it by bit 4 = 0; an interrupt handler
+     * may use the FPU without a trace in the interrupted code. */
+    int arm = membus_rp2350_arm;
+    membus_rp2350_arm = 1;
+    reset_cpu();
+    install_vector_handler(16, FLASH_BASE + 0x260);
+    install_vector_handler(17, FLASH_BASE + 0x280);
+    uint32_t sp = cpu.r[13];
+
+    cpu_exception_entry(16);
+    ASSERT_EQ(0xFFFFFFF9u, cpu.r[14], "no FPU used: the basic frame");
+    ASSERT_EQ(sp - 0x20, cpu.r[13], "of 32 bytes");
+    cpu_exception_return(cpu.r[14]);
+
+    for (int i = 0; i < 32; i++) cpu.vfp_s[i] = 0x40000000u + (uint32_t)i;
+    thumb32_step(RAM_BASE + 0x1000, 0xEEB4, 0x0A60);   /* vcmp.f32 s0, s1 */
+    ASSERT_TRUE(cpu.control & CONTROL_FPCA, "an FP instruction sets CONTROL.FPCA");
+    ASSERT_EQ(0x80000000u, cpu.vfp_fpscr, "s0 < s1");
+    cpu.r[14] = 0x12345678u;
+    cpu_exception_entry(16);
+    ASSERT_EQ(0xFFFFFFE9u, cpu.r[14], "FPU used: the extended frame");
+    ASSERT_EQ(sp - 0x68, cpu.r[13], "of 104 bytes");
+    ASSERT_EQ(0, cpu.control & CONTROL_FPCA, "the handler starts without FP state");
+    ASSERT_EQ(0x40000003u, mem_read32(cpu.r[13] + 0x20 + 3 * 4), "S3 above the basic frame");
+    ASSERT_EQ(0x80000000u, mem_read32(cpu.r[13] + 0x60), "FPSCR above S15");
+
+    /* The handler computes, another interrupt comes in and computes too. */
+    thumb32_step(RAM_BASE + 0x1000, 0xEE30, 0x0A20);   /* vadd.f32 s0, s0, s1 */
+    ASSERT_EQ(0, cpu.vfp_fpscr, "a new FP context has the default FPSCR");
+    uint32_t sum = cpu.vfp_s[0];
+    cpu_exception_entry(17);
+    ASSERT_EQ(0xFFFFFFE9u, cpu.r[14], "nested: extended again");
+    thumb32_step(RAM_BASE + 0x1000, 0xEE30, 0x0A20);
+    ASSERT_TRUE(cpu.vfp_s[0] != sum, "the nested handler changes s0");
+    cpu_exception_return(cpu.r[14]);
+    ASSERT_EQ(sum, cpu.vfp_s[0], "s0 of the outer handler is back");
+    ASSERT_TRUE(cpu.control & CONTROL_FPCA, "with its FP state");
+
+    cpu_exception_return(0xFFFFFFE9u);
+    ASSERT_EQ(sp, cpu.r[13], "SP restored");
+    ASSERT_EQ(0x12345678u, cpu.r[14], "LR restored");
+    for (int i = 0; i < 32; i++) ASSERT_EQ(0x40000000u + (uint32_t)i, cpu.vfp_s[i], "S register restored");
+    ASSERT_EQ(0x80000000u, cpu.vfp_fpscr, "FPSCR restored");
+    ASSERT_TRUE(cpu.control & CONTROL_FPCA, "FPCA restored");
+
+    /* A tail-chained handler returns through the frame of the first. */
+    nvic_enable_irq(1);
+    cpu_exception_entry(16);
+    nvic_set_pending(1);
+    cpu_exception_return(cpu.r[14]);
+    ASSERT_EQ(17, cpu.current_irq, "tail-chained");
+    ASSERT_EQ(0xFFFFFFE9u, cpu.r[14], "still the extended frame");
+    cpu_exception_return(cpu.r[14]);
+    ASSERT_EQ(sp, cpu.r[13], "SP restored after the chain");
+    ASSERT_EQ(0x40000000u, cpu.vfp_s[0], "s0 restored after the chain");
+    membus_rp2350_arm = arm;
+    PASS();
+}
+
+TEST(test_exception_frame_alignment) {
+    /* The frame starts on a double word; bit 9 of the stacked xPSR brings
+     * an SP that did not back (CCR.STKALIGN, always 1 on the M0+). */
+    reset_cpu();
+    install_vector_handler(16, FLASH_BASE + 0x260);
+    uint32_t sp = (cpu.r[13] & ~7u) - 4, xpsr = cpu.xpsr;
+    cpu.r[13] = sp;
+    cpu_exception_entry(16);
+    ASSERT_EQ(sp - 0x24, cpu.r[13], "aligned to 8 bytes");
+    ASSERT_EQ(xpsr | 0x200u, mem_read32(cpu.r[13] + 0x1C), "stacked xPSR marks the padding");
+    cpu_exception_return(0xFFFFFFF9u);
+    ASSERT_EQ(sp, cpu.r[13], "SP restored");
+    ASSERT_EQ(xpsr, cpu.xpsr, "xPSR restored");
+    PASS();
+}
+
+TEST(test_m33_ldr_pc_exception_return) {
+    /* A handler that saved LR alone ends with LDR PC, [SP], #4. */
+    reset_cpu();
+    install_vector_handler(16, FLASH_BASE + 0x260);
+    uint32_t sp = cpu.r[13], pc = cpu.r[15];
+    cpu_exception_entry(16);
+    cpu.r[13] -= 4;
+    mem_write32(cpu.r[13], cpu.r[14]);
+    thumb32_step(FLASH_BASE + 0x260, 0xF85D, 0xFB04);
+    ASSERT_EQ(pc, cpu.r[15], "back in the interrupted code");
+    ASSERT_EQ(sp, cpu.r[13], "SP restored");
+    ASSERT_EQ(0xFFFFFFFFu, cpu.current_irq, "thread mode");
+    PASS();
+}
+
+TEST(test_shift_by_zero_sets_nz) {
+    /* LSLS / LSRS / ASRS / RORS by a register that holds 0 (or 256): the
+     * value and C stay, N and Z are those of the value. MOVS R0, R0 (0000)
+     * is LSLS R0, R0, #0: it sets them too. */
+    static void (*const shift[4])(uint16_t) = { instr_lsls_reg, instr_lsrs_reg, instr_asrs_reg, instr_rors_reg };
+    for (int i = 0; i < 4; i++) {
+        reset_cpu();
+        cpu.r[0] = 0x80000001u; cpu.r[1] = 0x100;
+        cpu.xpsr = 0x61000000u;                       /* Z C */
+        shift[i](0x0008);
+        ASSERT_EQ(0x80000001u, cpu.r[0], "value stays");
+        ASSERT_EQ(0xA0000000u, cpu.xpsr & 0xF0000000u, "N of the value, C stays");
+    }
+    cpu.r[0] = 0x80000000u;
+    cpu.xpsr = 0x01000000u;
+    instr_shift_logical_right(0x0800);                 /* lsrs r0, r0, #32 */
+    ASSERT_EQ(0x60000000u, cpu.xpsr & 0xF0000000u, "bit 31 goes to C, the rest is 0");
+    cpu.r[15] = RAM_BASE + 0x1000;
+    mem_write16(cpu.r[15], 0x0000);
+    cpu.r[0] = 0x80000000u;
+    cpu_step();
+    ASSERT_EQ(0xA0000000u, cpu.xpsr & 0xF0000000u, "MOVS R0, R0 sets N, clears Z");
+    ASSERT_EQ(RAM_BASE + 0x1002, cpu.r[15], "one halfword");
     PASS();
 }
 
@@ -11676,6 +12084,11 @@ int main(void) {
     RUN_TEST(test_cyw43_gspi_embassy);
     RUN_TEST(test_cyw43_gspi_pico_sdk_dma);
     RUN_TEST(test_cyw43_gspi_embassy_dma);
+    RUN_TEST(test_pio_rest_keeps_the_clock_phase);
+    RUN_TEST(test_pio_rest_wakes_on_pins_and_flags);
+    RUN_TEST(test_dma_waits_for_its_request);
+    RUN_TEST(test_dma_serial_requests_rp2040);
+    RUN_TEST(test_dma_serial_requests_rp2350);
     END_CATEGORY("CYW43 gSPI");
 
     BEGIN_CATEGORY("BT GATT Responder");
@@ -11804,6 +12217,11 @@ int main(void) {
     RUN_TEST(test_m33_sau_regions);
     RUN_TEST(test_m33_mpu_regions);
     RUN_TEST(test_m33_dsp_scalar);
+    RUN_TEST(test_m33_reference);
+    RUN_TEST(test_m33_fp_exception_frame);
+    RUN_TEST(test_exception_frame_alignment);
+    RUN_TEST(test_m33_ldr_pc_exception_return);
+    RUN_TEST(test_shift_by_zero_sets_nz);
     RUN_TEST(test_m33_mve_vector);
     END_CATEGORY("Cortex-M33");
 
