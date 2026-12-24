@@ -77,6 +77,8 @@ uint32_t pwm_wrap_cycles(int slice);
 void pwm_input_changed(uint8_t pin);
 /* Level of PWM_IRQ_WRAP_n (RP2040 has only 0). */
 int pwm_irq_line(int n);
+/* Cycles to the first wrap that requests an interrupt, UINT32_MAX without one */
+uint32_t pwm_irq_cycles(void);
 int pwm_match(uint32_t addr);
 
 /* JS tap: frequency/duty readback for servo/LED/buzzer cells.

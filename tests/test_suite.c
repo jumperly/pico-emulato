@@ -12394,6 +12394,180 @@ CHIP_TEST(test_rom_usb_boot, ON_RP2040) {
     PASS();
 }
 
+/* A program that waits awake comes to the end of its wait at the same cycle and
+ * with the same registers whether every iteration runs or cpu_step_live() takes
+ * them at once. */
+typedef struct {
+    uint64_t cycles;
+    uint32_t steps[2], pc1, r[15], xpsr, calls;
+} waited_t;
+
+#define WAIT_CODE  (RAM_BASE + 0x400)
+#define WAIT_CODE1 (RAM_BASE + 0x480)
+#define WAIT_FLAG  (RAM_BASE + 0x600)
+
+static waited_t wait_run(const uint16_t *code, uint32_t n, void (*prepare)(void), int at_once) {
+    waited_t w = { 0 };
+    chip_begin(membus_rp2350_mode ? ON_RP2350 : ON_RP2040);
+    timing_set_clock_mhz(150);
+    systick_reset();
+    for (int c = 0; c < 2; c++) {
+        cores[c].xpsr = 0x01000000;
+        cores[c].current_irq = 0xFFFFFFFF;
+        cores[c].vtor = RAM_BASE;
+        cores[c].r[13] = RAM_BASE + 0x3000 + 0x1000u * (uint32_t)c;
+        cores[c].is_halted = c;
+    }
+    for (uint32_t i = 0; i < n; i++) mem_write16(WAIT_CODE + 2 * i, code[i]);
+    cores[CORE0].r[15] = WAIT_CODE;
+    mem_write32(WAIT_FLAG, 0);
+    prepare();
+    uint64_t start = global_cycle_count;
+    int turn = 0;
+    do {
+        cpu_wait_end = at_once ? start + 1000000 : 0;
+        cpu_step_live(turn);
+        if (!cores[turn ^ 1].is_halted) turn ^= 1;
+        w.calls++;
+        cpu_leave_live();
+    } while (cores[CORE0].r[15] != WAIT_CODE + 2 * n && w.calls < 100000);
+    cpu_wait_end = 0;
+    w.cycles = global_cycle_count - start;
+    w.steps[0] = cores[CORE0].step_count;
+    w.steps[1] = cores[CORE1].step_count;
+    w.pc1 = cores[CORE1].r[15];
+    w.xpsr = cores[CORE0].xpsr;
+    memcpy(w.r, cores[CORE0].r, sizeof(w.r));
+    timing_set_clock_mhz(1);
+    return w;
+}
+
+static uint32_t wait_timer(void) { return by_chip(TIMER_BASE, 0x400B0000u) + 0x28; }
+
+/* The loop of rp235x-hal: ldr r1, [TIMERAWL]; subs; cmp; bls */
+static void wait_40_us(void) {
+    cores[CORE0].r[0] = wait_timer();
+    cores[CORE0].r[3] = 40;
+}
+/* cortex_m::asm::delay */
+static void wait_10000_rounds(void) { cores[CORE0].r[4] = 10000; }
+/* cortex_m::delay::Delay: COUNTFLAG of the SysTick */
+static void wait_systick(void) {
+    cores[CORE0].r[0] = 0xE000E010u;
+    mem_write32(0xE000E014u, 4999);
+    mem_write32(0xE000E018u, 0);
+    mem_write32(0xE000E010u, 5);
+}
+/* A flag that the handler of a PWM interrupt sets */
+static void wait_pwm_wraps(void) {
+    static const uint16_t handler[] = { 0x6801, 0x3101, 0x6001, 0x602E, 0x4770 };
+    uint32_t pwm = by_chip(PWM_BASE, 0x400A8000u), irq = by_chip(4, 8), at = RAM_BASE + 0x500;
+    for (uint32_t i = 0; i < 5; i++) mem_write16(at + 2 * i, handler[i]);
+    mem_write32(RAM_BASE + 4 * (16 + irq), at | 1u);
+    mem_write32(0xE000E100u, 1u << irq);
+    mem_write32(pwm + 0x10, 1233);
+    mem_write32(pwm + by_chip(0xA8, 0xF8), 1);
+    mem_write32(pwm, 1);
+    cores[CORE0].r[0] = WAIT_FLAG;
+    cores[CORE0].r[5] = pwm + by_chip(0xA4, 0xF4);
+    cores[CORE0].r[6] = 1;
+}
+/* Core 1 looks at a word meanwhile: ldr r1, [r0]; cmp r1, #1; beq; b */
+static void wait_40_us_beside(void) {
+    static const uint16_t other[] = { 0x6801, 0x2901, 0xD0FC, 0xE7FB };
+    for (uint32_t i = 0; i < 4; i++) mem_write16(WAIT_CODE1 + 2 * i, other[i]);
+    wait_40_us();
+    cores[CORE1].r[0] = WAIT_FLAG;
+    cores[CORE1].r[15] = WAIT_CODE1;
+    cores[CORE1].is_halted = 0;
+}
+/* Core 1 counts rounds, then sets the flag: subs r4, #1; bne; str r5, [r0]; b . */
+static void wait_core1(void) {
+    static const uint16_t other[] = { 0x3C01, 0xD1FD, 0x6005, 0xE7FE };
+    for (uint32_t i = 0; i < 4; i++) mem_write16(WAIT_CODE1 + 2 * i, other[i]);
+    cores[CORE0].r[0] = cores[CORE1].r[0] = WAIT_FLAG;
+    cores[CORE1].r[4] = 2000;
+    cores[CORE1].r[5] = 3;
+    cores[CORE1].r[15] = WAIT_CODE1;
+    cores[CORE1].is_halted = 0;
+}
+/* A loop that does something: it counts in memory, its registers stay equal. */
+static void wait_counting(void) {
+    cores[CORE0].r[0] = WAIT_FLAG;
+    cores[CORE0].r[3] = 500;
+}
+
+static void waiting_loops(void) {
+    static const uint16_t timer[] = { 0x6801, 0x1A89, 0x4299, 0xD9FB };
+    static const uint16_t rounds[] = { 0x3C01, 0xD1FD };
+    static const uint16_t flag16[] = { 0x6801, 0x03C9, 0xD5FC };
+    static const uint16_t wraps[] = { 0x6801, 0x2903, 0xD1FC };
+    static const uint16_t counting[] = { 0x6801, 0x3101, 0x6001, 0x4299, 0x4621, 0xD1F9 };
+    static const struct {
+        const char *name;
+        const uint16_t *code;
+        uint32_t n;
+        void (*prepare)(void);
+        uint32_t share; /* of the calls that is enough, 1 = every instruction runs */
+        uint64_t least, most;
+    } wait[] = {
+        { "the microsecond timer", timer, 4, wait_40_us, 4, 6000, 6160 },
+        { "a count of rounds", rounds, 2, wait_10000_rounds, 8, 29999, 29999 },
+        { "SysTick", flag16, 3, wait_systick, 4, 5000, 5012 },
+        { "a flag of an interrupt", wraps, 3, wait_pwm_wraps, 4, 3 * 1234, 3 * 1234 + 60 },
+        { "both cores", timer, 4, wait_40_us_beside, 3, 6000, 6160 },
+        { "a flag of core 1", wraps, 3, wait_core1, 3, 6600, 6700 },
+        { "a loop that stores", counting, 6, wait_counting, 1, 4499, 4499 },
+    };
+    for (uint32_t i = 0; i < sizeof(wait) / sizeof(wait[0]); i++) {
+        waited_t all = wait_run(wait[i].code, wait[i].n, wait[i].prepare, 0);
+        waited_t once = wait_run(wait[i].code, wait[i].n, wait[i].prepare, 1);
+        ASSERT_TRUE(all.cycles >= wait[i].least && all.cycles <= wait[i].most, wait[i].name);
+        ASSERT_TRUE(once.cycles == all.cycles, wait[i].name);
+        ASSERT_EQ(all.steps[0], once.steps[0], "instructions");
+        ASSERT_EQ(all.steps[1], once.steps[1], "instructions of core 1");
+        ASSERT_EQ(all.pc1, once.pc1, "PC of core 1");
+        ASSERT_EQ(all.xpsr, once.xpsr, "flags");
+        ASSERT_TRUE(!memcmp(all.r, once.r, sizeof(all.r)), "registers");
+        if (wait[i].share == 1) ASSERT_EQ(all.calls, once.calls, "nothing to take at once");
+        else ASSERT_TRUE(once.calls * wait[i].share < all.calls, wait[i].name);
+    }
+    PASS();
+}
+CHIP_TEST(test_waiting_loops_rp2040, ON_RP2040) { waiting_loops(); }
+CHIP_TEST(test_waiting_loops_rp2350, ON_RP2350) { waiting_loops(); }
+
+/* A wait does not run past the end the host asked for: the first instruction
+ * boundary at or after it is the same. */
+static void wait_ends_with_the_run(void) {
+    static const uint16_t rounds[] = { 0x3C01, 0xD1FD };
+    waited_t all = wait_run(rounds, 2, wait_10000_rounds, 0);
+    (void)all;
+    for (uint32_t run = 95; run < 101; run++) {
+        chip_begin(membus_rp2350_mode ? ON_RP2350 : ON_RP2040);
+        timing_set_clock_mhz(150);
+        cores[CORE0].xpsr = 0x01000000;
+        cores[CORE0].current_irq = 0xFFFFFFFF;
+        cores[CORE1].is_halted = 1;
+        cores[CORE0].r[15] = WAIT_CODE;
+        cores[CORE0].r[4] = 10000;
+        mem_write16(WAIT_CODE, rounds[0]);
+        mem_write16(WAIT_CODE + 2, rounds[1]);
+        uint64_t start = global_cycle_count;
+        cpu_wait_end = start + run;
+        while (global_cycle_count < cpu_wait_end) cpu_step_live(CORE0);
+        cpu_leave_live();
+        cpu_wait_end = 0;
+        /* An iteration ends after 1 and after 3 cycles. */
+        uint32_t due = run % 3 == 2 ? run + 1 : run;
+        ASSERT_EQ(due, (uint32_t)(global_cycle_count - start), "the boundary");
+        ASSERT_EQ(10000 - (due + 2) / 3, cores[CORE0].r[4], "the rounds done");
+        timing_set_clock_mhz(1);
+    }
+    PASS();
+}
+CHIP_TEST(test_wait_ends_with_the_run, ON_RP2350) { wait_ends_with_the_run(); }
+
 /* A call through a null function pointer, a return to an even address and
  * loads of one into PC: bit 0 clears EPSR.T, and the next instruction faults
  * (ARMv6-M ARM and ARMv8-M ARM, BXWritePC; UFSR.INVSTATE). */
@@ -13359,6 +13533,9 @@ int main(void) {
     RUN_TEST(test_even_address_rp2040);
     RUN_TEST(test_even_address_rp2350);
     RUN_TEST(test_rom_reboot);
+    RUN_TEST(test_waiting_loops_rp2040);
+    RUN_TEST(test_waiting_loops_rp2350);
+    RUN_TEST(test_wait_ends_with_the_run);
     RUN_TEST(test_trng_interrupt);
     RUN_TEST(test_sha256_digest);
     END_CATEGORY("Blocks by the Datasheets");

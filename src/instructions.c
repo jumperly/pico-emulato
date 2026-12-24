@@ -993,6 +993,7 @@ void instr_isb(uint32_t instr) { (void)instr; }
 
 void instr_wfi(uint16_t instr) {
     (void)instr;
+    cpu_effects++;
     /* Mark active core as sleeping — dual_core_step will skip until interrupt */
     int c = get_active_core();
     if (c < NUM_CORES) {

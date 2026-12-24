@@ -81,6 +81,7 @@ static void gpio_put_in(uint32_t pin, uint32_t level) {
     uint32_t *in = pin < 32 ? &gpio_state.gpio_in : &gpio_state.gpio_in_hi;
     uint32_t bit = 1u << (pin & 31u);
     *in = level ? *in | bit : *in & ~bit;
+    cpu_outside++;
 }
 
 static void gpio_from_outside(uint32_t pin, uint32_t level) {

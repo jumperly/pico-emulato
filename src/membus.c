@@ -1332,6 +1332,19 @@ static uint32_t rp2350_flash_window_read(uint32_t addr) {
     return val;
 }
 
+/* Registers that answer a read alike until time or the circuit changes them,
+ * and that a read leaves as they are: what a waiting loop looks at. */
+static int read_repeats(uint32_t addr) {
+    uint32_t block = addr & ~0x3FFFu, reg = addr & 0xFFFu;
+    if (addr >= SIO_BASE && addr < SIO_BASE + 0x50u) return 1; /* CPUID and the GPIO */
+    if (block == (membus_rp2350_mode ? 0x400B0000u : TIMER_BASE)) return 1;
+    if (block == 0x400B8000u) return membus_rp2350_mode; /* TIMER1 */
+    if (addr == SYST_CSR) return !(systick_states[get_active_core()].csr & (1u << 16));
+    if (addr >= 0xE000E100u && addr < 0xE000ED40u) return 1; /* NVIC, ICSR */
+    if (block == (membus_rp2350_mode ? 0x40028000u : 0x40014000u)) return 1; /* IO_BANK0 */
+    return uart_match(addr) >= 0 && (reg == UART_FR || reg == UART_RIS || reg == UART_MIS);
+}
+
 void mem_write32(uint32_t addr, uint32_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 4);
@@ -1344,10 +1357,14 @@ void mem_write32(uint32_t addr, uint32_t val) {
 
     /* Fast path: RAM writes are the most common case */
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
-        uint32_t offset = addr - active_ram_base;
-        memcpy(&get_ram()[offset], &val, 4);
-        icache_invalidate_addr(addr);
-        jit_invalidate_addr(addr);
+        uint32_t offset = addr - active_ram_base, old;
+        memcpy(&old, &get_ram()[offset], 4);
+        if (old != val) {
+            cpu_effects++;
+            memcpy(&get_ram()[offset], &val, 4);
+            icache_invalidate_addr(addr);
+            jit_invalidate_addr(addr);
+        }
         if (__builtin_expect(watch_count > 0, 0)) watch_check_write(addr, val, 4);
         if (__builtin_expect(mem_heatmap_enabled, 0)) mem_heatmap_record_write(addr);
         return;
@@ -1361,6 +1378,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) return;
     if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) return;
     if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) return;
+    cpu_effects++;
 
     /* XIP cache control registers */
     int xip_offset = xip_ctrl_offset(addr);
@@ -1776,6 +1794,7 @@ static void io_write_narrow(uint32_t addr, uint32_t val, unsigned bytes) {
 }
 
 void mem_write16(uint32_t addr, uint16_t val) {
+    cpu_effects++;
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 2);
     arm_excl_observe_store(get_active_core(), addr);
@@ -1815,6 +1834,7 @@ void mem_write16(uint32_t addr, uint16_t val) {
 }
 
 void mem_write8(uint32_t addr, uint8_t val) {
+    cpu_effects++;
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 1);
     arm_excl_observe_store(get_active_core(), addr);
@@ -1903,6 +1923,7 @@ uint32_t mem_read32(uint32_t addr) {
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
+    if (!read_repeats(addr)) cpu_effects++;
 
     /* XIP cache control registers */
     int xip_offset = xip_ctrl_offset(addr);
@@ -2150,6 +2171,7 @@ uint16_t mem_read16(uint32_t addr) {
         memcpy(&val, &get_ram()[offset], 2);
         return val;
     }
+    if (!read_repeats(addr & ~3u)) cpu_effects++;
 
     /* NVIC registers - align to 32-bit boundary for subword access */
     if (addr >= NVIC_BASE && addr < NVIC_BASE + 0x1000) {
@@ -2242,6 +2264,7 @@ uint8_t mem_read8(uint32_t addr) {
     if (addr >= active_ram_base && addr < active_ram_base + active_ram_size) {
         return get_ram()[addr - active_ram_base];
     }
+    if (!read_repeats(addr & ~3u)) cpu_effects++;
 
     /* NVIC registers - align to 32-bit boundary for byte access */
     if (addr >= NVIC_BASE && addr < NVIC_BASE + 0x1000) {

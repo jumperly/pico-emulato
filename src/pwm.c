@@ -275,6 +275,16 @@ uint32_t pwm_wrap_cycles(int slice) {
     return cycles > UINT32_MAX ? UINT32_MAX : cycles ? (uint32_t)cycles : 1u;
 }
 
+uint32_t pwm_irq_cycles(void) {
+    uint32_t left = UINT32_MAX;
+    uint32_t slices = (pwm_state.inte | (membus_rp2350_mode ? pwm_state.inte1 : 0u)) & ~pwm_state.intr;
+    for (; slices; slices &= slices - 1) {
+        uint32_t cycles = pwm_wrap_cycles(__builtin_ctz(slices));
+        if (cycles < left) left = cycles;
+    }
+    return left;
+}
+
 /* Counter progression from shared system-clock cycles. Hardware
  * double-buffering of CC and TOP remains separate work. */
 void pwm_tick(uint32_t cycles) {

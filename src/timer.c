@@ -73,6 +73,7 @@ uint32_t timer_next_wakeup_us(void) {
 }
 
 void timer_tick(uint32_t cycles) {
+    cpu_outside++;
     if (timer_state.paused) {
         return;
     }

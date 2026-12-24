@@ -85,6 +85,7 @@ void uart_advance(uint32_t cycles) {
         if (u->rx_rt_ctr == 0) continue;
         u->rx_rt_ctr = u->rx_rt_ctr > cycles ? u->rx_rt_ctr - cycles : 0;
         if (u->rx_rt_ctr == 0 && u->rx_count > 0 && !(u->ris & UART_INT_RT)) {
+            cpu_outside++;
             u->ris |= UART_INT_RT;
             uart_check_irq(i);
         }
@@ -106,6 +107,7 @@ static void uart_check_irq(int uart_num) {
 int uart_rx_push(int uart_num, uint8_t data) {
     if (uart_num < 0 || uart_num > 1) return 0;
     uart_state_t *u = &uart_state[uart_num];
+    cpu_outside++;
 
     if (!uart_rx_room(uart_num)) {
         /* The character is lost. The flag rises at once, and beside the next

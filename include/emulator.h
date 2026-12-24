@@ -419,6 +419,19 @@ void cpu_step_core(int core_id);
  * back. Between the two calls cores[] has old registers of that core. */
 void cpu_step_live(int core_id);
 void cpu_leave_live(void);
+
+/* Waiting loops (cpu.c). cpu_effects counts what instructions did besides
+ * their registers: stores that changed memory, writes to registers, reads that
+ * a register does not answer twice alike, exceptions, events. cpu_outside
+ * counts what changed without an instruction: time, inputs, requests. */
+extern uint64_t cpu_effects, cpu_outside;
+
+/* The cycle up to which cpu_step_live() may take the iterations of a waiting
+ * loop at once; 0 for every instruction one by one. */
+extern uint64_t cpu_wait_end;
+
+/* Cycles in which nothing changes by itself that a program could notice. */
+uint32_t cpu_quiet_cycles(void);
 void cpu_reset_core(int core_id);
 int cpu_is_halted_core(int core_id);
 

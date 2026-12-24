@@ -106,6 +106,7 @@ void systick_reset(void) {
 
 /* The 1 -> 0 transition: COUNTFLAG and, with TICKINT, the exception. */
 static void systick_wrap(systick_state_t *st) {
+    cpu_outside++;
     st->csr |= (1u << 16); /* COUNTFLAG */
     if (st->csr & 2) {
         st->pending = 1;
@@ -903,6 +904,11 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
     }
 }
 
+static void latch_request(int core, uint32_t irq) {
+    if (!nvic_bit_test(nvic_states[core].pending, irq)) cpu_outside++;
+    nvic_bit_set(nvic_states[core].pending, irq);
+}
+
 /* Called by peripherals to signal an interrupt on BOTH cores' NVICs.
  * On real RP2040, the interrupt line goes to both cores' NVICs.
  * Each core independently decides whether to handle based on its own enable mask. */
@@ -924,8 +930,7 @@ void nvic_signal_irq(uint32_t irq) {
         /* Set pending on BOTH cores (shared interrupt line). A core whose
          * handler of it runs samples the level when the handler returns. */
         for (int c = 0; c < 2; c++) {
-            if (!nvic_bit_test(nvic_states[c].iabr, irq))
-                nvic_bit_set(nvic_states[c].pending, irq);
+            if (!nvic_bit_test(nvic_states[c].iabr, irq)) latch_request(c, irq);
         }
         corepool_wake_cores();
     }
@@ -942,7 +947,7 @@ void nvic_signal_irq_core(int core, uint32_t irq) {
         last_irq_signal = irq;
         if (__builtin_expect(irq_latency_enabled, 0))
             irq_latency_pend(irq);
-        nvic_bit_set(nvic_states[core].pending, irq);
+        latch_request(core, irq);
         corepool_wake_cores();
     }
 }

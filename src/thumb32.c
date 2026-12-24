@@ -2189,6 +2189,7 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
     pc_updated = 1;
 
     uint8_t top5 = upper >> 11;  /* bits[15:11] of upper */
+    if ((upper & 0xEC00) == 0xEC00) cpu_effects++; /* the coprocessors have registers of their own */
 
     /* ------------------------------------------------------------------ */
     /* Group 11101: E8xx-EFxx                                              */

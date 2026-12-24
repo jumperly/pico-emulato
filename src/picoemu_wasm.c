@@ -799,6 +799,7 @@ static int picoemu_gdb_service_stopped(void) {
 static uint64_t host_run_end = UINT64_MAX;
 
 int picoemu_step(int n_instructions) {
+    cpu_outside++; /* the host may have changed anything */
     if (host_bus_count) return 0;
     if (timing_config.cycles_per_us == 0)
         timing_set_clock_mhz(1);
@@ -956,6 +957,7 @@ int picoemu_step(int n_instructions) {
             extern cpu_state_dual_t cores[2];
             int c0sleep = cores[0].is_wfi || cpu_is_halted_core(0);
             int c1gone = (ncores <= 1 || cpu_is_halted_core(1) || cores[1].is_wfi);
+            int asleep = c0sleep && c1gone;
             if (c0sleep && c1gone) {
                 uint32_t chunk_us = timer_next_wakeup_us();
                 /* TIMER1 (RP2350 SDK alarm-pool home) has its own
@@ -974,14 +976,12 @@ int picoemu_step(int n_instructions) {
                 uint32_t cpus = timing_config.cycles_per_us ?
                     timing_config.cycles_per_us : 1;
                 uint32_t sleep_cycles = chunk_us * cpus;
-                /* Do not fast-forward past a PIO edge or a DMA completion
-                 * while both cores sleep. The same shared clock is used. */
+                /* Not past the next microsecond, a PIO edge, a DMA transfer, a
+                 * PWM interrupt or the time the host asked for. */
                 if (host_buses) {
-                    if (pio_has_work() || dma_has_work() || adc_has_work()) sleep_cycles = 1;
-                    else {
-                        uint32_t due = dma_wait_cycles();
-                        if (due < sleep_cycles) sleep_cycles = due ? due : 1;
-                    }
+                    sleep_cycles = cpu_quiet_cycles();
+                    if (host_run_end - global_cycle_count < sleep_cycles)
+                        sleep_cycles = (uint32_t)(host_run_end - global_cycle_count);
                 }
                 systick_tick_for_core(0, sleep_cycles);
                 if (ncores > 1) systick_tick_for_core(1, sleep_cycles);
@@ -1047,6 +1047,7 @@ int picoemu_step(int n_instructions) {
                 watchdog_advance(cycles, timing_config.cycles_per_us);
                 dma_pace(cycles);
                 if (pio_has_work() || dma_has_work() || adc_has_work()) {
+                    cpu_outside++;
                     if (!cycles) pio_forced_step();
                     for (uint64_t c = 0; c < cycles; ++c) {
                         host_peripheral_tick = 1;
@@ -1065,7 +1066,10 @@ int picoemu_step(int n_instructions) {
                     if (!cores[c].is_wfi) continue;
                     int saved = get_active_core();
                     set_active_core(c);
-                    if (nvic_get_pending_irq() != 0xffffffffu) cores[c].is_wfi = 0;
+                    /* The SysTick of a core that sleeps beside the other one */
+                    if (!asleep) systick_tick((uint32_t)cycles);
+                    if (nvic_get_pending_irq() != 0xffffffffu || systick_states[c].pending)
+                        cores[c].is_wfi = 0;
                     set_active_core(saved);
                 }
                 uart_advance((uint32_t)cycles);
@@ -1119,12 +1123,18 @@ int picoemu_step(int n_instructions) {
  * passed, `steps` steps are done or something happened that the circuit has to
  * see (an edge, a PWM register, a bus request, a reset). Returns the steps: an
  * instruction of one core, or a sleep of both of at most a microsecond. */
+static int host_skips_waits = 1;
 int picoemu_run(int cycles, int steps) {
     host_run_end = global_cycle_count + (uint64_t)(cycles > 0 ? cycles : 1);
+    cpu_wait_end = host_skips_waits ? host_run_end : 0;
     int done = picoemu_step(steps);
     host_run_end = UINT64_MAX;
+    cpu_wait_end = 0;
     return done;
 }
+
+/* 0 runs every instruction of a waiting loop, for a comparison. */
+void picoemu_bridge_skip_waits(int on) { host_skips_waits = on != 0; }
 
 int picoemu_is_halted(void) {
     if (current_arch == ARCH_RV32)

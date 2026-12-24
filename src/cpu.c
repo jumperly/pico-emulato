@@ -22,6 +22,9 @@
 #include "rom.h"
 #include "rtc.h"
 #include "pwm.h"
+#include "pio.h"
+#include "dma.h"
+#include "adc.h"
 #include "corepool.h"
 #include "devtools.h"
 #include "rp2350_rv/rp2350_periph.h"
@@ -1017,11 +1020,13 @@ static uint32_t exc_callee_vec[2][MAX_EXCEPTION_DEPTH];
 void cpu_wait_for_event(void) {
     int c = get_active_core();
     if (c >= NUM_CORES) return;
+    cpu_effects++;
     if (cores[c].event) cores[c].event = 0;
     else cores[c].is_wfi = CORE_SLEEP_WFE;
 }
 
 void cpu_send_event(void) {
+    cpu_effects++;
     for (int i = 0; i < NUM_CORES; i++) {
         if (cores[i].is_wfi == CORE_SLEEP_WFE) cores[i].is_wfi = 0;
         else cores[i].event = 1;
@@ -1030,6 +1035,7 @@ void cpu_send_event(void) {
 
 void cpu_exception_entry(uint32_t vector_num) {
     int ac = get_active_core();
+    cpu_effects++;
     cores[ac].event = 1;
     uint32_t *exception_stack = cores[ac].exception_stack;
     int *p_exception_depth = &cores[ac].exception_depth;
@@ -1451,12 +1457,16 @@ void cpu_bx_write_pc(uint32_t target) {
  * advance the timer by 1 µs.
  * ======================================================================== */
 
+/* Processor cycles of each core, for the cost of a waiting loop. */
+static uint64_t core_cycles[NUM_CORES];
+
 static void __attribute__((hot)) timing_tick(uint32_t cycles) {
     /* Timer and RTC: advance from Core 0 in the normal case, but let the
      * currently executing core own shared time whenever Core 0 is asleep or
      * halted so dual-core workloads do not starve the system timer. */
     int owner_core = get_active_core();
     int advance_shared_time = (owner_core == CORE0);
+    core_cycles[owner_core] += cycles;
 
     if (!advance_shared_time &&
         (num_active_cores == 1 || cores[CORE0].is_wfi || cores[CORE0].is_halted)) {
@@ -1514,6 +1524,7 @@ __attribute__((hot)) void cpu_step(void) {
     if (pc < ROM_SIZE) {
         /* ROM function interception (float/double/flash) */
         if (rom_intercept(pc)) {
+            cpu_effects++;
             timing_tick(4);
             return;
         }
@@ -1522,6 +1533,7 @@ __attribute__((hot)) void cpu_step(void) {
     /* RP2350 ROM alias at 0x08000000 (Cortex-M33 system address space) */
     if (membus_rp2350_mode && pc >= 0x08000000 && pc < 0x08000000 + ROM_SIZE) {
         if (rom_intercept(pc - 0x08000000)) {
+            cpu_effects++;
             timing_tick(4);
             return;
         }
@@ -1739,12 +1751,14 @@ static uint8_t arm_excl_valid[NUM_CORES] = {0, 0};
 
 void arm_excl_set(int core, uint32_t addr) {
     if (core < 0 || core >= NUM_CORES) return;
+    if (!arm_excl_valid[core] || arm_excl_addr[core] != addr) cpu_effects++;
     arm_excl_addr[core] = addr;
     arm_excl_valid[core] = 1;
 }
 
 /* Attempt an exclusive store: 1 = success (stored), 0 = failed (no store). */
 int arm_excl_store(int core, uint32_t addr) {
+    cpu_effects++;
     if (core < 0 || core >= NUM_CORES) return 0;
     if (arm_excl_valid[core] && arm_excl_addr[core] == addr) {
         arm_excl_valid[core] = 0;
@@ -1754,6 +1768,7 @@ int arm_excl_store(int core, uint32_t addr) {
 }
 
 void arm_excl_clear(int core) {
+    cpu_effects++;
     if (core >= 0 && core < NUM_CORES) arm_excl_valid[core] = 0;
 }
 
@@ -2069,6 +2084,147 @@ static void live_store(cpu_state_dual_t *c) {
     c->it_len = cpu.it_len;
 }
 
+/* ========================================================================
+ * Waiting Loops
+ *
+ * A program that waits awake (delay_ms of rp235x-hal, busy_wait_us,
+ * cortex_m::asm::delay, while (!flag)) repeats a few instructions for
+ * milliseconds. An iteration that stored nothing new, read nothing that a
+ * second read answers differently and came back with the same registers will
+ * do the same again until something changes from outside. Such iterations are
+ * taken at once, up to the next change: the program reads the same values at
+ * the same cycles as if each of them had run.
+ * ======================================================================== */
+
+#define WAIT_LOOP_SPAN   1023u /* the farthest jump back that closes a loop, bytes */
+#define WAIT_LOOP_PASSES 8     /* other jumps back before another loop is tried */
+
+uint64_t cpu_effects, cpu_outside, cpu_wait_end;
+
+typedef struct {
+    uint32_t r[16], xpsr, primask, faultmask; /* at the start of an iteration */
+    uint64_t effects, outside;                /* what had happened by then */
+    uint64_t cycles;                          /* core_cycles */
+    uint32_t steps;                           /* step_count */
+    uint32_t length, cost;                    /* instructions and cycles of an iteration that repeats, 0 = not known */
+    uint8_t seen;                             /* the registers are those of the last arrival */
+    uint8_t passes;
+} wait_loop_t;
+static wait_loop_t wait_loops[NUM_CORES];
+
+uint32_t cpu_quiet_cycles(void) {
+    if (pio_has_work() || dma_has_work() || adc_has_work()) return 1;
+    uint32_t acc = timing_config.cycle_accumulator, us = timing_config.cycles_per_us;
+    uint32_t left = acc < us ? us - acc : 1; /* to the next microsecond */
+    uint32_t due = dma_wait_cycles();
+    if (due < left) left = due;
+    due = pwm_irq_cycles();
+    if (due < left) left = due;
+    return left ? left : 1;
+}
+
+/* Cycles of a core until its SysTick reaches 0; one on the reference tick has
+ * none to count. */
+static uint32_t systick_left(int core) {
+    const systick_state_t *st = &systick_states[core];
+    if (!(st->csr & 1)) return UINT32_MAX;
+    if (!(st->csr & 4)) return 0;
+    if (st->cvr) return st->cvr;
+    return st->rvr & 0x00FFFFFFu ? (st->rvr & 0x00FFFFFFu) + 1u : UINT32_MAX;
+}
+
+/* cortex_m::asm::delay, "1: subs rd, #1; bne 1b", counts instead of looking:
+ * the iterations to come that jump back. */
+static uint32_t countdown_left(void) {
+    uint16_t subs = cpu_fetch16_fast(cpu.r[15]);
+    if ((subs & 0xF8FFu) != 0x3801u || cpu_fetch16_fast(cpu.r[15] + 2) != 0xD1FDu) return 0;
+    return cpu.r[(subs >> 8) & 7u] - 1u;
+}
+
+/* Take up to `most` iterations of the running core's loop, each `length`
+ * instructions and `cost` cycles. Returns their number. */
+static uint32_t wait_loop_skip(int core, uint32_t length, uint32_t cost, uint32_t most) {
+    int peer = core ^ 1;
+    wait_loop_t *other = &wait_loops[peer];
+    int asleep = num_active_cores < 2 || cores[peer].is_wfi || cores[peer].is_halted;
+    uint32_t turns = 1, own = cost, others = 0;
+    if (!asleep) {
+        /* Both wait: they run an instruction each in turn, and core 0 makes the
+         * time. After `turns` iterations here the other core is at the same
+         * place of its loop again. */
+        if (!other->length || other->effects != cpu_effects || other->outside != cpu_outside) return 0;
+        uint32_t a = length, b = other->length;
+        while (b) { uint32_t rest = a % b; a = b; b = rest; }
+        turns = other->length / a;
+        own = turns * cost;
+        others = length / a * other->cost;
+    }
+    if (cpu_wait_end <= global_cycle_count) return 0;
+    uint64_t end = cpu_wait_end - global_cycle_count;
+    uint32_t left = cpu_quiet_cycles(), n;
+    if (end < left) left = (uint32_t)end;
+    n = left / (asleep || core == CORE0 ? own : others);
+    if (n > systick_left(core) / own) n = systick_left(core) / own;
+    if (others && n > systick_left(peer) / others) n = systick_left(peer) / others;
+    if (asleep && cores[peer].is_wfi && n > systick_left(peer) / own) n = systick_left(peer) / own;
+    if (n > most / turns) n = most / turns;
+    if (!n) return 0;
+
+    if (!asleep) {
+        set_active_core(peer);
+        timing_tick(n * others);
+        set_active_core(core);
+        cores[peer].step_count += n * turns * length;
+        other->steps += n * turns * length;
+        other->cycles += n * others;
+    }
+    timing_tick(n * own);
+    cpu.step_count += n * turns * length;
+    return n * turns;
+}
+
+/* The running core has just jumped back to cpu.r[15]. */
+static void wait_loop_arrival(int core) {
+    wait_loop_t *l = &wait_loops[core];
+    int quiet = l->effects == cpu_effects && !cpu.it_len;
+    if (l->r[15] != cpu.r[15]) {
+        /* A jump back inside the loop (a return, a second check)? */
+        if (quiet && ++l->passes < WAIT_LOOP_PASSES) return;
+        quiet = 0;
+    }
+    int whole = quiet && l->seen && l->outside == cpu_outside;
+    uint32_t length = cpu.step_count - l->steps, cost = (uint32_t)(core_cycles[core] - l->cycles);
+    uint64_t outside = cpu_outside;
+    l->passes = 0;
+    l->length = 0;
+    if (whole && l->xpsr == cpu.xpsr && l->primask == cpu.primask && l->faultmask == cpu.faultmask &&
+        !memcmp(l->r, cpu.r, sizeof(cpu.r))) {
+        l->length = length;
+        l->cost = cost;
+        wait_loop_skip(core, length, cost, UINT32_MAX);
+    } else {
+        uint32_t most = whole && length == 2 ? countdown_left() : 0;
+        uint32_t n = most ? wait_loop_skip(core, length, cost, most) : 0;
+        if (n) {
+            uint32_t *count = &cpu.r[(cpu_fetch16_fast(cpu.r[15]) >> 8) & 7u];
+            *count -= n;
+            update_sub_flags(*count + 1u, 1u, *count);
+        }
+        if (quiet) {
+            memcpy(l->r, cpu.r, sizeof(l->r));
+            l->xpsr = cpu.xpsr;
+            l->primask = cpu.primask;
+            l->faultmask = cpu.faultmask;
+        }
+        l->r[15] = cpu.r[15];
+        l->seen = (uint8_t)quiet;
+    }
+    l->effects = cpu_effects;
+    l->outside = outside;
+    l->steps = cpu.step_count;
+    l->cycles = core_cycles[core];
+}
+
 void cpu_step_live(int core_id) {
     if (core_id >= NUM_CORES || cores[core_id].is_halted) return;
     if (live_core != core_id) {
@@ -2082,8 +2238,10 @@ void cpu_step_live(int core_id) {
         live_core = core_id;
     }
     set_active_core(core_id);
+    uint32_t pc = cpu.r[15];
     cpu_step();
     if (cpu.r[15] == 0xFFFFFFFF) cores[core_id].is_halted = 1;
+    else if (pc - cpu.r[15] <= WAIT_LOOP_SPAN && cpu_wait_end) wait_loop_arrival(core_id);
 }
 
 void cpu_leave_live(void) {
