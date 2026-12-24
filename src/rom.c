@@ -21,6 +21,7 @@ uint8_t rom_image[ROM_SIZE];
  *   0x0180: Data table entries [16-bit code, 16-bit data_ptr] ...
  *   0x0200: Lookup function (Thumb code)
  *   0x0230: End of core 1 (Thumb code)
+ *   0x0238: reset_usb_boot
  *   0x0300: memcpy (Thumb code)
  *   0x0320: memset (Thumb code)
  *   0x0340: popcount32 (Thumb code)
@@ -75,6 +76,21 @@ static void rom_place_lookup_fn(void) {
     rom_write16(ROM_CORE1_HANG_RP2350, 0xB672);  /* cpsid i */
     rom_write16(ROM_CORE1_HANG, 0xBF30);         /* wfi */
     rom_write16(ROM_CORE1_HANG + 2, 0xE7FD);     /* b -2 -> the wfi */
+}
+
+/* reset_usb_boot at 0x0238, which does not return (rom_intercept). */
+#define ROM_RESET_USB_BOOT 0x0238
+
+static void rom_place_usb_boot(void) {
+    rom_write16(ROM_RESET_USB_BOOT, 0xE7FE);  /* b . */
+}
+
+/* The chip restarts into the USB bootloader, which waits for a new program:
+ * the running one ends here. */
+static void rom_enter_usb_boot(void) {
+    semihost_exit_requested = 1;
+    semihost_exit_code = 0;
+    cpu.r[15] = 0xFFFFFFFF;
 }
 
 /* memcpy at 0x0300: r0=dst, r1=src, r2=count (bytes). Returns r0=dst. */
@@ -229,6 +245,7 @@ static void rom_build_func_table(void) {
     rom_write16(off, ROM_FUNC_FLASH_RANGE_PROGRAM);    rom_write16(off + 2, 0x03BD); off += 4;
     rom_write16(off, ROM_FUNC_FLASH_FLUSH_CACHE);      rom_write16(off + 2, 0x03C1); off += 4;
     rom_write16(off, ROM_FUNC_FLASH_ENTER_CMD_XIP);    rom_write16(off + 2, 0x03C5); off += 4;
+    rom_write16(off, ROM_FUNC_RESET_USB_BOOT); rom_write16(off + 2, ROM_RESET_USB_BOOT | 1); off += 4;
     /* End marker */
     rom_write16(off, 0x0000);             rom_write16(off + 2, 0x0000);
 }
@@ -286,6 +303,7 @@ void rom_init(void) {
 
     /* Place Thumb code stubs */
     rom_place_lookup_fn();
+    rom_place_usb_boot();
     rom_place_memcpy();
     rom_place_memset();
     rom_place_popcount();
@@ -295,7 +313,7 @@ void rom_init(void) {
     rom_place_flash_stubs();
     rom_place_float_double_tables();
 
-    fprintf(stderr, "[ROM] Initialized function table with 14 entries + float/double tables\n");
+    fprintf(stderr, "[ROM] Initialized function table with 15 entries + float/double tables\n");
 }
 
 /* ========================================================================
@@ -615,9 +633,12 @@ int rom_intercept(uint32_t pc) {
             return 1;
         }
         /* BOOTSEL and a program in RAM: the running one ends here. */
-        semihost_exit_requested = 1;
-        semihost_exit_code = 0;
-        cpu.r[15] = 0xFFFFFFFF;
+        rom_enter_usb_boot();
+        return 1;
+    }
+
+    if (!membus_rp2350_mode && pc == ROM_RESET_USB_BOOT) {
+        rom_enter_usb_boot();
         return 1;
     }
 
@@ -706,9 +727,9 @@ void rom_patch_rp2350_arm(void) {
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_RANGE_PROGRAM,    0x03BD); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_FLUSH_CACHE,      0x03C1); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_ENTER_CMD_XIP,    0x03C5); t += 8;
-    RP2350_ADD_FUNC(t, 0x5347 /* GS */, 0x07C9); t += 8;
-    RP2350_ADD_FUNC(t, 0x5242 /* RB */, 0x07CB); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_BOOTROM_STATE_RESET /* SR */, 0x07CD); t += 8;
+    RP2350_ADD_FUNC(t, ROM_FUNC_GET_SYS_INFO,        0x07C9); t += 8;
+    RP2350_ADD_FUNC(t, ROM_FUNC_REBOOT,              0x07CB); t += 8;
+    RP2350_ADD_FUNC(t, ROM_FUNC_BOOTROM_STATE_RESET, 0x07CD); t += 8;
     /* End marker */
     rom_write16(t,     0x0000); rom_write16(t+2, 0x0000);
     rom_write16(t+4,   0x0000); rom_write16(t+6, 0x0000);

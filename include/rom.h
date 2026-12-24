@@ -34,6 +34,9 @@
 #define ROM_FUNC_FLASH_FLUSH_CACHE      ROM_TABLE_CODE('F', 'C')
 #define ROM_FUNC_FLASH_ENTER_CMD_XIP    ROM_TABLE_CODE('C', 'X')
 
+/* RP2040 only: restart into the USB bootloader (datasheet 2.8.3.1.5) */
+#define ROM_FUNC_RESET_USB_BOOT         ROM_TABLE_CODE('U', 'B')
+
 /* RP2350-only ROM function codes (RP2350 datasheet § bootrom) */
 #define ROM_FUNC_GET_SYS_INFO           ROM_TABLE_CODE('G', 'S')
 #define ROM_FUNC_REBOOT                 ROM_TABLE_CODE('R', 'B')

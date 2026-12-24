@@ -308,21 +308,9 @@ void instr_pop(uint16_t instr) {
                    sp, pc_val, pc_val & 0xFFFFFFF0);
         }
 
-        /* Check if PC is a magic exception return value */
-        if (is_exc_return(pc_val)) {
-            if (cpu.debug_asm) {
-                printf("[POP] *** MAGIC VALUE DETECTED - EXCEPTION RETURN ***\n");
-            }
-            sp += 4;  /* Account for the PC pop */
-            cpu.r[13] = sp;  /* Update SP before exception return */
-            cpu_exception_return(pc_val);
-            pc_updated = 1;
-            return;
-        }
-
-        cpu.r[15] = pc_val & ~1;
-        sp += 4;
-        pc_updated = 1;
+        cpu.r[13] = sp + 4;  /* before an exception return reads the frame */
+        cpu_bx_write_pc(pc_val);
+        return;
     }
 
     cpu.r[13] = sp;
@@ -443,18 +431,7 @@ void instr_bx(uint16_t instr) {
                rm, target, target & 0xFFFFFFF0);
     }
 
-    /* Check for Exception Return (Magic values like 0xFFFFFFF9) */
-    if (is_exc_return(target)) {
-        if (cpu.debug_asm) {
-            printf("[BX] *** EXCEPTION RETURN DETECTED ***\n");
-        }
-        cpu_exception_return(target);
-        pc_updated = 1;
-        return;
-    }
-
-    cpu.r[15] = target & ~1u;
-    pc_updated = 1;
+    cpu_bx_write_pc(target);
 }
 
 
@@ -463,8 +440,7 @@ void instr_blx(uint16_t instr) {
     uint32_t target = cpu.r[rm];
 
     cpu.r[14] = (cpu.r[15] + 2) | 1;
-    cpu.r[15] = target & ~1;
-    pc_updated = 1;
+    cpu_blx_write_pc(target);
 }
 
 // ============================================================================

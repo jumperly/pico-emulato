@@ -4066,7 +4066,7 @@ TEST(test_rom_lookup_fn) {
     /* Call the ROM lookup function: r0=table_ptr, r1=code, returns r0=func_ptr */
     cpu.r[0] = 0x0100;                   /* func_table address */
     cpu.r[1] = ROM_FUNC_MEMCPY;          /* search for memcpy */
-    cpu.r[14] = FLASH_BASE + 0x100;      /* return address (in flash) */
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;      /* return address (in flash) */
     cpu.r[15] = 0x0200;                  /* PC = lookup function */
     /* Execute enough steps for the lookup loop */
     for (int i = 0; i < 50 && !cpu_is_halted(); i++) {
@@ -4081,7 +4081,7 @@ TEST(test_rom_lookup_not_found) {
     reset_cpu();
     cpu.r[0] = 0x0100;                   /* func_table address */
     cpu.r[1] = 0xFFFF;                   /* nonexistent code */
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0200;
     for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -4100,7 +4100,7 @@ TEST(test_rom_rp2350_sr_lookup) {
     ASSERT_EQ(0x0701, mem_read16(0x16), "RP2350 lookup fn pointer patched");
     cpu.r[0] = ROM_FUNC_BOOTROM_STATE_RESET; /* 'SR' */
     cpu.r[1] = 16;                           /* secure table selector */
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0700;                      /* patched 32-bit lookup stub */
     for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -4112,7 +4112,7 @@ TEST(test_rom_rp2350_sr_lookup) {
     reset_cpu();
     rom_patch_rp2350_arm();
     cpu.r[0] = ROM_FUNC_GET_SYS_INFO;
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0700;
     for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -4125,7 +4125,7 @@ TEST(test_rom_rp2350_sr_lookup) {
 TEST(test_rom_popcount) {
     reset_cpu();
     cpu.r[0] = 0xFF00FF00;             /* 16 bits set */
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0340;                /* popcount32 */
     for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -4138,7 +4138,7 @@ TEST(test_rom_popcount) {
 TEST(test_rom_clz) {
     reset_cpu();
     cpu.r[0] = 0x00010000;             /* bit 16 set, 15 leading zeros */
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0360;                /* clz32 */
     for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -4151,7 +4151,7 @@ TEST(test_rom_clz) {
 TEST(test_rom_ctz) {
     reset_cpu();
     cpu.r[0] = 0x00010000;             /* bit 16 set, 16 trailing zeros */
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0380;                /* ctz32 */
     for (int i = 0; i < 200 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -4485,7 +4485,7 @@ TEST(test_rom_flash_functions_in_table) {
     /* Look up flash_range_erase via ROM lookup function */
     cpu.r[0] = 0x0100;                        /* func_table address */
     cpu.r[1] = ROM_FUNC_FLASH_RANGE_ERASE;    /* search code */
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x0200;                        /* lookup function */
     for (int i = 0; i < 100 && !cpu_is_halted(); i++) {
         cpu_step();
@@ -9924,7 +9924,7 @@ TEST(test_m33_fetch_uses_active_ram) {
     mem_set_ram_ptr(big_ram, 0x20000000, 520 * 1024);
     big_ram[0x42000] = 0x70;
     big_ram[0x42001] = 0x47;
-    cpu.r[14] = FLASH_BASE + 0x100;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
     cpu.r[15] = 0x20042000;
     cpu_step();
     ASSERT_EQ(FLASH_BASE + 0x100, cpu.r[15], "BX LR fetched from upper RAM");
@@ -10525,18 +10525,18 @@ TEST(test_m33_thumb2_pushw_popw) {
     uint32_t sp0 = RAM_BASE + 0x3000;
     cpu.r[13] = sp0;
     cpu.r[4] = 0x11111111; cpu.r[5] = 0x22222222; cpu.r[6] = 0x33333333;
-    cpu.r[7] = 0x44444444; cpu.r[8] = 0x55555555; cpu.r[14] = 0xAAAAAAAA;
+    cpu.r[7] = 0x44444444; cpu.r[8] = 0x55555555; cpu.r[14] = 0xAAAAAAABu;
     thumb32_step(0x10000100, 0xE92D, 0x41F0);
     ASSERT_EQ(sp0 - 24, cpu.r[13], "PUSH.W {r4-r8,lr} pushes 6 words");
     ASSERT_EQ(0x11111111u, mem_read32(sp0 - 24), "slot0 = r4");
     ASSERT_EQ(0x55555555u, mem_read32(sp0 - 8), "slot4 = r8");
-    ASSERT_EQ(0xAAAAAAAAu, mem_read32(sp0 - 4), "slot5 = lr (M bit, not stale)");
+    ASSERT_EQ(0xAAAAAAABu, mem_read32(sp0 - 4), "slot5 = lr (M bit, not stale)");
     cpu.r[4] = 0; cpu.r[5] = 0; cpu.r[6] = 0;
     cpu.r[7] = 0; cpu.r[8] = 0;
     thumb32_step(0x10000100, 0xE8BD, 0x81F0);
     ASSERT_EQ(0x11111111u, cpu.r[4], "POP.W restores r4");
     ASSERT_EQ(0x55555555u, cpu.r[8], "POP.W restores r8");
-    ASSERT_EQ(0xAAAAAAAAu & ~1u, cpu.r[15], "POP.W restores pc from LR slot");
+    ASSERT_EQ(0xAAAAAAAAu, cpu.r[15], "POP.W restores pc from LR slot");
     /* POP.W with base SP in list + writeback: writeback applies (Rn is
      * not in the loaded list — SP=R13, list is r4-r8+pc), so SP returns
      * to sp0 and the restored PC is the continuation address. */
@@ -12362,6 +12362,79 @@ CHIP_TEST(test_always_on_timer, ON_RP2350) {
     PASS();
 }
 
+/* What the lookup of the boot ROM finds, run as the firmware runs it */
+static uint32_t rom_find(uint32_t lookup, uint32_t r0, uint32_t r1) {
+    cpu_reset_core(CORE0);
+    cpu.r[0] = r0;
+    cpu.r[1] = r1;
+    cpu.r[13] = RAM_BASE + 0x3000;
+    cpu.r[14] = (FLASH_BASE + 0x100) | 1u;
+    cpu.r[15] = lookup & ~1u;
+    for (int i = 0; i < 400 && cpu.r[15] < FLASH_BASE; i++) cpu_step();
+    return cpu.r[0];
+}
+
+CHIP_TEST(test_rom_finds_rp2350, ON_RP2350) {
+    uint32_t lookup = mem_read16(0x16);
+    ASSERT_EQ(0x07CB, rom_find(lookup, 'R' | 'B' << 8, 4), "reboot");
+    ASSERT_EQ(0x07C9, rom_find(lookup, 'G' | 'S' << 8, 4), "get_sys_info");
+    ASSERT_EQ(0x07CD, rom_find(lookup, 'S' | 'R' << 8, 4), "bootrom_state_reset");
+    ASSERT_EQ(0, rom_find(lookup, 'U' | 'B' << 8, 4), "no reset_usb_boot");
+    PASS();
+}
+
+/* RP2040 datasheet 2.8.3.1.5: the USB bootloader does not return */
+CHIP_TEST(test_rom_usb_boot, ON_RP2040) {
+    uint32_t boot = rom_find(mem_read16(0x18), mem_read16(0x14), 'U' | 'B' << 8);
+    ASSERT_TRUE(boot & 1u, "reset_usb_boot is there");
+    cpu.r[15] = boot & ~1u;
+    cpu_step();
+    ASSERT_TRUE(cpu_is_halted(), "the program has ended");
+    semihost_exit_requested = 0;
+    PASS();
+}
+
+/* A call through a null function pointer, a return to an even address and
+ * loads of one into PC: bit 0 clears EPSR.T, and the next instruction faults
+ * (ARMv6-M ARM and ARMv8-M ARM, BXWritePC; UFSR.INVSTATE). */
+static void even_address(void) {
+    static const struct { uint16_t op[2]; uint32_t pops; } branch[] = {
+        { { 0x4798, 0xBF00 }, 0 }, /* blx r3 */
+        { { 0x4718, 0xBF00 }, 0 }, /* bx r3 */
+        { { 0xBD00, 0xBF00 }, 4 }, /* pop {pc} */
+        { { 0xE8BD, 0x8010 }, 8 }, /* ldm.w sp!, {r4, pc} */
+        { { 0xF85D, 0xFB04 }, 4 }, /* ldr.w pc, [sp], #4 */
+    };
+    const uint32_t code = RAM_BASE + 0x400, fault = RAM_BASE + 0x500, stack = RAM_BASE + 0x3000;
+    for (uint32_t i = 0; i < by_chip(3, 5); i++) {
+        chip_begin(membus_rp2350_mode ? ON_RP2350 : ON_RP2040);
+        cpu.vtor = RAM_BASE;
+        mem_write32(RAM_BASE + 4 * EXC_HARDFAULT, fault | 1u);
+        mem_write16(fault, 0xE7FE); /* b . */
+        mem_write16(code, branch[i].op[0]);
+        mem_write16(code + 2, branch[i].op[1]);
+        for (uint32_t at = stack; at < stack + 8; at += 4) mem_write32(at, 0);
+        cpu.r[3] = 0;
+        cpu.r[13] = stack;
+        cpu.r[15] = code;
+        cpu_step();
+        uint32_t frame = stack + branch[i].pops;
+        frame -= frame & 4u;
+        ASSERT_EQ(fault, cpu.r[15], "in the HardFault handler");
+        ASSERT_EQ(EXC_HARDFAULT, cpu.xpsr & 0x1FFu, "IPSR");
+        ASSERT_EQ(0, mem_read32(frame - 8), "it stopped at the target");
+        ASSERT_EQ(0, mem_read32(frame - 4) & 1u << 24, "with T clear");
+        if (!i) ASSERT_EQ(code + 3, mem_read32(frame - 12), "LR leads to the call");
+        if (membus_rp2350_mode) {
+            ASSERT_EQ(1u << 17, mem_read32(0xE000ED28) & 0xFFFF0000u, "UFSR.INVSTATE");
+            ASSERT_EQ(1u << 30, mem_read32(0xE000ED2C) & 1u << 30, "HFSR.FORCED");
+        }
+    }
+    PASS();
+}
+CHIP_TEST(test_even_address_rp2040, ON_RP2040) { even_address(); }
+CHIP_TEST(test_even_address_rp2350, ON_RP2350) { even_address(); }
+
 /* RP2350 datasheet 5.4.8.24 */
 CHIP_TEST(test_rom_reboot, ON_RP2350) {
     cpu.r[0] = 0x100; /* REBOOT_TYPE_NORMAL, NO_RETURN_ON_SUCCESS */
@@ -13281,6 +13354,10 @@ int main(void) {
     RUN_TEST(test_i2c_abort_holds_the_fifo);
     RUN_TEST(test_rtc_alarm);
     RUN_TEST(test_always_on_timer);
+    RUN_TEST(test_rom_finds_rp2350);
+    RUN_TEST(test_rom_usb_boot);
+    RUN_TEST(test_even_address_rp2040);
+    RUN_TEST(test_even_address_rp2350);
     RUN_TEST(test_rom_reboot);
     RUN_TEST(test_trng_interrupt);
     RUN_TEST(test_sha256_digest);

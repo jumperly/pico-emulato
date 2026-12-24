@@ -268,28 +268,17 @@ static void t32_ldst_multiple(uint32_t pc, uint16_t upper, uint16_t lower) {
     for (int i = 0; i <= 15; i++) {
         if (reglist & (1u << i)) {
             if (L) {
-                extern void cpu_exception_return(uint32_t lr_value);
                 uint32_t val = mem_read32(addr);
-                /* EXC_RETURN in the PC slot (0xFFFFFFFx: IRQ-handler
-                 * epilogue pop {,pc} / LDMIA.W {,pc}) is an exception
-                 * return, not a branch — route it through the return
-                 * path (unstack + tail-chain check). Branching to the
-                 * magic value HardFaults the core (every SDK IRQ handler
-                 * epilogue does this; the alarm-pool pump never ran). */
-                if (i == 15 && is_exc_return(val)) {
-                    addr += 4;
-                    /* Drain any remaining list slots (none follow PC
-                     * architecturally, but keep addr accounting exact). */
-                    for (int j = i + 1; j <= 15; j++)
-                        if (reglist & (1u << j)) addr += 4;
+                /* PC comes last: a branch, or in the epilogue of a handler
+                 * the exception return, which reads the frame at SP. The base
+                 * is written back before either. */
+                if (i == 15) {
                     if (W && !(reglist & (1u << Rn)))
                         cpu.r[Rn] = is_db ? (cpu.r[Rn] - (uint32_t)(cnt * 4)) : base_end;
-                    cpu_exception_return(val);
-                    pc_updated = 1;
+                    cpu_bx_write_pc(val);
                     return;
                 }
-                if (i == 15) { cpu.r[15] = val & ~1u; pc_updated = 1; }
-                else          { cpu.r[i] = val; }
+                cpu.r[i] = val;
             } else {
                 uint32_t val = (i == 15) ? (pc + 4) : cpu.r[i];
                 mem_write32(addr, val);
@@ -301,13 +290,7 @@ static void t32_ldst_multiple(uint32_t pc, uint16_t upper, uint16_t lower) {
     if (W && !(L && (reglist & (1u << Rn)))) {
         /* Writeback: IA → updated addr, DB → original - count*4.
          * Skipped only when Rn itself is in the loaded list (ARM
-         * UNPREDICTABLE case). NOTE: an earlier revision also skipped
-         * writeback whenever PC was loaded — that left SP 16-24 bytes
-         * too low after every POP {,pc} epilogue and corrupted all
-         * subsequent frames (HardFault at garbage LR like 0x0001C200,
-         * which is just baud-rate 115200). Rn=SP is never R15, so no
-         * clobber is possible; the EXC_RETURN path above already
-         * handles its own writeback before cpu_exception_return. */
+         * UNPREDICTABLE case). A list with PC has done its own above. */
         cpu.r[Rn] = is_db ? (cpu.r[Rn] - (uint32_t)(cnt * 4)) : base_end;
     }
 }
@@ -822,14 +805,6 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
     return 0;
 }
 
-/* A load into PC: a branch (the M profile stays in Thumb: bit 0 goes), or
- * in a handler the return from the exception. */
-static void load_pc(uint32_t value) {
-    if (is_exc_return(value)) cpu_exception_return(value);
-    else cpu.r[15] = value & ~1u;
-    pc_updated = 1;
-}
-
 /* ========================================================================
  * Load/Store single (32-bit): T2/T3/T4 encodings
  * upper pattern analysis:
@@ -880,7 +855,7 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
         case 0xC: /* STR.W */
             mem_write32(base + imm12, cpu.r[Rt]); break;
         case 0xD: /* LDR.W */
-            if (Rt == 15) load_pc(mem_read32(base + imm12));
+            if (Rt == 15) cpu_bx_write_pc(mem_read32(base + imm12));
             else cpu.r[Rt] = mem_read32(base + imm12);
             break;
         default:
@@ -914,7 +889,7 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
              * the frame above it. */
             uint32_t target = mem_read32(addr);
             if (W) cpu.r[Rn] = offset_addr;
-            load_pc(target);
+            cpu_bx_write_pc(target);
             return;
         }
         switch (bits74) {
@@ -963,7 +938,7 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
             if (L) cpu.r[Rt] = mem_read32(addr); else mem_write32(addr, cpu.r[Rt]); break;
         case 0xD: case 0x5:
             if (!L) mem_write32(addr, cpu.r[Rt]);
-            else if (Rt == 15) load_pc(mem_read32(addr));
+            else if (Rt == 15) cpu_bx_write_pc(mem_read32(addr));
             else cpu.r[Rt] = mem_read32(addr);
             break;
         case 0x7: /* LDRSH.W T2 (signed halfword, register offset): upper[15:8]=0xF9, bits74=7 */

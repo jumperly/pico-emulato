@@ -1416,6 +1416,32 @@ void cpu_exception_return(uint32_t lr_value) {
     }
 }
 
+/* Neither core has the Arm instruction set: with T = 0 the instruction at the
+ * target faults, as after a call through a null function pointer. That is a
+ * HardFault on the Cortex-M0+; the Cortex-M33 has the UsageFault INVSTATE,
+ * taken here as the HardFault it escalates to while SHCSR leaves it off. */
+void cpu_blx_write_pc(uint32_t target) {
+    cpu.r[15] = target & ~1u;
+    pc_updated = 1;
+    if (target & 1u) return;
+    if (membus_rp2350_mode) {
+        nvic_states[get_active_core()].cfsr |= 1u << 17;  /* UFSR.INVSTATE */
+        nvic_states[get_active_core()].hfsr |= 1u << 30;  /* FORCED */
+    }
+    cpu.xpsr &= ~(1u << 24);
+    cpu_exception_entry(EXC_HARDFAULT);
+    cpu.xpsr |= 1u << 24;
+}
+
+void cpu_bx_write_pc(uint32_t target) {
+    if (is_exc_return(target)) {
+        cpu_exception_return(target);
+        pc_updated = 1;
+    } else {
+        cpu_blx_write_pc(target);
+    }
+}
+
 /* ========================================================================
  * Cycle-Aware Timer/SysTick Ticking
  *

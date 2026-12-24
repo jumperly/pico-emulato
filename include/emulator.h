@@ -356,6 +356,11 @@ static inline int is_exc_return(uint32_t value) { return (value & 0xFFFFFFE0u) =
 void cpu_exception_entry(uint32_t vector_num);
 void cpu_exception_return(uint32_t lr_value);
 
+/* BXWritePC (BX, POP and the loads into PC) and BLXWritePC of the ARMv6-M and
+ * ARMv8-M manuals: bit 0 of the address goes to EPSR.T. */
+void cpu_bx_write_pc(uint32_t target);
+void cpu_blx_write_pc(uint32_t target);
+
 /* Decoded instruction cache */
 void icache_init(void);
 void icache_enable(int enable);
