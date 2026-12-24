@@ -68,6 +68,15 @@ static void usb_fire_irq(void) {
  * Setup Packet Injection
  * ======================================================================== */
 
+/* Pauses of a USB host, in device time. */
+#define USB_HOST_RESET_US   20000u    /* 10 ms of reset, 10 ms of recovery (USB 2.0, 7.1.7.5) */
+#define USB_HOST_REQUEST_US 5000000u  /* "5 seconds ... for any command" (USB 2.0, 9.2.6.1) */
+
+static uint64_t usb_cycles_from_now(uint32_t us) {
+    uint32_t per_us = timing_config.cycles_per_us ? timing_config.cycles_per_us : 1;
+    return global_cycle_count + (uint64_t)us * per_us;
+}
+
 static void usb_send_setup(uint8_t bmRequestType, uint8_t bRequest,
                            uint16_t wValue, uint16_t wIndex, uint16_t wLength) {
     usb_state.dpram[0] = bmRequestType;
@@ -79,9 +88,25 @@ static void usb_send_setup(uint8_t bmRequestType, uint8_t bRequest,
     usb_state.dpram[6] = wLength & 0xFF;
     usb_state.dpram[7] = (wLength >> 8) & 0xFF;
 
+    /* "The device controller clears these bits when a SETUP packet is received
+     * because the USB spec requires that a STALL condition is cleared when a
+     * SETUP packet is received" (EP_STALL_ARM). */
+    usb_state.ep_stall_arm = 0;
+    usb_state.ctrl_deadline = usb_cycles_from_now(USB_HOST_REQUEST_US);
     usb_state.sie_status |= USB_SIE_SETUP_REC;
     usb_state.ctrl_state = USB_CTRL_SETUP_SENT;
     usb_fire_irq();
+}
+
+/* EP0 answers STALL while both the STALL bit of its buffer control and the
+ * EP_STALL_ARM bit of the direction are set (out: 0 = EP0 IN, 1 = EP0 OUT).
+ * It refuses the request: the host drops the control transfer and goes on. */
+static int usb_ep0_refused(int out) {
+    if (!(usb_state.ep_stall_arm & (1u << out)) ||
+        !(dpram_read32(USB_DPRAM_BUF_CTRL + 4 * out) & USB_BUF_CTRL_STALL))
+        return 0;
+    usb_state.ctrl_state = USB_CTRL_DONE;
+    return 1;
 }
 
 /* Complete an EP0 IN transfer (device sent data to us).
@@ -205,6 +230,7 @@ static void usb_ctrl_step(void) {
         break;
 
     case USB_CTRL_WAIT_DATA_IN:
+        if (usb_ep0_refused(0)) break;
         buf_ctrl = dpram_read32(USB_DPRAM_BUF_CTRL);  /* EP0 IN */
         /* tinyusb arms IN with AVAILABLE set; FULL is set only when it
          * copies device->host data (sync_ep_buffer asserts !FULL for
@@ -245,6 +271,7 @@ static void usb_ctrl_step(void) {
         break;
 
     case USB_CTRL_WAIT_STATUS_OUT:
+        if (usb_ep0_refused(1)) break;
         buf_ctrl = dpram_read32(USB_DPRAM_BUF_CTRL + 4);  /* EP0 OUT */
         if (buf_ctrl & USB_BUF_CTRL_AVAILABLE) {
             /* Firmware ready for status ZLP */
@@ -254,6 +281,7 @@ static void usb_ctrl_step(void) {
         break;
 
     case USB_CTRL_WAIT_DATA_OUT:
+        if (usb_ep0_refused(1)) break;
         buf_ctrl = dpram_read32(USB_DPRAM_BUF_CTRL + 4);  /* EP0 OUT */
         if (buf_ctrl & USB_BUF_CTRL_AVAILABLE) {
             /* Firmware ready to receive data */
@@ -263,6 +291,7 @@ static void usb_ctrl_step(void) {
         break;
 
     case USB_CTRL_WAIT_STATUS_IN:
+        if (usb_ep0_refused(0)) break;
         buf_ctrl = dpram_read32(USB_DPRAM_BUF_CTRL);  /* EP0 IN */
         /* Status-IN (any no-data setup: SET_ADDRESS, SET_CONFIG, class
          * OUT with len 0): tinyusb status_stage_xact arms EP0-IN
@@ -334,10 +363,35 @@ static void usb_parse_config_desc(void) {
     }
 }
 
+/* Asks for the next string of the device descriptor, counting from n, and then
+ * for the configuration. "A value of zero indicates that there is no string"
+ * (USB 2.0, 9.6.1), and no host asks for that one. */
+static void usb_request_strings_from(int n) {
+    usb_state.ctrl_state = USB_CTRL_IDLE;
+    for (; n < 3; n++) {
+        if (!usb_state.string_index[n]) continue;
+        usb_send_setup(0x80, 6, 0x0300 | usb_state.string_index[n], 0x0409, 64);
+        usb_state.enum_state = USB_ENUM_GET_STRING_MFR + n;
+        return;
+    }
+    /* SET_CONFIGURATION 1 */
+    usb_send_setup(0x00, 9, 1, 0, 0);
+    usb_state.enum_state = USB_ENUM_SET_CONFIG;
+}
+
 static void usb_enum_step(void) {
     if (usb_state.ctrl_state != USB_CTRL_IDLE &&
-        usb_state.ctrl_state != USB_CTRL_DONE)
-        return;  /* Transfer in progress */
+        usb_state.ctrl_state != USB_CTRL_DONE) {
+        /* Transfer in progress. A device that leaves a request without an answer
+         * for 5 s is reset and enumerated anew. */
+        if (usb_state.enum_state < USB_ENUM_ACTIVE && usb_state.ctrl_deadline &&
+            global_cycle_count >= usb_state.ctrl_deadline) {
+            usb_state.ctrl_deadline = 0;
+            usb_state.ctrl_state = USB_CTRL_IDLE;
+            usb_state.enum_state = USB_ENUM_BUS_RESET;
+        }
+        return;
+    }
 
     if (usb_state.delay > 0) {
         usb_state.delay--;
@@ -360,10 +414,20 @@ static void usb_enum_step(void) {
         usb_fire_irq();
         usb_state.enum_state = USB_ENUM_GET_DESC_8;
         usb_state.delay = 500;
+        usb_state.reset_deadline = usb_cycles_from_now(USB_HOST_RESET_US);
         usb_state.ctrl_state = USB_CTRL_IDLE;
         break;
 
     case USB_ENUM_GET_DESC_8:
+        /* The first request waits for the firmware to acknowledge the reset: a busy
+         * one clears BUS_RESET and SETUP_REC at once (embassy-rp) and would lose a
+         * request that came before. The emulated host shortens its pause when the
+         * device is ready sooner and never makes it longer. */
+        if ((usb_state.sie_status & USB_SIE_BUS_RESET) &&
+            global_cycle_count < usb_state.reset_deadline) {
+            usb_state.delay = 500;
+            break;
+        }
         /* GET_DEVICE_DESCRIPTOR, first 8 bytes */
         usb_send_setup(0x80, 6, 0x0100, 0, 8);
         usb_state.enum_state = USB_ENUM_SET_ADDRESS;
@@ -389,6 +453,8 @@ static void usb_enum_step(void) {
 
     case USB_ENUM_GET_CONFIG_SHORT:
         if (usb_state.ctrl_state == USB_CTRL_DONE) {
+            if (usb_state.in_accum_len >= 18)
+                memcpy(usb_state.string_index, &usb_state.in_accum[14], 3);
             usb_state.ctrl_state = USB_CTRL_IDLE;
             /* GET_CONFIGURATION_DESCRIPTOR, first 9 bytes to get total length */
             usb_send_setup(0x80, 6, 0x0200, 0, 9);
@@ -428,39 +494,12 @@ static void usb_enum_step(void) {
         break;
 
     case USB_ENUM_GET_STRING_LANG:
-        if (usb_state.ctrl_state == USB_CTRL_DONE) {
-            usb_state.ctrl_state = USB_CTRL_IDLE;
-            /* GET_STRING manufacturer (index 1) */
-            usb_send_setup(0x80, 6, 0x0301, 0x0409, 64);
-            usb_state.enum_state = USB_ENUM_GET_STRING_MFR;
-        }
-        break;
-
     case USB_ENUM_GET_STRING_MFR:
-        if (usb_state.ctrl_state == USB_CTRL_DONE) {
-            usb_state.ctrl_state = USB_CTRL_IDLE;
-            /* GET_STRING product (index 2) */
-            usb_send_setup(0x80, 6, 0x0302, 0x0409, 64);
-            usb_state.enum_state = USB_ENUM_GET_STRING_PROD;
-        }
-        break;
-
     case USB_ENUM_GET_STRING_PROD:
-        if (usb_state.ctrl_state == USB_CTRL_DONE) {
-            usb_state.ctrl_state = USB_CTRL_IDLE;
-            /* GET_STRING serial (index 3) */
-            usb_send_setup(0x80, 6, 0x0303, 0x0409, 64);
-            usb_state.enum_state = USB_ENUM_GET_STRING_SN;
-        }
-        break;
-
     case USB_ENUM_GET_STRING_SN:
-        if (usb_state.ctrl_state == USB_CTRL_DONE) {
-            usb_state.ctrl_state = USB_CTRL_IDLE;
-            /* SET_CONFIGURATION 1 */
-            usb_send_setup(0x00, 9, 1, 0, 0);
-            usb_state.enum_state = USB_ENUM_SET_CONFIG;
-        }
+        /* Manufacturer, product, serial number, then the configuration */
+        if (usb_state.ctrl_state == USB_CTRL_DONE)
+            usb_request_strings_from((int)usb_state.enum_state - USB_ENUM_GET_STRING_LANG);
         break;
 
     case USB_ENUM_SET_CONFIG:

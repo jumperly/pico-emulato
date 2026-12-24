@@ -143,8 +143,11 @@ typedef struct {
     usb_enum_state_t enum_state;
     usb_ctrl_state_t ctrl_state;
     int delay;                /* Steps to wait before next action */
+    uint64_t reset_deadline;  /* global_cycle_count: the first request comes at the latest */
+    uint64_t ctrl_deadline;   /* global_cycle_count: the end of the current request (0 = none) */
     int config_total_len;     /* Total configuration descriptor length */
     int cdc_iface;            /* CDC interface number (for class requests) */
+    uint8_t string_index[3];  /* iManufacturer, iProduct, iSerialNumber (0 = none) */
 
     /* Auto-start: true when firmware writes to DPRAM or SIE_CTRL */
     int dpram_touched;
