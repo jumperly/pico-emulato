@@ -115,7 +115,6 @@ void instr_svc(uint16_t instr);                    // SVC #imm8 (supervisor call
 void instr_bkpt(uint16_t instr);                   // BKPT #imm8 [EXISTING]
 
 // High Register Operations
-void instr_add_high_reg(uint16_t instr);           // ADD Rd, Rm (high registers)
 void instr_cmp_high_reg(uint16_t instr);           // CMP Rn, Rm (high registers)
 void instr_mov_high_reg(uint16_t instr);           // MOV Rd, Rm (high registers)
 

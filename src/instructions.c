@@ -120,10 +120,16 @@ void instr_adds_reg_reg(uint16_t instr) {
     update_add_flags_fast(op1, op2, result);
 }
 
+/* A register as an operand: the PC reads as the address of the instruction plus 4
+ * (ARMv6-M, A5.1.2). */
+static inline uint32_t high_reg_operand(uint8_t reg) {
+    return reg == 15 ? cpu.r[15] + 4 : cpu.r[reg];
+}
+
 void instr_add_reg_high(uint16_t instr) {
     uint8_t reg_src = (instr >> 3) & 0x0F;
     uint8_t reg_dst = ((instr >> 4) & 0x08) | (instr & 0x07);
-    uint32_t result = cpu.r[reg_dst] + cpu.r[reg_src];
+    uint32_t result = high_reg_operand(reg_dst) + high_reg_operand(reg_src);
 
     if (reg_dst == 15) {
         cpu.r[15] = result & ~1u;
@@ -823,19 +829,6 @@ void instr_svc(uint16_t instr) {
     /* Trigger SVCall exception (vector 11) */
     cpu_exception_entry(EXC_SVCALL);
     pc_updated = 1;
-}
-
-void instr_add_high_reg(uint16_t instr) {
-    uint8_t reg_src = (instr >> 3) & 0x0F;
-    uint8_t reg_dst = ((instr >> 4) & 0x08) | (instr & 0x07);
-    uint32_t result = cpu.r[reg_dst] + cpu.r[reg_src];
-
-    if (reg_dst == 15) {
-        cpu.r[15] = result & ~1u;
-        pc_updated = 1;
-    } else {
-        cpu.r[reg_dst] = result;
-    }
 }
 
 void instr_cmp_high_reg(uint16_t instr) {

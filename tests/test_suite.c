@@ -3989,6 +3989,52 @@ TEST(test_adr) {
     PASS();
 }
 
+/* "Reading the PC ... the value read is the address of the current instruction plus 4"
+ * (ARMv6-M, A5.1.2). */
+TEST(test_add_high_reads_pc) {
+    reset_cpu();
+    cpu.r[15] = FLASH_BASE + 0x102;
+    cpu.r[0] = 3;
+    instr_add_reg_high(0x4478);              /* add r0, pc */
+    ASSERT_EQ(FLASH_BASE + 0x109, cpu.r[0], "ADD R0, PC");
+    cpu.r[0] = 8;
+    pc_updated = 0;
+    instr_add_reg_high(0x4487);              /* add pc, r0 */
+    ASSERT_EQ(FLASH_BASE + 0x10E, cpu.r[15], "ADD PC, R0");
+    ASSERT_EQ(1, pc_updated, "ADD PC is a branch");
+    PASS();
+}
+
+/* The jump table LLVM makes for the Cortex-M0+, which has no TBB: Rust firmware of the RP2040 is
+ * full of them. Every row lands on its own code, at both alignments of the table and with the
+ * blocks of the JIT as well as without. */
+TEST(test_add_pc_jump_table) {
+    for (int jit = 0; jit < 2; jit++) {
+        for (uint32_t at = 0x200; at <= 0x202; at += 2) {
+            uint16_t code[] = {
+                0x4478, 0x7900, 0x0040, 0x4487,  /* add r0, pc; ldrb r0, [r0, #4]; lsls r0, r0, #1; add pc, r0 */
+                0x0301, 0x0705,                  /* the table: 1, 3, 5, 7 */
+                0x2101, 0xE7FE, 0x2102, 0xE7FE,  /* movs r1, #1; b . ... */
+                0x2103, 0xE7FE, 0x2104, 0xE7FE,
+            };
+            for (uint32_t row = 0; row < 4; row++) {
+                reset_cpu();
+                if (jit) jit_init(); else jit_enable(0);
+                memcpy(&cpu.flash[at], code, sizeof(code));
+                icache_invalidate_all();
+                cpu.r[0] = row;
+                cpu.r[1] = 0;
+                cpu.r[15] = FLASH_BASE + at;
+                for (int i = 0; i < 10; i++) cpu_step();
+                ASSERT_EQ(row + 1, cpu.r[1], "the row of the table");
+                ASSERT_EQ(FLASH_BASE + at + 14 + 4 * row, cpu.r[15], "its code");
+            }
+        }
+    }
+    jit_enable(0);
+    PASS();
+}
+
 TEST(test_add_sp_imm7) {
     reset_cpu();
     cpu.r[13] = 0x20041000;
@@ -13524,6 +13570,11 @@ int main(void) {
     RUN_TEST(test_add_sp_imm7);
     RUN_TEST(test_sub_sp_imm7);
     END_CATEGORY("ADD/SUB SP");
+
+    BEGIN_CATEGORY("ADD with the PC");
+    RUN_TEST(test_add_high_reads_pc);
+    RUN_TEST(test_add_pc_jump_table);
+    END_CATEGORY("ADD with the PC");
 
     BEGIN_CATEGORY("BL 32-bit");
     RUN_TEST(test_bl_32bit);
