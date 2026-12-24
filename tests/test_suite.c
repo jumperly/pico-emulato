@@ -2356,31 +2356,6 @@ TEST(test_rv32_tick_serial) {
     PASS();
 }
 
-TEST(test_rom_float_table_v1) {
-    /* RP2040 ROM float contract (Arduino analogWrite hang): the version
-     * byte at 0x13 must read 1 (B0) so float_init takes the V1 branch;
-     * soft_float/double tables hold 32-bit stub addresses in V1 order
-     * (the SDK copies them word-wise); stubs intercept to native ops. */
-    reset_cpu();  /* runs rom_init */
-    ASSERT_EQ(0x0101754Du, mem_read32(0x10), "ROM magic 'Mu' + version 1");
-    ASSERT_EQ(0x01u, mem_read8(0x13), "ROM version byte reads 1 (B0)");
-    ASSERT_EQ(0x04004653u, mem_read32(0x180), "data table 'SF' -> 0x0400");
-    ASSERT_EQ(0x00000509u, mem_read32(0x400 + 2 * 4), "float FMUL slot -> stub");
-    ASSERT_EQ(0x00000569u, mem_read32(0x460 + 2 * 4), "double FMUL slot -> stub");
-    {
-        /* Functional: 2.0 * 3.0 through the FMUL stub intercept. */
-        uint32_t f2, f3, f6;
-        float fa = 2.0f, fb = 3.0f, fc = 6.0f;
-        memcpy(&f2, &fa, 4); memcpy(&f3, &fb, 4); memcpy(&f6, &fc, 4);
-        cpu.r[0] = f2; cpu.r[1] = f3; cpu.r[14] = 0x10008001u;
-        ASSERT_EQ(1, rom_intercept(0x0508), "FMUL stub intercepts");
-        ASSERT_EQ(f6, cpu.r[0], "2.0*3.0 == 6.0");
-        ASSERT_EQ(0x10008000u, cpu.r[15], "intercept returns via lr");
-    }
-    reset_cpu();
-    PASS();
-}
-
 TEST(test_spimirror_observe_inject) {    /* MOSI bytes + CS frames land in the ring; MISO comes from the
      * inject queue (0xFF idle when empty). */
     reset_cpu();
@@ -12795,6 +12770,307 @@ CHIP_TEST(test_rom_usb_boot, ON_RP2040) {
     PASS();
 }
 
+/* Run a function of the ROM up to its return. Returns its cycles, or 0 if it does not come back
+ * with the stack and r4 as they were. */
+static uint32_t rom_run(uint32_t address) {
+    const uint32_t back = FLASH_BASE + 0x200, sp = RAM_BASE + 0x3000;
+    uint64_t began = global_cycle_count;
+    cpu.r[4] = 0x44444444u;
+    cpu.r[13] = sp;
+    cpu.r[14] = back | 1u;
+    cpu.r[15] = address & ~1u;
+    for (int i = 0; i < 5000 && cpu.r[15] != back; i++) cpu_step();
+    if (cpu.r[15] != back || cpu.r[13] != sp || cpu.r[4] != 0x44444444u) return 0;
+    return (uint32_t)(global_cycle_count - began);
+}
+
+/* A table of the floating point library, found as the Pico SDK finds it: 'F' or 'D' */
+static uint32_t rom_table(char precision) {
+    return rom_find(mem_read16(0x18), mem_read16(0x16), 'S' | precision << 8);
+}
+
+/* RP2040 datasheet 2.8.3: the chips on sale are B2, their ROM is version 3. __aeabi_float_init()
+ * and __aeabi_double_init() of the Pico SDK check the size of the table and copy it word by word. */
+CHIP_TEST(test_rom_float_tables, ON_RP2040) {
+    ASSERT_EQ(0x0301754Du, mem_read32(0x10), "the magic and version 3");
+    for (const char *p = "FD"; *p; p++) {
+        uint32_t table = rom_table(*p);
+        ASSERT_TRUE(table && !(table & 3u), "a table of words");
+        ASSERT_EQ(32, mem_read8(table - 2), "its size");
+        for (uint32_t slot = 0; slot < 0x80; slot += 4) {
+            uint32_t entry = mem_read32(table + slot);
+            ASSERT_TRUE((entry & 1u) && entry < ROM_SIZE && mem_read16(entry & ~1u), "a function");
+        }
+    }
+    PASS();
+}
+
+/* Tables 170 and 171 of the RP2040 datasheet and its chapter 2.8.3.2.1. The expected bits were not
+ * computed by the core. */
+static const struct {
+    char precision;
+    uint8_t slot, near, words;
+    uint32_t in[4], out[4];
+    const char *what;
+} rom_cases[] = {
+    { 'F', 0x00, 0, 1, { 0x3FC00000u, 0x40100000u }, { 0x40700000u }, "sum" },
+    { 'D', 0x00, 0, 2, { 0x00000000u, 0x3FF80000u, 0x00000000u, 0x40020000u }, { 0x00000000u, 0x400E0000u }, "sum" },
+    { 'F', 0x00, 0, 1, { 0x7FC00000u, 0x3F800000u }, { 0x7F800000u }, "a NaN is an infinity" },
+    { 'D', 0x00, 0, 2, { 0x00000000u, 0x7FF80000u, 0x00000000u, 0x3FF00000u }, { 0x00000000u, 0x7FF00000u }, "a NaN is an infinity" },
+    { 'F', 0x00, 0, 1, { 0x7F800000u, 0xFF800000u }, { 0x7F800000u }, "infinity - infinity" },
+    { 'D', 0x00, 0, 2, { 0x00000000u, 0x7FF00000u, 0x00000000u, 0xFFF00000u }, { 0x00000000u, 0x7FF00000u }, "infinity - infinity" },
+    { 'F', 0x00, 0, 1, { 0x00000001u, 0x00000000u }, { 0x00000000u }, "a denormal is zero" },
+    { 'D', 0x00, 0, 2, { 0x00000001u, 0x00000000u, 0x00000000u, 0x00000000u }, { 0x00000000u, 0x00000000u }, "a denormal is zero" },
+    { 'F', 0x04, 0, 1, { 0x3F800000u, 0x40800000u }, { 0xC0400000u }, "difference" },
+    { 'D', 0x04, 0, 2, { 0x00000000u, 0x3FF00000u, 0x00000000u, 0x40100000u }, { 0x00000000u, 0xC0080000u }, "difference" },
+    { 'F', 0x04, 0, 1, { 0xFF800000u, 0xFF800000u }, { 0xFF800000u }, "-infinity + infinity" },
+    { 'D', 0x04, 0, 2, { 0x00000000u, 0xFFF00000u, 0x00000000u, 0xFFF00000u }, { 0x00000000u, 0xFFF00000u }, "-infinity + infinity" },
+    { 'F', 0x08, 0, 1, { 0x40400000u, 0xC0800000u }, { 0xC1400000u }, "product" },
+    { 'D', 0x08, 0, 2, { 0x00000000u, 0x40080000u, 0x00000000u, 0xC0100000u }, { 0x00000000u, 0xC0280000u }, "product" },
+    { 'F', 0x08, 0, 1, { 0x00000000u, 0x7F800000u }, { 0x7F800000u }, "zero by infinity" },
+    { 'D', 0x08, 0, 2, { 0x00000000u, 0x00000000u, 0x00000000u, 0x7FF00000u }, { 0x00000000u, 0x7FF00000u }, "zero by infinity" },
+    { 'F', 0x08, 0, 1, { 0x00000000u, 0xFF800000u }, { 0xFF800000u }, "zero by -infinity" },
+    { 'D', 0x08, 0, 2, { 0x00000000u, 0x00000000u, 0x00000000u, 0xFFF00000u }, { 0x00000000u, 0xFFF00000u }, "zero by -infinity" },
+    { 'F', 0x08, 0, 1, { 0x00800000u, 0xBF000000u }, { 0x80000000u }, "a denormal result" },
+    { 'D', 0x08, 0, 2, { 0x00000000u, 0x00100000u, 0x00000000u, 0xBFE00000u }, { 0x00000000u, 0x80000000u }, "a denormal result" },
+    { 'F', 0x0C, 0, 1, { 0x40E00000u, 0xC0000000u }, { 0xC0600000u }, "quotient" },
+    { 'D', 0x0C, 0, 2, { 0x00000000u, 0x401C0000u, 0x00000000u, 0xC0000000u }, { 0x00000000u, 0xC00C0000u }, "quotient" },
+    { 'F', 0x0C, 0, 1, { 0xBF800000u, 0x00000000u }, { 0xFF800000u }, "by zero" },
+    { 'D', 0x0C, 0, 2, { 0x00000000u, 0xBFF00000u, 0x00000000u, 0x00000000u }, { 0x00000000u, 0xFFF00000u }, "by zero" },
+    { 'F', 0x0C, 0, 1, { 0x00000000u, 0x00000000u }, { 0x7F800000u }, "zero by zero" },
+    { 'D', 0x0C, 0, 2, { 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u }, { 0x00000000u, 0x7FF00000u }, "zero by zero" },
+    { 'F', 0x18, 0, 1, { 0x40C80000u }, { 0x40200000u }, "root" },
+    { 'D', 0x18, 0, 2, { 0x00000000u, 0x40190000u }, { 0x00000000u, 0x40040000u }, "root" },
+    { 'F', 0x18, 0, 1, { 0xBF800000u }, { 0xFF800000u }, "root of a negative number" },
+    { 'D', 0x18, 0, 2, { 0x00000000u, 0xBFF00000u }, { 0x00000000u, 0xFFF00000u }, "root of a negative number" },
+    { 'F', 0x18, 0, 1, { 0x80000000u }, { 0x80000000u }, "root of -0" },
+    { 'D', 0x18, 0, 2, { 0x00000000u, 0x80000000u }, { 0x00000000u, 0x80000000u }, "root of -0" },
+    { 'F', 0x18, 0, 1, { 0x80400000u }, { 0x80000000u }, "root of a negative denormal" },
+    { 'D', 0x18, 0, 2, { 0x00000000u, 0x80080000u }, { 0x00000000u, 0x80000000u }, "root of a negative denormal" },
+    { 'F', 0x1C, 0, 1, { 0xBFC00000u }, { 0xFFFFFFFEu }, "towards -infinity" },
+    { 'D', 0x1C, 0, 1, { 0x00000000u, 0xBFF80000u }, { 0xFFFFFFFEu }, "towards -infinity" },
+    { 'F', 0x1C, 0, 1, { 0x3FE00000u }, { 0x00000001u }, "integer part" },
+    { 'D', 0x1C, 0, 1, { 0x00000000u, 0x3FFC0000u }, { 0x00000001u }, "integer part" },
+    { 'F', 0x1C, 0, 1, { 0x4F32D05Eu }, { 0x7FFFFFFFu }, "clamped at the top" },
+    { 'D', 0x1C, 0, 1, { 0xC0000000u, 0x41E65A0Bu }, { 0x7FFFFFFFu }, "clamped at the top" },
+    { 'F', 0x1C, 0, 1, { 0xCF32D05Eu }, { 0x80000000u }, "clamped at the bottom" },
+    { 'D', 0x1C, 0, 1, { 0xC0000000u, 0xC1E65A0Bu }, { 0x80000000u }, "clamped at the bottom" },
+    { 'F', 0x1C, 0, 1, { 0x7FC00000u }, { 0x7FFFFFFFu }, "a NaN to an integer" },
+    { 'D', 0x1C, 0, 1, { 0x00000000u, 0x7FF80000u }, { 0x7FFFFFFFu }, "a NaN to an integer" },
+    { 'F', 0x1C, 0, 1, { 0x80400000u }, { 0x00000000u }, "a negative denormal to an integer" },
+    { 'D', 0x1C, 0, 1, { 0x00000000u, 0x80080000u }, { 0x00000000u }, "a negative denormal to an integer" },
+    { 'F', 0x20, 0, 1, { 0x3F000000u, 0x00000010u }, { 0x00008000u }, "fixed point" },
+    { 'D', 0x20, 0, 1, { 0x00000000u, 0x3FE00000u, 0x00000010u }, { 0x00008000u }, "fixed point" },
+    { 'F', 0x20, 0, 1, { 0xBEA00000u, 0x00000003u }, { 0xFFFFFFFDu }, "fixed point, negative" },
+    { 'D', 0x20, 0, 1, { 0x00000000u, 0xBFD40000u, 0x00000003u }, { 0xFFFFFFFDu }, "fixed point, negative" },
+    { 'F', 0x20, 0, 1, { 0x447A0000u, 0xFFFFFFFDu }, { 0x0000007Du }, "fixed point, binary point on the left" },
+    { 'D', 0x20, 0, 1, { 0x00000000u, 0x408F4000u, 0xFFFFFFFDu }, { 0x0000007Du }, "fixed point, binary point on the left" },
+    { 'F', 0x20, 0, 1, { 0xBF800000u, 0xFFFFEC78u }, { 0xFFFFFFFFu }, "fixed point, almost nothing" },
+    { 'D', 0x20, 0, 1, { 0x00000000u, 0xBFF00000u, 0xFFFFEC78u }, { 0xFFFFFFFFu }, "fixed point, almost nothing" },
+    { 'F', 0x24, 0, 1, { 0x4F32D05Eu }, { 0xB2D05E00u }, "unsigned" },
+    { 'D', 0x24, 0, 1, { 0xC0000000u, 0x41E65A0Bu }, { 0xB2D05E00u }, "unsigned" },
+    { 'F', 0x24, 0, 1, { 0xBF800000u }, { 0x00000000u }, "unsigned of a negative number" },
+    { 'D', 0x24, 0, 1, { 0x00000000u, 0xBFF00000u }, { 0x00000000u }, "unsigned of a negative number" },
+    { 'F', 0x24, 0, 1, { 0x4F9502F9u }, { 0xFFFFFFFFu }, "unsigned, clamped" },
+    { 'D', 0x24, 0, 1, { 0x20000000u, 0x41F2A05Fu }, { 0xFFFFFFFFu }, "unsigned, clamped" },
+    { 'F', 0x28, 0, 1, { 0x3F000000u, 0x00000010u }, { 0x00008000u }, "unsigned fixed point" },
+    { 'D', 0x28, 0, 1, { 0x00000000u, 0x3FE00000u, 0x00000010u }, { 0x00008000u }, "unsigned fixed point" },
+    { 'F', 0x2C, 0, 1, { 0xFFFFFFF9u }, { 0xC0E00000u }, "from an integer" },
+    { 'D', 0x2C, 0, 2, { 0xFFFFFFF9u }, { 0x00000000u, 0xC01C0000u }, "from an integer" },
+    { 'F', 0x30, 0, 1, { 0xFFFFFFE8u, 0x00000004u }, { 0xBFC00000u }, "from fixed point" },
+    { 'D', 0x30, 0, 2, { 0xFFFFFFE8u, 0x00000004u }, { 0x00000000u, 0xBFF80000u }, "from fixed point" },
+    { 'F', 0x30, 0, 1, { 0x00000001u, 0x80000000u }, { 0x7F800000u }, "from fixed point, the largest shift" },
+    { 'D', 0x30, 0, 2, { 0x00000001u, 0x80000000u }, { 0x00000000u, 0x7FF00000u }, "from fixed point, the largest shift" },
+    { 'F', 0x34, 0, 1, { 0x80000000u }, { 0x4F000000u }, "from an unsigned integer" },
+    { 'D', 0x34, 0, 2, { 0x80000000u }, { 0x00000000u, 0x41E00000u }, "from an unsigned integer" },
+    { 'F', 0x38, 0, 1, { 0xC0000000u, 0x0000001Fu }, { 0x3FC00000u }, "from unsigned fixed point" },
+    { 'D', 0x38, 0, 2, { 0xC0000000u, 0x0000001Fu }, { 0x00000000u, 0x3FF80000u }, "from unsigned fixed point" },
+    { 'F', 0x3C, 1, 1, { 0x00000000u }, { 0x3F800000u }, "cosine of zero" },
+    { 'D', 0x3C, 1, 2, { 0x00000000u, 0x00000000u }, { 0x00000000u, 0x3FF00000u }, "cosine of zero" },
+    { 'F', 0x40, 1, 1, { 0x00000000u }, { 0x00000000u }, "sine of zero" },
+    { 'D', 0x40, 1, 2, { 0x00000000u, 0x00000000u }, { 0x00000000u, 0x00000000u }, "sine of zero" },
+    { 'F', 0x4C, 1, 1, { 0x00000000u }, { 0x3F800000u }, "e to the zero" },
+    { 'D', 0x4C, 1, 2, { 0x00000000u, 0x00000000u }, { 0x00000000u, 0x3FF00000u }, "e to the zero" },
+    { 'F', 0x4C, 1, 1, { 0xFF800000u }, { 0x00000000u }, "e to -infinity" },
+    { 'D', 0x4C, 1, 2, { 0x00000000u, 0xFFF00000u }, { 0x00000000u, 0x00000000u }, "e to -infinity" },
+    { 'F', 0x4C, 1, 1, { 0x447A0000u }, { 0x7F800000u }, "e to a large number" },
+    { 'D', 0x4C, 1, 2, { 0x00000000u, 0x408F4000u }, { 0x00000000u, 0x7FF00000u }, "e to a large number" },
+    { 'F', 0x50, 1, 1, { 0x3F800000u }, { 0x00000000u }, "logarithm of 1" },
+    { 'D', 0x50, 1, 2, { 0x00000000u, 0x3FF00000u }, { 0x00000000u, 0x00000000u }, "logarithm of 1" },
+    { 'F', 0x50, 1, 1, { 0x00000000u }, { 0xFF800000u }, "logarithm of zero" },
+    { 'D', 0x50, 1, 2, { 0x00000000u, 0x00000000u }, { 0x00000000u, 0xFFF00000u }, "logarithm of zero" },
+    { 'F', 0x50, 1, 1, { 0xC0000000u }, { 0xFF800000u }, "logarithm of a negative number" },
+    { 'D', 0x50, 1, 2, { 0x00000000u, 0xC0000000u }, { 0x00000000u, 0xFFF00000u }, "logarithm of a negative number" },
+    { 'F', 0x54, 0, 1, { 0x3F800000u, 0x40000000u }, { 0xFFFFFFFFu }, "less" },
+    { 'D', 0x54, 0, 1, { 0x00000000u, 0x3FF00000u, 0x00000000u, 0x40000000u }, { 0xFFFFFFFFu }, "less" },
+    { 'F', 0x54, 0, 1, { 0xBF800000u, 0xC0000000u }, { 0x00000001u }, "greater" },
+    { 'D', 0x54, 0, 1, { 0x00000000u, 0xBFF00000u, 0x00000000u, 0xC0000000u }, { 0x00000001u }, "greater" },
+    { 'F', 0x54, 0, 1, { 0x80000000u, 0x00000000u }, { 0x00000000u }, "-0 and 0" },
+    { 'D', 0x54, 0, 1, { 0x00000000u, 0x80000000u, 0x00000000u, 0x00000000u }, { 0x00000000u }, "-0 and 0" },
+    { 'F', 0x5C, 0, 1, { 0x00000000u, 0xFFFFFF00u }, { 0xD3800000u }, "from 64 bits" },
+    { 'D', 0x5C, 0, 2, { 0x00000000u, 0xFFFFFF00u }, { 0x00000000u, 0xC2700000u }, "from 64 bits" },
+    { 'F', 0x60, 0, 1, { 0x00000000u, 0xFFFFFD00u, 0x00000029u }, { 0xBFC00000u }, "from 64 bits of fixed point" },
+    { 'D', 0x60, 0, 2, { 0x00000000u, 0xFFFFFD00u, 0x00000029u }, { 0x00000000u, 0xBFF80000u }, "from 64 bits of fixed point" },
+    { 'F', 0x64, 0, 1, { 0x00000000u, 0x80000000u }, { 0x5F000000u }, "from 64 unsigned bits" },
+    { 'D', 0x64, 0, 2, { 0x00000000u, 0x80000000u }, { 0x00000000u, 0x43E00000u }, "from 64 unsigned bits" },
+    { 'F', 0x68, 0, 1, { 0x00000000u, 0xC0000000u, 0x0000003Fu }, { 0x3FC00000u }, "from 64 unsigned bits of fixed point" },
+    { 'D', 0x68, 0, 2, { 0x00000000u, 0xC0000000u, 0x0000003Fu }, { 0x00000000u, 0x3FF80000u }, "from 64 unsigned bits of fixed point" },
+    { 'F', 0x6C, 0, 2, { 0xC0200000u }, { 0xFFFFFFFDu, 0xFFFFFFFFu }, "to 64 bits, towards -infinity" },
+    { 'D', 0x6C, 0, 2, { 0x00000000u, 0xC0040000u }, { 0xFFFFFFFDu, 0xFFFFFFFFu }, "to 64 bits, towards -infinity" },
+    { 'F', 0x6C, 0, 2, { 0x58800000u }, { 0x00000000u, 0x00040000u }, "to 64 bits" },
+    { 'D', 0x6C, 0, 2, { 0x00000000u, 0x43100000u }, { 0x00000000u, 0x00040000u }, "to 64 bits" },
+    { 'F', 0x6C, 0, 2, { 0x7149F2CAu }, { 0xFFFFFFFFu, 0x7FFFFFFFu }, "to 64 bits, clamped at the top" },
+    { 'D', 0x6C, 0, 2, { 0x39A08CEAu, 0x46293E59u }, { 0xFFFFFFFFu, 0x7FFFFFFFu }, "to 64 bits, clamped at the top" },
+    { 'F', 0x6C, 0, 2, { 0xFF800000u }, { 0x00000000u, 0x80000000u }, "to 64 bits, clamped at the bottom" },
+    { 'D', 0x6C, 0, 2, { 0x00000000u, 0xFFF00000u }, { 0x00000000u, 0x80000000u }, "to 64 bits, clamped at the bottom" },
+    { 'F', 0x70, 0, 2, { 0xBFC00000u, 0x00000028u }, { 0x00000000u, 0xFFFFFE80u }, "to 64 bits of fixed point" },
+    { 'D', 0x70, 0, 2, { 0x00000000u, 0xBFF80000u, 0x00000028u }, { 0x00000000u, 0xFFFFFE80u }, "to 64 bits of fixed point" },
+    { 'F', 0x74, 0, 2, { 0x5F400000u }, { 0x00000000u, 0xC0000000u }, "to 64 unsigned bits" },
+    { 'D', 0x74, 0, 2, { 0x00000000u, 0x43E80000u }, { 0x00000000u, 0xC0000000u }, "to 64 unsigned bits" },
+    { 'F', 0x74, 0, 2, { 0xBF800000u }, { 0x00000000u, 0x00000000u }, "to 64 unsigned bits, negative" },
+    { 'D', 0x74, 0, 2, { 0x00000000u, 0xBFF00000u }, { 0x00000000u, 0x00000000u }, "to 64 unsigned bits, negative" },
+    { 'F', 0x74, 0, 2, { 0x7149F2CAu }, { 0xFFFFFFFFu, 0xFFFFFFFFu }, "to 64 unsigned bits, clamped" },
+    { 'D', 0x74, 0, 2, { 0x39A08CEAu, 0x46293E59u }, { 0xFFFFFFFFu, 0xFFFFFFFFu }, "to 64 unsigned bits, clamped" },
+    { 'F', 0x78, 0, 2, { 0x3F400000u, 0x00000040u }, { 0x00000000u, 0xC0000000u }, "to 64 unsigned bits of fixed point" },
+    { 'D', 0x78, 0, 2, { 0x00000000u, 0x3FE80000u, 0x00000040u }, { 0x00000000u, 0xC0000000u }, "to 64 unsigned bits of fixed point" },
+    { 'F', 0x0C, 0, 1, { 0x3F800000u, 0x40400000u }, { 0x3EAAAAABu }, "a third" },
+    { 'D', 0x0C, 0, 2, { 0x00000000u, 0x3FF00000u, 0x00000000u, 0x40080000u }, { 0x55555555u, 0x3FD55555u }, "a third" },
+    { 'F', 0x18, 0, 1, { 0x40000000u }, { 0x3FB504F3u }, "root of 2" },
+    { 'D', 0x18, 0, 2, { 0x00000000u, 0x40000000u }, { 0x667F3BCDu, 0x3FF6A09Eu }, "root of 2" },
+    { 'F', 0x2C, 0, 1, { 0x01000001u }, { 0x4B800000u }, "a tie" },
+    { 'F', 0x2C, 0, 1, { 0x01000003u }, { 0x4B800002u }, "the other tie" },
+    { 'F', 0x34, 0, 1, { 0xFFFFFFFFu }, { 0x4F800000u }, "the largest unsigned integer" },
+    { 'F', 0x5C, 0, 1, { 0x00000001u, 0x40000040u }, { 0x5E800001u }, "just above a tie" },
+    { 'F', 0x64, 0, 1, { 0x00000000u, 0x80000080u }, { 0x5F000000u }, "a tie of 64 bits" },
+    { 'D', 0x5C, 0, 2, { 0x00000001u, 0x00200000u }, { 0x00000000u, 0x43400000u }, "a tie of 64 bits" },
+    { 'F', 0x7C, 0, 2, { 0xBF8CCCCDu }, { 0xA0000000u, 0xBFF19999u }, "to double" },
+    { 'F', 0x7C, 0, 2, { 0x00000001u }, { 0x00000000u, 0x00000000u }, "a denormal to double" },
+    { 'F', 0x7C, 0, 2, { 0x7FC00000u }, { 0x00000000u, 0x7FF00000u }, "a NaN to double" },
+    { 'D', 0x7C, 0, 1, { 0x9999999Au, 0xBFF19999u }, { 0xBF8CCCCDu }, "to float" },
+    { 'D', 0x7C, 0, 1, { 0x10000000u, 0x3FF00000u }, { 0x3F800000u }, "a tie to float" },
+    { 'D', 0x7C, 0, 1, { 0x8800759Cu, 0x7E37E43Cu }, { 0x7F800000u }, "too large for a float" },
+    { 'D', 0x7C, 0, 1, { 0x2777579Cu, 0x37A16C26u }, { 0x00000000u }, "too small for a float" },
+    { 'F', 0x3C, 1, 1, { 0x3F000000u }, { 0x3F60A940u }, "cosine of 0.5" },
+    { 'F', 0x40, 1, 2, { 0x3F000000u }, { 0x3EF57744u, 0x3F60A940u }, "sine of 0.5, the cosine beside it" },
+    { 'F', 0x44, 1, 1, { 0x3F000000u }, { 0x3F0BDA7Bu }, "tangent of 0.5" },
+    { 'F', 0x48, 1, 2, { 0x3F000000u }, { 0x3EF57744u, 0x3F60A940u }, "sine and cosine of 0.5" },
+    { 'D', 0x3C, 1, 2, { 0x00000000u, 0x3FE00000u }, { 0x065B7D50u, 0x3FEC1528u }, "cosine of 0.5" },
+    { 'D', 0x40, 1, 2, { 0x00000000u, 0x3FE00000u }, { 0x744B05F0u, 0x3FDEAEE8u }, "sine of 0.5" },
+    { 'D', 0x44, 1, 2, { 0x00000000u, 0x3FE00000u }, { 0x5BF3474Au, 0x3FE17B4Fu }, "tangent of 0.5" },
+    { 'D', 0x48, 1, 4, { 0x00000000u, 0x3FE00000u }, { 0x744B05F0u, 0x3FDEAEE8u, 0x065B7D50u, 0x3FEC1528u }, "sine and cosine of 0.5" },
+    { 'F', 0x3C, 1, 1, { 0xC0000000u }, { 0xBED51133u }, "cosine of -2.0" },
+    { 'F', 0x40, 1, 2, { 0xC0000000u }, { 0xBF68C7B7u, 0xBED51133u }, "sine of -2.0, the cosine beside it" },
+    { 'F', 0x44, 1, 1, { 0xC0000000u }, { 0x400BD7B1u }, "tangent of -2.0" },
+    { 'F', 0x48, 1, 2, { 0xC0000000u }, { 0xBF68C7B7u, 0xBED51133u }, "sine and cosine of -2.0" },
+    { 'D', 0x3C, 1, 2, { 0x00000000u, 0xC0000000u }, { 0x57537205u, 0xBFDAA226u }, "cosine of -2.0" },
+    { 'D', 0x40, 1, 2, { 0x00000000u, 0xC0000000u }, { 0xEAD1B446u, 0xBFED18F6u }, "sine of -2.0" },
+    { 'D', 0x44, 1, 2, { 0x00000000u, 0xC0000000u }, { 0x2E0950F8u, 0x40017AF6u }, "tangent of -2.0" },
+    { 'D', 0x48, 1, 4, { 0x00000000u, 0xC0000000u }, { 0xEAD1B446u, 0xBFED18F6u, 0x57537205u, 0xBFDAA226u }, "sine and cosine of -2.0" },
+    { 'F', 0x3C, 1, 1, { 0x42C80000u }, { 0x3F5CC0EEu }, "cosine of 100.0" },
+    { 'F', 0x40, 1, 2, { 0x42C80000u }, { 0xBF01A12Eu, 0x3F5CC0EEu }, "sine of 100.0, the cosine beside it" },
+    { 'F', 0x44, 1, 1, { 0x42C80000u }, { 0xBF1653A7u }, "tangent of 100.0" },
+    { 'F', 0x48, 1, 2, { 0x42C80000u }, { 0xBF01A12Eu, 0x3F5CC0EEu }, "sine and cosine of 100.0" },
+    { 'D', 0x3C, 1, 2, { 0x00000000u, 0x40590000u }, { 0xBF665FDFu, 0x3FEB981Du }, "cosine of 100.0" },
+    { 'D', 0x40, 1, 2, { 0x00000000u, 0x40590000u }, { 0xB78C4DB8u, 0xBFE03425u }, "sine of 100.0" },
+    { 'D', 0x44, 1, 2, { 0x00000000u, 0x40590000u }, { 0xD62B5D38u, 0xBFE2CA74u }, "tangent of 100.0" },
+    { 'D', 0x48, 1, 4, { 0x00000000u, 0x40590000u }, { 0xB78C4DB8u, 0xBFE03425u, 0xBF665FDFu, 0x3FEB981Du }, "sine and cosine of 100.0" },
+    { 'F', 0x4C, 1, 1, { 0x3F800000u }, { 0x402DF854u }, "e" },
+    { 'D', 0x4C, 1, 2, { 0x00000000u, 0x3FF00000u }, { 0x8B145769u, 0x4005BF0Au }, "e" },
+    { 'F', 0x50, 1, 1, { 0x41200000u }, { 0x40135D8Eu }, "logarithm of 10" },
+    { 'D', 0x50, 1, 2, { 0x00000000u, 0x40240000u }, { 0xBBB55516u, 0x40026BB1u }, "logarithm of 10" },
+    { 'F', 0x58, 1, 1, { 0x3F800000u, 0xBF800000u }, { 0x4016CBE4u }, "second quadrant" },
+    { 'F', 0x58, 1, 1, { 0xBF800000u, 0xC0000000u }, { 0xC02B6374u }, "third quadrant" },
+    { 'D', 0x58, 1, 2, { 0x00000000u, 0x3FF00000u, 0x00000000u, 0xBFF00000u }, { 0x7F3321D2u, 0x4002D97Cu }, "second quadrant" },
+    { 'D', 0x58, 1, 2, { 0x00000000u, 0xBFF00000u, 0x00000000u, 0x40000000u }, { 0x0561BB4Fu, 0xBFDDAC67u }, "fourth quadrant" },
+};
+
+CHIP_TEST(test_rom_float_functions, ON_RP2040) {
+    for (size_t i = 0; i < sizeof(rom_cases) / sizeof(rom_cases[0]); i++) {
+        uint32_t entry = mem_read32(rom_table(rom_cases[i].precision) + rom_cases[i].slot);
+        char what[96];
+        snprintf(what, sizeof(what), "%c %02X %s", rom_cases[i].precision, rom_cases[i].slot, rom_cases[i].what);
+        memcpy(cpu.r, rom_cases[i].in, sizeof(rom_cases[i].in));
+        ASSERT_TRUE(rom_run(entry), what);
+        for (int w = 0; w < rom_cases[i].words; w++) {
+            uint32_t off = cpu.r[w] - rom_cases[i].out[w];
+            if (rom_cases[i].near && off + 1u <= 2u) continue;
+            ASSERT_EQ(rom_cases[i].out[w], cpu.r[w], what);
+        }
+    }
+    PASS();
+}
+
+/* Average cycles of the V2 / V3 ROM in the same tables; the two empty slots are deprecated. */
+CHIP_TEST(test_rom_float_cycles, ON_RP2040) {
+    static const uint16_t cycles[2][32] = {
+        { 71, 74, 58, 71, 0, 0, 63, 40, 39, 39, 38, 55, 53, 54, 52, 587, 577, 653, 577, 524, 789, 25, 667, 62, 60, 58, 57, 54, 53, 42, 41, 15 },
+        { 91, 95, 155, 183, 0, 0, 169, 75, 74, 63, 62, 69, 68, 64, 62, 1617, 1618, 1891, 1718, 804, 428, 39, 2168, 55, 56, 50, 49, 64, 63, 53, 52, 23 },
+    };
+    for (int p = 0; p < 2; p++) {
+        uint32_t table = rom_table("FD"[p]);
+        for (int slot = 0; slot < 32; slot++) {
+            if (!cycles[p][slot]) continue;
+            for (int r = 0; r < 4; r++) cpu.r[r] = 0;
+            uint32_t took = rom_run(mem_read32(table + 4 * slot));
+            if (took + 2u < cycles[p][slot] || took > cycles[p][slot] + 2u) {
+                printf("%c slot %02X: %u cycles, ", "FD"[p], slot * 4, took);
+                ASSERT_EQ(cycles[p][slot], took, "cycles of the function");
+            }
+        }
+    }
+    PASS();
+}
+
+/* A function of 2168 cycles lets an interrupt in, and its answer survives the handler. */
+CHIP_TEST(test_rom_float_interrupted, ON_RP2040) {
+    const uint32_t handler = FLASH_BASE + 0x400, vectors = FLASH_BASE + 0x500, back = FLASH_BASE + 0x200;
+    const uint16_t code[] = { 0x2000, 0x2709, 0x4770 };  /* movs r0, #0; movs r7, #9; bx lr */
+    uint32_t entry = mem_read32(rom_table('D') + 0x58);
+    memcpy(&cpu.flash[handler - FLASH_BASE], code, sizeof(code));
+    write_le32(cpu.flash, vectors - FLASH_BASE + 4 * (16 + 5), handler | 1u);
+    icache_invalidate_all();
+    cpu.vtor = vectors;
+    cpu.primask = 0;
+    cpu.r[0] = 0; cpu.r[1] = 0x3FF00000u;  /* atan2(1.0, -1.0) */
+    cpu.r[2] = 0; cpu.r[3] = 0xBFF00000u;
+    cpu.r[7] = 0;
+    cpu.r[13] = RAM_BASE + 0x3000;
+    cpu.r[14] = back | 1u;
+    cpu.r[15] = entry & ~1u;
+    for (int i = 0; i < 100; i++) cpu_step();
+    ASSERT_TRUE(cpu.r[15] < ROM_SIZE, "still in the function");
+    nvic_enable_irq(5);
+    nvic_signal_irq(5);
+    int steps = 0;
+    while (cpu.r[7] != 9 && steps < 20) { cpu_step(); steps++; }
+    ASSERT_EQ(9, cpu.r[7], "the handler runs at once");
+    for (int i = 0; i < 5000 && cpu.r[15] != back; i++) cpu_step();
+    ASSERT_EQ(back, cpu.r[15], "the function returns");
+    ASSERT_EQ(0x7F3321D2u, cpu.r[0], "its answer");
+    ASSERT_EQ(0x4002D97Cu, cpu.r[1], "its answer, the upper word");
+    nvic_disable_irq(5);
+    PASS();
+}
+
+/* Table 165: values and average cycles of the V2 / V3 ROM (clz32: 9.6) */
+CHIP_TEST(test_rom_bit_functions, ON_RP2040) {
+    static const struct { const char *code; uint32_t in, out, cycles; } rows[] = {
+        { "P3", 0, 0, 20 }, { "P3", 0xFFFFFFFFu, 32, 20 }, { "P3", 0x12345678u, 13, 20 },
+        { "R3", 0x12345678u, 0x1E6A2C48u, 22 }, { "R3", 1, 0x80000000u, 22 }, { "R3", 0, 0, 22 },
+        { "L3", 0, 32, 10 }, { "L3", 1, 31, 10 }, { "L3", 0x80000000u, 0, 10 }, { "L3", 0x00012345u, 15, 10 },
+        { "T3", 0, 32, 11 }, { "T3", 0x80000000u, 31, 11 }, { "T3", 0x00012340u, 6, 11 }, { "T3", 1, 0, 11 },
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        uint32_t entry = rom_find(mem_read16(0x18), mem_read16(0x14), rows[i].code[0] | rows[i].code[1] << 8);
+        ASSERT_TRUE(entry & 1u, rows[i].code);
+        cpu.r[0] = rows[i].in;
+        uint32_t took = rom_run(entry);
+        ASSERT_EQ(rows[i].out, cpu.r[0], rows[i].code);
+        ASSERT_TRUE(took + 2u >= rows[i].cycles && took <= rows[i].cycles + 2u, "its cycles");
+    }
+    PASS();
+}
+
 /* A program that waits awake comes to the end of its wait at the same cycle and
  * with the same registers whether every iteration runs or cpu_step_live() takes
  * them at once. */
@@ -13666,7 +13942,6 @@ int main(void) {
     RUN_TEST(test_bb_full_scan);
     RUN_TEST(test_sdd_readd_detaches);
     RUN_TEST(test_bb_write_reaches_mirror);
-    RUN_TEST(test_rom_float_table_v1);
     RUN_TEST(test_spimirror_observe_inject);
     RUN_TEST(test_spimirror_from_arg);
     RUN_TEST(test_adc_js_tap);
@@ -14125,6 +14400,11 @@ int main(void) {
     RUN_TEST(test_always_on_timer);
     RUN_TEST(test_rom_finds_rp2350);
     RUN_TEST(test_rom_usb_boot);
+    RUN_TEST(test_rom_float_tables);
+    RUN_TEST(test_rom_float_functions);
+    RUN_TEST(test_rom_float_cycles);
+    RUN_TEST(test_rom_float_interrupted);
+    RUN_TEST(test_rom_bit_functions);
     RUN_TEST(test_even_address_rp2040);
     RUN_TEST(test_even_address_rp2350);
     RUN_TEST(test_rom_reboot);

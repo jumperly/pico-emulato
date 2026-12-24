@@ -48,42 +48,35 @@
 #define ROM_DATA_SOFT_FLOAT  ROM_TABLE_CODE('S', 'F')
 #define ROM_DATA_SOFT_DOUBLE ROM_TABLE_CODE('S', 'D')
 
-/* ROM float/double function stub address ranges.
- * Silicon soft_float/soft_double tables hold 32-bit routine addresses
- * (the SDK copies them word-wise into sf/sd_table), so each stub slot
- * is 4 bytes: BX LR at BASE+i*4, index = (pc-BASE)/4. Indices follow
- * the silicon V1 order (sf_table.h), NOT the old packed order. */
-#define ROM_FLOAT_FUNC_BASE   0x0500
-#define ROM_FLOAT_FUNC_COUNT  21
-#define ROM_DOUBLE_FUNC_BASE  0x0560
-#define ROM_DOUBLE_FUNC_COUNT 21
+/* The functions which rom_intercept() answers for, at their first instruction */
+#define ROM_POPCOUNT32       0x0340
+#define ROM_CLZ32            0x0360
+#define ROM_CTZ32            0x0380
+#define ROM_REVERSE32        0x03A0
 
-/* Float/double function indices (silicon V1 order: FADD..FDIV,
- * FCMP_FAST/_FLAGS, FSQRT, conversions, trig, FSINCOS, FEXP, FLN).
- * FCMP_FAST/_FLAGS and FSINCOS have BX-LR stubs only (no callers in
- * the SDK wrappers / rare sincos); everything else is implemented
- * natively by rom_intercept. */
-#define ROM_FLOAT_FADD        0
-#define ROM_FLOAT_FSUB        1
-#define ROM_FLOAT_FMUL        2
-#define ROM_FLOAT_FDIV        3
-#define ROM_FLOAT_FCMP_FAST   4
-#define ROM_FLOAT_FCMP_FAST_FLAGS 5
-#define ROM_FLOAT_FSQRT       6
-#define ROM_FLOAT_FLOAT2INT   7
-#define ROM_FLOAT_FLOAT2FIX   8
-#define ROM_FLOAT_FLOAT2UINT  9
-#define ROM_FLOAT_FLOAT2UFIX  10
-#define ROM_FLOAT_INT2FLOAT   11
-#define ROM_FLOAT_FIX2FLOAT   12
-#define ROM_FLOAT_UINT2FLOAT  13
-#define ROM_FLOAT_UFIX2FLOAT  14
-#define ROM_FLOAT_FCOS        15
-#define ROM_FLOAT_FSIN        16
-#define ROM_FLOAT_FTAN        17
-#define ROM_FLOAT_FSINCOS     18
-#define ROM_FLOAT_FEXP        19
-#define ROM_FLOAT_FLN         20
+/* The floating point library: a table of 32 functions for each precision, the
+ * functions themselves ROM_FUNCTION_SIZE bytes apart in the order of the table */
+#define ROM_FLOAT_TABLE      0x0400
+#define ROM_DOUBLE_TABLE     0x0500
+#define ROM_FLOAT_FUNCTIONS  0x0800
+#define ROM_DOUBLE_FUNCTIONS 0x0A00
+#define ROM_FUNCTION_SIZE    16u
+#define ROM_FP_COUNT         32u
+
+/* Offsets in both tables (RP2040 datasheet, tables 170 and 171) */
+enum {
+    ROM_FP_ADD = 0x00, ROM_FP_SUB = 0x04, ROM_FP_MUL = 0x08, ROM_FP_DIV = 0x0C,
+    /* 0x10 and 0x14 are deprecated */
+    ROM_FP_SQRT = 0x18,
+    ROM_FP_TO_INT = 0x1C, ROM_FP_TO_FIX = 0x20, ROM_FP_TO_UINT = 0x24, ROM_FP_TO_UFIX = 0x28,
+    ROM_FP_FROM_INT = 0x2C, ROM_FP_FROM_FIX = 0x30, ROM_FP_FROM_UINT = 0x34, ROM_FP_FROM_UFIX = 0x38,
+    ROM_FP_COS = 0x3C, ROM_FP_SIN = 0x40, ROM_FP_TAN = 0x44, ROM_FP_SINCOS = 0x48,
+    ROM_FP_EXP = 0x4C, ROM_FP_LN = 0x50, ROM_FP_CMP = 0x54, ROM_FP_ATAN2 = 0x58,
+    ROM_FP_FROM_INT64 = 0x5C, ROM_FP_FROM_FIX64 = 0x60,
+    ROM_FP_FROM_UINT64 = 0x64, ROM_FP_FROM_UFIX64 = 0x68,
+    ROM_FP_TO_INT64 = 0x6C, ROM_FP_TO_FIX64 = 0x70, ROM_FP_TO_UINT64 = 0x74, ROM_FP_TO_UFIX64 = 0x78,
+    ROM_FP_TO_OTHER = 0x7C  /* the other precision */
+};
 
 /* Where core 1 goes when its entry point returns: the bootroms of both chips
  * sleep there until the core is reset, the RP2350 with interrupts off

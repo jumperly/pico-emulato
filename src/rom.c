@@ -1,6 +1,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
+#include <float.h>
 #include "rom.h"
 #include "emulator.h"
 #include "storage.h"
@@ -24,15 +25,15 @@ uint8_t rom_image[ROM_SIZE];
  *   0x0238: reset_usb_boot
  *   0x0300: memcpy (Thumb code)
  *   0x0320: memset (Thumb code)
- *   0x0340: popcount32 (Thumb code)
- *   0x0360: clz32 (Thumb code)
- *   0x0380: ctz32 (Thumb code)
- *   0x03A0: reverse32 stub (returns 0)
+ *   0x0340: popcount32
+ *   0x0360: clz32
+ *   0x0380: ctz32
+ *   0x03A0: reverse32
  *   0x03B0: Flash function stubs
- *   0x0400: soft_float_table (array of 32-bit function pointers, V1 order)
- *   0x0460: soft_double_table (array of 32-bit function pointers, V1 order)
- *   0x0500: Float function stubs (BX LR every 4 bytes, intercepted by cpu_step)
- *   0x0560: Double function stubs (BX LR every 4 bytes, intercepted by cpu_step)
+ *   0x0400: soft_float_table, its size in words at 0x03FE
+ *   0x0500: soft_double_table, its size in words at 0x04FE
+ *   0x0800: the functions of soft_float_table
+ *   0x0A00: the functions of soft_double_table
  */
 
 /* Helper: write a 16-bit value at a ROM offset (little-endian) */
@@ -120,109 +121,60 @@ static void rom_place_memset(void) {
     rom_write16(0x032E, 0x4770);  /* bx lr */
 }
 
-/* popcount32 at 0x0340 */
-static void rom_place_popcount(void) {
-    rom_write16(0x0340, 0x2100);
-    rom_write16(0x0342, 0x2800);
-    rom_write16(0x0344, 0xD004);
-    rom_write16(0x0346, 0x0002);
-    rom_write16(0x0348, 0x3A01);
-    rom_write16(0x034A, 0x4010);
-    rom_write16(0x034C, 0x3101);
-    rom_write16(0x034E, 0xE7F8);
-    rom_write16(0x0350, 0x0008);
-    rom_write16(0x0352, 0x4770);
+/* A function that rom_intercept() answers for at its first instruction. The rest
+ * of it takes the time of the chip, `cycles` from the first instruction to the
+ * return, and lets interrupts in like any other code. */
+static void rom_place_function(uint32_t at, uint32_t cycles) {
+    rom_write16(at, 0xBF00);                              /* nop: the answer, 4 cycles (cpu_step) */
+    if (cycles < 15) {
+        for (uint32_t n = 6; n < cycles; n++) rom_write16(at += 2, 0xBF00);  /* nop */
+        rom_write16(at + 2, 0x4770);                      /* bx lr */
+        return;
+    }
+    rom_write16(at + 2, 0xB510);                          /* push {r4, lr} */
+    rom_write16(at + 4, 0x4C01);                          /* ldr r4, [pc, #4] */
+    rom_write16(at + 6, 0x3C01);                          /* subs r4, #1 */
+    rom_write16(at + 8, 0xD1FD);                          /* bne -> subs */
+    rom_write16(at + 10, 0xBD10);                         /* pop {r4, pc} */
+    rom_write16(at + 12, (uint16_t)((cycles - 11) / 3));  /* 3 cycles each, 12 without them */
 }
 
-/* clz32 at 0x0360 */
-static void rom_place_clz(void) {
-    rom_write16(0x0360, 0x2100);
-    rom_write16(0x0362, 0x2800);
-    rom_write16(0x0364, 0xD005);
-    rom_write16(0x0366, 0x0040);
-    rom_write16(0x0368, 0xD201);
-    rom_write16(0x036A, 0x3101);
-    rom_write16(0x036C, 0xE7FB);
-    rom_write16(0x036E, 0x0008);
-    rom_write16(0x0370, 0x4770);
-    rom_write16(0x0372, 0x2020);
-    rom_write16(0x0374, 0x4770);
+/* Average cycles of the V2 / V3 ROM (datasheet table 165) */
+static void rom_place_bit_functions(void) {
+    rom_place_function(ROM_POPCOUNT32, 20);
+    rom_place_function(ROM_REVERSE32, 22);
+    rom_place_function(ROM_CLZ32, 10);
+    rom_place_function(ROM_CTZ32, 11);
 }
 
-/* ctz32 at 0x0380 */
-static void rom_place_ctz(void) {
-    rom_write16(0x0380, 0x2100);
-    rom_write16(0x0382, 0x2800);
-    rom_write16(0x0384, 0xD007);
-    rom_write16(0x0386, 0x2201);
-    rom_write16(0x0388, 0x4210);
-    rom_write16(0x038A, 0xD102);
-    rom_write16(0x038C, 0x0840);
-    rom_write16(0x038E, 0x3101);
-    rom_write16(0x0390, 0xE7F9);
-    rom_write16(0x0392, 0x0008);
-    rom_write16(0x0394, 0x4770);
-    rom_write16(0x0396, 0x2020);
-    rom_write16(0x0398, 0x4770);
-}
-
-/* reverse32 stub at 0x03A0: returns 0 (not commonly needed) */
-static void rom_place_reverse_stub(void) {
-    rom_write16(0x03A0, 0x2000);
-    rom_write16(0x03A2, 0x4770);
-}
-
-/* Flash function stubs.
- * connect_internal_flash, flash_exit_xip, flash_flush_cache,
- * flash_enter_cmd_xip: just 'bx lr' (no-ops).
- * flash_range_erase and flash_range_program: also 'bx lr' but
- * intercepted by rom_intercept() to modify cpu.flash[]. */
+/* Flash function stubs: 'bx lr'. rom_intercept() erases and programs
+ * cpu.flash[]; the others have nothing to do. */
 static void rom_place_flash_stubs(void) {
     for (uint32_t addr = 0x03B0; addr <= 0x03C4; addr += 4) {
         rom_write16(addr, 0x4770);  /* bx lr */
     }
 }
 
-/* ========================================================================
- * Soft-Float / Soft-Double Function Tables and Stubs
- *
- * The SDK looks up these tables via rom_data_lookup('SF'/'SD'), then
- * copies them WORD-WISE into sf/sd_table (V1: 0x54 bytes = 21 words).
- * Each table entry is therefore a 32-bit routine address (Thumb bit
- * set); stubs sit 4 bytes apart so index = (pc-BASE)/4. The old
- * 16-bit layout made the SDK concatenate entry pairs into garbage
- * pointers (e.g. 0x050B0508) — every fmul/fdiv jumped into ROM zeros
- * and Arduino analogWrite() never returned.
- * The actual function stubs are BX LR, but rom_intercept()
- * catches execution at these addresses and performs the operation
- * natively in C using host float/double.
- * ======================================================================== */
-
+/* The tables that the Pico SDK copies word by word at the start, and their
+ * functions with the average cycles of the V2 / V3 ROM (datasheet tables 170 and
+ * 171). The two deprecated functions return at once. */
 static void rom_place_float_double_tables(void) {
-    /* soft_float_table at 0x0400: array of 32-bit pointers (V1 order) */
-    for (int i = 0; i < ROM_FLOAT_FUNC_COUNT; i++) {
-        uint32_t addr = ROM_FLOAT_FUNC_BASE + (i * 4);
-        uint32_t val = addr | 1u;  /* Thumb bit */
-        rom_write16(0x0400 + i * 4, (uint16_t)(val & 0xFFFFu));
-        rom_write16(0x0400 + i * 4 + 2, (uint16_t)(val >> 16));
-    }
+    static const uint16_t cycles[2][ROM_FP_COUNT] = {
+        { 71, 74, 58, 71, 0, 0, 63, 40, 39, 39, 38, 55, 53, 54, 52, 587, 577, 653, 577, 524, 789, 25, 667,
+          62, 60, 58, 57, 54, 53, 42, 41, 15 },
+        { 91, 95, 155, 183, 0, 0, 169, 75, 74, 63, 62, 69, 68, 64, 62, 1617, 1618, 1891, 1718, 804, 428, 39,
+          2168, 55, 56, 50, 49, 64, 63, 53, 52, 23 },
+    };
+    static const uint32_t tables[2] = { ROM_FLOAT_TABLE, ROM_DOUBLE_TABLE };
+    static const uint32_t functions[2] = { ROM_FLOAT_FUNCTIONS, ROM_DOUBLE_FUNCTIONS };
 
-    /* soft_double_table at 0x0460: array of 32-bit pointers (V1 order) */
-    for (int i = 0; i < ROM_DOUBLE_FUNC_COUNT; i++) {
-        uint32_t addr = ROM_DOUBLE_FUNC_BASE + (i * 4);
-        uint32_t val = addr | 1u;  /* Thumb bit */
-        rom_write16(0x0460 + i * 4, (uint16_t)(val & 0xFFFFu));
-        rom_write16(0x0460 + i * 4 + 2, (uint16_t)(val >> 16));
-    }
-
-    /* Place BX LR at each float stub address (4-byte stride) */
-    for (int i = 0; i < ROM_FLOAT_FUNC_COUNT; i++) {
-        rom_write16(ROM_FLOAT_FUNC_BASE + i * 4, 0x4770);
-    }
-
-    /* Place BX LR at each double stub address (4-byte stride) */
-    for (int i = 0; i < ROM_DOUBLE_FUNC_COUNT; i++) {
-        rom_write16(ROM_DOUBLE_FUNC_BASE + i * 4, 0x4770);
+    for (int p = 0; p < 2; p++) {
+        rom_image[tables[p] - 2] = ROM_FP_COUNT;
+        for (uint32_t i = 0; i < ROM_FP_COUNT; i++) {
+            uint32_t at = functions[p] + i * ROM_FUNCTION_SIZE;
+            rom_write16(tables[p] + i * 4, (uint16_t)(at | 1u));  /* Thumb bit; the upper half is 0 */
+            rom_place_function(at, cycles[p][i]);
+        }
     }
 }
 
@@ -254,10 +206,8 @@ static void rom_build_func_table(void) {
 static void rom_build_data_table(void) {
     uint32_t off = 0x0180;
 
-    /* soft_float_table ('SF') -> 0x0400 */
-    rom_write16(off, ROM_DATA_SOFT_FLOAT);  rom_write16(off + 2, 0x0400); off += 4;
-    /* soft_double_table ('SD') -> 0x0460 */
-    rom_write16(off, ROM_DATA_SOFT_DOUBLE); rom_write16(off + 2, 0x0460); off += 4;
+    rom_write16(off, ROM_DATA_SOFT_FLOAT);  rom_write16(off + 2, ROM_FLOAT_TABLE); off += 4;
+    rom_write16(off, ROM_DATA_SOFT_DOUBLE); rom_write16(off + 2, ROM_DOUBLE_TABLE); off += 4;
     /* End marker */
     rom_write16(off, 0x0000);               rom_write16(off + 2, 0x0000);
 }
@@ -266,31 +216,14 @@ static void rom_build_data_table(void) {
 void rom_init(void) {
     memset(rom_image, 0, ROM_SIZE);
 
-    /* Magic at offset 0x10: 'M', 'u', version at 0x13 (B0=1).
-     * NOTE: rp2040_rom_version() reads 0x13, NOT 0x12. Reporting 0
-     * left every ROM-routed float slot NULL (sf/sd_table never
-     * populated), so the first fmul/fdiv jumped to address 0 and
-     * executed ROM zeros as a NOP-slide — Arduino analogWrite()
-     * (float clkdiv loop) never returned and no serial ever flushed.
-     * Report B0 so guests take the V1 table branch (+missing-fill). */
+    /* 'M', 'u', 1, then the version of the ROM: 3, as in the chips on sale
+     * (B2, which CHIP_ID tells). A program takes the functions that version 1
+     * does not have only when it reads 2 or more, and with 1 the Pico SDK calls
+     * the insides of that ROM by their addresses. */
     rom_image[0x10] = 'M';
     rom_image[0x11] = 'u';
     rom_image[0x12] = 0x01;
-    rom_image[0x13] = 0x01;
-
-    /* V1 content sentinels: real-silicon halfwords the SDK's float/
-     * double init asserts before trusting the table (active unless
-     * NDEBUG). Without these, version-1 guests panic("") at boot. */
-    rom_write16(0x29ee, 0x0fc4);
-    rom_write16(0x29c0, 0x0dc2);
-    rom_write16(0x2b96, 0xb5c0);
-    rom_write16(0x2b18, 0x2500);
-    rom_write16(0x2acc, 0xb510);
-    rom_write16(0x2cfc, 0xed51);
-    rom_write16(0x2cfe, 0x6487);
-    rom_write16(0x3854, 0xb500);
-    rom_write16(0x38d8, 0x4649);
-    rom_write16(0x389c, 0x4659);
+    rom_image[0x13] = 0x03;
 
     /* Pointers at 0x14/0x16/0x18 */
     rom_write16(ROM_FUNC_TABLE_PTR, 0x0100);
@@ -306,10 +239,7 @@ void rom_init(void) {
     rom_place_usb_boot();
     rom_place_memcpy();
     rom_place_memset();
-    rom_place_popcount();
-    rom_place_clz();
-    rom_place_ctz();
-    rom_place_reverse_stub();
+    rom_place_bit_functions();
     rom_place_flash_stubs();
     rom_place_float_double_tables();
 
@@ -320,185 +250,162 @@ void rom_init(void) {
  * ROM Function Interception
  *
  * Called from cpu_step before executing an instruction at a ROM address.
- * Handles: float/double operations (native C), flash erase/program.
+ * Handles: bit and float/double functions (native C), flash erase/program.
  * Returns 1 if intercepted (caller should skip normal execution).
  * ======================================================================== */
 
-/* Helper: reinterpret uint32_t as float */
-static inline float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
-static inline uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+/* ========================================================================
+ * Floating Point Library (RP2040 datasheet 2.8.3.2)
+ *
+ * IEEE formats, rounding to the nearest value; "input denormals are treated as
+ * zero, input NaNs are treated as infinities, output denormals are flushed to
+ * zero, and output NaNs are rendered as infinities". The datasheet does not give
+ * the sign of such an infinity: here it is that of the first operand of a sum,
+ * and the product of the signs for a product or a quotient. Both precisions are
+ * computed in double: the double result of a basic operation on two floats
+ * rounds to the same float as the exact one.
+ * ======================================================================== */
 
-/* Helper: reinterpret uint32_t pair as double */
-static inline double u2d(uint32_t lo, uint32_t hi) {
-    uint64_t bits = (uint64_t)hi << 32 | lo;
-    double d; memcpy(&d, &bits, 8); return d;
-}
-static inline void d2u(double d, uint32_t *lo, uint32_t *hi) {
-    uint64_t bits; memcpy(&bits, &d, 8);
-    *lo = (uint32_t)bits;
-    *hi = (uint32_t)(bits >> 32);
-}
-/* H2: safe 2^n scale without UB for n>=31 (uses ldexp, saturates like HW) */
-static inline float rom_scale_f(uint32_t n) {
-    if (n > 60) n = 60;
-    return ldexpf(1.0f, (int)n);
-}
-static inline double rom_scale_d(uint32_t n) {
-    if (n > 60) n = 60;
-    return ldexp(1.0, (int)n);
+/* An argument in r`reg`, or in r`reg` and the next register */
+static double fp_argument(int reg, int is_double) {
+    if (is_double) {
+        const uint64_t infinity = 0x7FF0000000000000ull;
+        uint64_t bits = (uint64_t)cpu.r[reg + 1] << 32 | cpu.r[reg];
+        double v;
+        if ((bits & infinity) == 0 || (bits & infinity) == infinity) bits &= 0xFFF0000000000000ull;
+        memcpy(&v, &bits, sizeof(v));
+        return v;
+    }
+    const uint32_t infinity = 0x7F800000u;
+    uint32_t bits = cpu.r[reg];
+    float v;
+    if ((bits & infinity) == 0 || (bits & infinity) == infinity) bits &= 0xFF800000u;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
 }
 
-static int rom_intercept_float(int idx) {
-    float a, b, result;
+/* The answer in the same registers; an infinity in place of a NaN has the sign of `sign`. */
+static void fp_answer(int reg, double v, double sign, int is_double) {
+    if (isnan(v)) v = copysign(INFINITY, sign);
+    if (is_double) {
+        if (fabs(v) < DBL_MIN) v = copysign(0.0, v);
+        uint64_t bits;
+        memcpy(&bits, &v, sizeof(bits));
+        cpu.r[reg] = (uint32_t)bits;
+        cpu.r[reg + 1] = (uint32_t)(bits >> 32);
+        return;
+    }
+    float f = (float)v;
+    if (fabsf(f) < FLT_MIN) f = copysignf(0.0f, f);
+    memcpy(&cpu.r[reg], &f, sizeof(f));
+}
 
-    switch (idx) {
-    case ROM_FLOAT_FADD:
-        a = u2f(cpu.r[0]); b = u2f(cpu.r[1]);
-        cpu.r[0] = f2u(a + b);
+/* v * 2^n as an integer of `width` bits, rounded towards minus infinity and clamped */
+static uint64_t fp_to_integer(double v, int32_t n, int width, int is_signed) {
+    double x = floor(ldexp(v, n)), top = ldexp(1.0, width - is_signed);
+    if (v < 0.0 && x == 0.0) x = -1.0;  /* too small for a double */
+    if (x >= top) return UINT64_MAX >> (64 - width + is_signed);
+    if (x < (is_signed ? -top : 0.0)) return is_signed ? 1ull << (width - 1) : 0;
+    return is_signed ? (uint64_t)(int64_t)x : (uint64_t)x;
+}
+
+/* v / 2^n */
+static double fp_from_fixed(double v, int32_t n) {
+    return ldexp(v, n < -5000 ? 5000 : -n);
+}
+
+/* The function at `offset` of the table of its precision */
+static int rom_float_function(uint32_t offset, int is_double) {
+    const int second = is_double ? 2 : 1;  /* the register of the second argument */
+    const double a = fp_argument(0, is_double), b = fp_argument(second, is_double);
+    const double product = copysign(1.0, a) * copysign(1.0, b);
+    const int32_t n = (int32_t)cpu.r[second];
+    const uint32_t low = cpu.r[0];
+    const uint64_t wide = (uint64_t)cpu.r[1] << 32 | low;
+    const int32_t wide_n = (int32_t)cpu.r[2];
+
+    switch (offset) {
+    case ROM_FP_ADD: fp_answer(0, a + b, a, is_double); return 1;
+    case ROM_FP_SUB: fp_answer(0, a - b, a, is_double); return 1;
+    case ROM_FP_MUL: fp_answer(0, a * b, product, is_double); return 1;
+    case ROM_FP_DIV: fp_answer(0, a / b, product, is_double); return 1;
+    case ROM_FP_SQRT: fp_answer(0, a < 0.0 ? -INFINITY : sqrt(a), a, is_double); return 1;
+
+    case ROM_FP_TO_INT: cpu.r[0] = (uint32_t)fp_to_integer(a, 0, 32, 1); return 1;
+    case ROM_FP_TO_FIX: cpu.r[0] = (uint32_t)fp_to_integer(a, n, 32, 1); return 1;
+    case ROM_FP_TO_UINT: cpu.r[0] = (uint32_t)fp_to_integer(a, 0, 32, 0); return 1;
+    case ROM_FP_TO_UFIX: cpu.r[0] = (uint32_t)fp_to_integer(a, n, 32, 0); return 1;
+
+    case ROM_FP_FROM_INT: fp_answer(0, (int32_t)low, 0.0, is_double); return 1;
+    case ROM_FP_FROM_FIX: fp_answer(0, fp_from_fixed((int32_t)low, (int32_t)cpu.r[1]), 0.0, is_double); return 1;
+    case ROM_FP_FROM_UINT: fp_answer(0, low, 0.0, is_double); return 1;
+    case ROM_FP_FROM_UFIX: fp_answer(0, fp_from_fixed(low, (int32_t)cpu.r[1]), 0.0, is_double); return 1;
+
+    /* The angle is an exact one in any range; that of the chip ends at 128, 1024 in double. */
+    case ROM_FP_COS: fp_answer(0, cos(a), 0.0, is_double); return 1;
+    case ROM_FP_SIN:     /* sincosf() of the Pico SDK takes the cosine from r1 after _fsin */
+    case ROM_FP_SINCOS:
+        fp_answer(0, sin(a), 0.0, is_double);
+        fp_answer(second, cos(a), 0.0, is_double);
         return 1;
-    case ROM_FLOAT_FSUB:
-        a = u2f(cpu.r[0]); b = u2f(cpu.r[1]);
-        cpu.r[0] = f2u(a - b);
+    case ROM_FP_TAN: fp_answer(0, tan(a), 0.0, is_double); return 1;
+    case ROM_FP_EXP: fp_answer(0, exp(a), 0.0, is_double); return 1;
+    case ROM_FP_LN: fp_answer(0, a <= 0.0 ? -INFINITY : log(a), 0.0, is_double); return 1;
+    case ROM_FP_CMP: cpu.r[0] = a < b ? UINT32_MAX : a > b; return 1;
+    case ROM_FP_ATAN2: fp_answer(0, atan2(a, b), 0.0, is_double); return 1;
+
+    /* From 64 bits straight to a float: two roundings would be one too many. */
+    case ROM_FP_FROM_INT64:
+    case ROM_FP_FROM_FIX64:
+        fp_answer(0, fp_from_fixed(is_double ? (double)(int64_t)wide : (double)(float)(int64_t)wide,
+                                   offset == ROM_FP_FROM_FIX64 ? wide_n : 0), 0.0, is_double);
         return 1;
-    case ROM_FLOAT_FMUL:
-        a = u2f(cpu.r[0]); b = u2f(cpu.r[1]);
-        cpu.r[0] = f2u(a * b);
+    case ROM_FP_FROM_UINT64:
+    case ROM_FP_FROM_UFIX64:
+        fp_answer(0, fp_from_fixed(is_double ? (double)wide : (double)(float)wide,
+                                   offset == ROM_FP_FROM_UFIX64 ? wide_n : 0), 0.0, is_double);
         return 1;
-    case ROM_FLOAT_FDIV:
-        a = u2f(cpu.r[0]); b = u2f(cpu.r[1]);
-        cpu.r[0] = f2u(a / b);
+
+    case ROM_FP_TO_INT64:
+    case ROM_FP_TO_FIX64:
+    case ROM_FP_TO_UINT64:
+    case ROM_FP_TO_UFIX64: {
+        const int is_signed = offset <= ROM_FP_TO_FIX64;
+        const int is_fixed = offset == ROM_FP_TO_FIX64 || offset == ROM_FP_TO_UFIX64;
+        uint64_t bits = fp_to_integer(a, is_fixed ? n : 0, 64, is_signed);
+        cpu.r[0] = (uint32_t)bits;
+        cpu.r[1] = (uint32_t)(bits >> 32);
         return 1;
-    case ROM_FLOAT_FSQRT:
-        a = u2f(cpu.r[0]);
-        cpu.r[0] = f2u(sqrtf(a));
-        return 1;
-    case ROM_FLOAT_FLOAT2INT:
-        a = u2f(cpu.r[0]);
-        cpu.r[0] = (uint32_t)(int32_t)a;
-        return 1;
-    case ROM_FLOAT_FLOAT2FIX:
-        a = u2f(cpu.r[0]);
-        result = a * rom_scale_f(cpu.r[1]);
-        cpu.r[0] = (uint32_t)(int32_t)result;
-        return 1;
-    case ROM_FLOAT_FLOAT2UINT:
-        a = u2f(cpu.r[0]);
-        cpu.r[0] = (a < 0) ? 0 : (uint32_t)a;
-        return 1;
-    case ROM_FLOAT_FLOAT2UFIX:
-        a = u2f(cpu.r[0]);
-        result = a * rom_scale_f(cpu.r[1]);
-        cpu.r[0] = (result < 0) ? 0 : (uint32_t)result;
-        return 1;
-    case ROM_FLOAT_INT2FLOAT:
-        cpu.r[0] = f2u((float)(int32_t)cpu.r[0]);
-        return 1;
-    case ROM_FLOAT_FIX2FLOAT:
-        cpu.r[0] = f2u((float)(int32_t)cpu.r[0] / rom_scale_f(cpu.r[1]));
-        return 1;
-    case ROM_FLOAT_UINT2FLOAT:
-        cpu.r[0] = f2u((float)cpu.r[0]);
-        return 1;
-    case ROM_FLOAT_UFIX2FLOAT:
-        cpu.r[0] = f2u((float)cpu.r[0] / rom_scale_f(cpu.r[1]));
-        return 1;
-    case ROM_FLOAT_FCOS:
-        cpu.r[0] = f2u(cosf(u2f(cpu.r[0])));
-        return 1;
-    case ROM_FLOAT_FSIN:
-        cpu.r[0] = f2u(sinf(u2f(cpu.r[0])));
-        return 1;
-    case ROM_FLOAT_FTAN:
-        cpu.r[0] = f2u(tanf(u2f(cpu.r[0])));
-        return 1;
-    case ROM_FLOAT_FEXP:
-        cpu.r[0] = f2u(expf(u2f(cpu.r[0])));
-        return 1;
-    case ROM_FLOAT_FLN:
-        cpu.r[0] = f2u(logf(u2f(cpu.r[0])));
-        return 1;
-    default:
-        return 0;
+    }
+    case ROM_FP_TO_OTHER: fp_answer(0, a, a, !is_double); return 1;
+    default: return 0;
     }
 }
 
-static int rom_intercept_double(int idx) {
-    double a, b, result;
+/* The functions of rom_place_function() */
+static int rom_function(uint32_t pc) {
+    uint32_t v = cpu.r[0];
 
-    switch (idx) {
-    case ROM_FLOAT_FADD:
-        a = u2d(cpu.r[0], cpu.r[1]); b = u2d(cpu.r[2], cpu.r[3]);
-        d2u(a + b, &cpu.r[0], &cpu.r[1]);
+    if (pc >= ROM_FLOAT_FUNCTIONS && pc < ROM_DOUBLE_FUNCTIONS + ROM_FP_COUNT * ROM_FUNCTION_SIZE) {
+        const int is_double = pc >= ROM_DOUBLE_FUNCTIONS;
+        const uint32_t at = pc - (is_double ? ROM_DOUBLE_FUNCTIONS : ROM_FLOAT_FUNCTIONS);
+        return at % ROM_FUNCTION_SIZE == 0 && rom_float_function(at / ROM_FUNCTION_SIZE * 4u, is_double);
+    }
+    switch (pc) {
+    case ROM_POPCOUNT32: cpu.r[0] = (uint32_t)__builtin_popcount(v); return 1;
+    case ROM_CLZ32: cpu.r[0] = v ? (uint32_t)__builtin_clz(v) : 32u; return 1;
+    case ROM_CTZ32: cpu.r[0] = v ? (uint32_t)__builtin_ctz(v) : 32u; return 1;
+    case ROM_REVERSE32:
+        v = (v >> 1 & 0x55555555u) | (v & 0x55555555u) << 1;
+        v = (v >> 2 & 0x33333333u) | (v & 0x33333333u) << 2;
+        v = (v >> 4 & 0x0F0F0F0Fu) | (v & 0x0F0F0F0Fu) << 4;
+        cpu.r[0] = __builtin_bswap32(v);
         return 1;
-    case ROM_FLOAT_FSUB:
-        a = u2d(cpu.r[0], cpu.r[1]); b = u2d(cpu.r[2], cpu.r[3]);
-        d2u(a - b, &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FMUL:
-        a = u2d(cpu.r[0], cpu.r[1]); b = u2d(cpu.r[2], cpu.r[3]);
-        d2u(a * b, &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FDIV:
-        a = u2d(cpu.r[0], cpu.r[1]); b = u2d(cpu.r[2], cpu.r[3]);
-        d2u(a / b, &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FSQRT:
-        a = u2d(cpu.r[0], cpu.r[1]);
-        d2u(sqrt(a), &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FLOAT2INT:
-        a = u2d(cpu.r[0], cpu.r[1]);
-        cpu.r[0] = (uint32_t)(int32_t)a;
-        return 1;
-    case ROM_FLOAT_FLOAT2FIX:
-        a = u2d(cpu.r[0], cpu.r[1]);
-        result = a * rom_scale_d(cpu.r[2]);
-        cpu.r[0] = (uint32_t)(int32_t)result;
-        return 1;
-    case ROM_FLOAT_FLOAT2UINT:
-        a = u2d(cpu.r[0], cpu.r[1]);
-        cpu.r[0] = (a < 0) ? 0 : (uint32_t)a;
-        return 1;
-    case ROM_FLOAT_FLOAT2UFIX:
-        a = u2d(cpu.r[0], cpu.r[1]);
-        result = a * rom_scale_d(cpu.r[2]);
-        cpu.r[0] = (result < 0) ? 0 : (uint32_t)result;
-        return 1;
-    case ROM_FLOAT_INT2FLOAT:
-        d2u((double)(int32_t)cpu.r[0], &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FIX2FLOAT:
-        d2u((double)(int32_t)cpu.r[0] / rom_scale_d(cpu.r[1]),
-            &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_UINT2FLOAT:
-        d2u((double)cpu.r[0], &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_UFIX2FLOAT:
-        d2u((double)cpu.r[0] / rom_scale_d(cpu.r[1]),
-            &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FCOS:
-        d2u(cos(u2d(cpu.r[0], cpu.r[1])), &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FSIN:
-        d2u(sin(u2d(cpu.r[0], cpu.r[1])), &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FTAN:
-        d2u(tan(u2d(cpu.r[0], cpu.r[1])), &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FEXP:
-        d2u(exp(u2d(cpu.r[0], cpu.r[1])), &cpu.r[0], &cpu.r[1]);
-        return 1;
-    case ROM_FLOAT_FLN:
-        d2u(log(u2d(cpu.r[0], cpu.r[1])), &cpu.r[0], &cpu.r[1]);
-        return 1;
-    default:
-        return 0;
+    default: return 0;
     }
 }
 
-static int rom_intercept_flash(uint32_t pc) {
+static void rom_intercept_flash(uint32_t pc) {
     /* RP2040 XIP is backed by the SC0915's 2 MiB NOR, not the
      * maximum allocation reserved for RP2350. */
     const uint32_t limit = membus_rp2350_mode ? FLASH_SIZE_MAX : FLASH_SIZE_2MB;
@@ -512,7 +419,6 @@ static int rom_intercept_flash(uint32_t pc) {
             flash_persist_sync(offs, count);
             pthread_mutex_unlock(&fuse_flash_mutex);
         }
-        return 1;
     }
 
     if (pc == ROM_FLASH_RANGE_PROGRAM_ADDR) {
@@ -529,43 +435,20 @@ static int rom_intercept_flash(uint32_t pc) {
             flash_persist_sync(offs, count);
             pthread_mutex_unlock(&fuse_flash_mutex);
         }
-        return 1;
     }
-
-    return 0;
 }
 
 int rom_intercept(uint32_t pc) {
-    /* Float function interception (4-byte stub stride, V1 order) */
-    if (pc >= ROM_FLOAT_FUNC_BASE &&
-        pc < ROM_FLOAT_FUNC_BASE + ROM_FLOAT_FUNC_COUNT * 4) {
-        int idx = (pc - ROM_FLOAT_FUNC_BASE) / 4;
-        if (rom_intercept_float(idx)) {
-            /* Simulate BX LR */
-            cpu.r[15] = cpu.r[14] & ~1u;
-            cpu.step_count++;
-            return 1;
-        }
+    if (rom_function(pc)) {
+        cpu.r[15] += 2;  /* on to the time it takes */
+        cpu.step_count++;
+        return 1;
     }
 
-    /* Double function interception (4-byte stub stride, V1 order) */
-    if (pc >= ROM_DOUBLE_FUNC_BASE &&
-        pc < ROM_DOUBLE_FUNC_BASE + ROM_DOUBLE_FUNC_COUNT * 4) {
-        int idx = (pc - ROM_DOUBLE_FUNC_BASE) / 4;
-        if (rom_intercept_double(idx)) {
-            cpu.r[15] = cpu.r[14] & ~1u;
-            cpu.step_count++;
-            return 1;
-        }
-    }
-
-    /* Flash function interception */
-    if (pc == ROM_FLASH_RANGE_ERASE_ADDR ||
-        pc == ROM_FLASH_RANGE_PROGRAM_ADDR) {
-        if (rom_intercept_flash(pc)) {
-            /* Let the BX LR execute normally */
-            return 0;
-        }
+    /* Flash function interception; the BX LR executes normally */
+    if (pc == ROM_FLASH_RANGE_ERASE_ADDR || pc == ROM_FLASH_RANGE_PROGRAM_ADDR) {
+        rom_intercept_flash(pc);
+        return 0;
     }
 
     /* RP2350 get_sys_info ('GS') stub at 0x07C8 (new) / 0x0750 (legacy) */
