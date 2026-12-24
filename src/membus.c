@@ -1056,7 +1056,29 @@ static uint32_t sio_fifo_status(int core_id) {
     return status;
 }
 
+/* The RP2350 SIO puts GPIO_HI registers (GPIO32-47) between the low-bank
+ * ones (datasheet 3.1.11): OUT 0x10, HI_OUT 0x14, OUT_SET 0x18, HI_OUT_SET
+ * 0x1c ... HI_OE_XOR 0x4c, while this bus and gpio.c keep the RP2040 order
+ * (low bank 0x10-0x2c) and hold the high bank at 0x30-0x4c. SDK code never
+ * met the difference: on the M33 it drives pins by the GPIO coprocessor.
+ * Rust HALs (rp235x-hal, embassy-rp) and register-level C write the SIO. */
+static uint32_t sio_rp2350_gpio_offset(uint32_t offset) {
+    uint32_t reg = (offset - SIO_GPIO_OUT_OFFSET) >> 3; /* OUT, SET, CLR, XOR, OE ... */
+    return ((offset & 4u) ? 0x30u : SIO_GPIO_OUT_OFFSET) + reg * 4u;
+}
+
+/* RP2350 GPIO_HI_IN: GPIO32-47 in bits 0-15, USB DP / DM 24 / 25, QSPI SCLK
+ * 26, CSn 27, SD0-3 28-31. CSn and the data lines rest high, so the BOOTSEL
+ * button reads released. */
+static uint32_t sio_rp2350_gpio_hi_in(void) {
+    uint32_t hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+    return 0xF8000000u | (hi & 0xFFFFu);
+}
+
 static void sio_write32(uint32_t offset, uint32_t val) {
+    if (membus_rp2350_arm && offset >= SIO_GPIO_OUT_OFFSET && offset <= 0x4C)
+        offset = sio_rp2350_gpio_offset(offset);
     /* GPIO offsets in SIO space - delegate to gpio module.
      * NOTE: 0x10-0x2C are OUT/OUT_SET/OUT_CLR/OUT_XOR and OE aliases;
      * they must reach gpio_write32, not fall into the switch below
@@ -1112,6 +1134,17 @@ static uint32_t sio_read32(uint32_t offset) {
         int interp_idx = (offset >= 0xC0) ? 1 : 0;
         uint32_t reg = (offset - (interp_idx ? 0xC0 : 0x80));
         return sio_interp_read(interp_idx, reg);
+    }
+
+    if (membus_rp2350_arm && offset >= SIO_GPIO_HI_IN_OFFSET && offset <= 0x4C) {
+        if (offset == SIO_GPIO_HI_IN_OFFSET) return sio_rp2350_gpio_hi_in();
+        switch (offset) {
+        case 0x10: return gpio_state.gpio_out;
+        case 0x14: return gpio_state.gpio_out_hi & 0xFFFFu;
+        case 0x30: return gpio_state.gpio_oe;
+        case 0x34: return gpio_state.gpio_oe_hi & 0xFFFFu;
+        default: return 0; /* SET / CLR / XOR are write-only */
+        }
     }
 
     /* GPIO offsets in SIO space - delegate to gpio module */
