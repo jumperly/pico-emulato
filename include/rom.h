@@ -82,6 +82,12 @@
 #define ROM_FLOAT_FEXP        19
 #define ROM_FLOAT_FLN         20
 
+/* Where core 1 goes when its entry point returns: the bootroms of both chips
+ * sleep there until the core is reset, the RP2350 with interrupts off
+ * (_dead and varm_dead_quiet after core1_launch in their sources). */
+#define ROM_CORE1_HANG_RP2350        0x0230
+#define ROM_CORE1_HANG               0x0232
+
 /* ROM flash function stub addresses */
 #define ROM_FLASH_RANGE_ERASE_ADDR   0x03B8
 #define ROM_FLASH_RANGE_PROGRAM_ADDR 0x03BC

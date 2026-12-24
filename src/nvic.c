@@ -84,6 +84,14 @@ void nvic_reset(void) {
     irq_signal_count = 0;
 }
 
+void nvic_reset_core(int core) {
+    nvic_state_t *ns = &nvic_states[core & 1];
+    uint32_t line[2] = { ns->line[0], ns->line[1] };
+    memset(ns, 0, sizeof(*ns));
+    for (int i = 0; i < 2; i++) ns->line[i] = ns->pending[i] = line[i];
+    memset(&systick_states[core & 1], 0, sizeof(systick_state_t));
+}
+
 /* Initialize SysTick */
 void systick_init(void) {
     systick_reset();

@@ -20,6 +20,7 @@ uint8_t rom_image[ROM_SIZE];
  *   0x0100: Function table entries [16-bit code, 16-bit func_ptr] ...
  *   0x0180: Data table entries [16-bit code, 16-bit data_ptr] ...
  *   0x0200: Lookup function (Thumb code)
+ *   0x0230: End of core 1 (Thumb code)
  *   0x0300: memcpy (Thumb code)
  *   0x0320: memset (Thumb code)
  *   0x0340: popcount32 (Thumb code)
@@ -71,6 +72,9 @@ static void rom_place_lookup_fn(void) {
     rom_write16(0x0210, 0x4770);  /* bx lr */
     rom_write16(0x0212, 0x2000);  /* movs r0, #0 */
     rom_write16(0x0214, 0x4770);  /* bx lr */
+    rom_write16(ROM_CORE1_HANG_RP2350, 0xB672);  /* cpsid i */
+    rom_write16(ROM_CORE1_HANG, 0xBF30);         /* wfi */
+    rom_write16(ROM_CORE1_HANG + 2, 0xE7FD);     /* b -2 -> the wfi */
 }
 
 /* memcpy at 0x0300: r0=dst, r1=src, r2=count (bytes). Returns r0=dst. */

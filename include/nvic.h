@@ -382,6 +382,8 @@ void nvic_signal_irq_core(int core, uint32_t irq);
  * while its handler runs pends again when the handler returns, and ICPR does
  * not clear one that is up (ST PM0223 Rev 10 4.2.7; the M33 is the same). */
 void nvic_set_line(int core, uint32_t irq, int up);
+/* Reset of one processor: its NVIC and SysTick. Lines that are up stay up. */
+void nvic_reset_core(int core);
 /* `core` returns from exception `vector`. */
 void nvic_line_exception_return(int core, uint32_t vector);
 

@@ -2340,7 +2340,11 @@ uint32_t sio_get_core_id(void) {
 
 void sio_set_core1_reset(int assert_reset) {
     if (assert_reset) {
-        cores[CORE1].is_halted = 1;
+        /* The whole processor: registers, sleep, masks, NVIC, SysTick */
+        int active = get_active_core();
+        cpu_reset_core(CORE1);
+        set_active_core(active);
+        nvic_reset_core(CORE1);
         core1_bootrom.waiting_for_launch = 0;
         core1_bootrom.launch_count = 0;
         memset(&fifo[CORE1], 0, sizeof(fifo[CORE1]));
@@ -2386,6 +2390,7 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         memset(cores[CORE1].r, 0, sizeof(cores[CORE1].r));
         cores[CORE1].vtor = core1_bootrom.launch_words[3];
         cores[CORE1].r[13] = core1_bootrom.launch_words[4];
+        cores[CORE1].r[14] = (membus_rp2350_mode ? ROM_CORE1_HANG_RP2350 : ROM_CORE1_HANG) | 1u;
         cores[CORE1].r[15] = core1_bootrom.launch_words[5] & ~1u;
         cores[CORE1].xpsr = 0x01000000;
         cores[CORE1].current_irq = 0xFFFFFFFF;
