@@ -370,6 +370,21 @@ static void reset_runtime_peripherals(void) {
     sio_reset();
 }
 
+/* The cycle at which picoemu_run() returns; picoemu_step() has none. */
+static uint64_t host_run_end = UINT64_MAX;
+
+/* A byte starts on the line of a UART: the circuit takes it from the end of the
+ * run, so the run goes on for a tenth of a byte's time at 115200 baud at most.
+ * Not to this very byte: a line of text goes into the FIFO at once. */
+#define HOST_UART_US 10u
+static void host_run_ends_soon(void) {
+    if (host_run_end == UINT64_MAX) return;
+    uint64_t end = global_cycle_count + HOST_UART_US * (uint64_t)timing_config.cycles_per_us;
+    if (end >= host_run_end) return;
+    host_run_end = end;
+    if (cpu_wait_end > end) cpu_wait_end = end;
+}
+
 /* Override putchar to capture UART TX output from emulator */
 void picoemu_bridge_serial_tx(int port, int c) {
     int next = (uart_tx_head + 1) % UART_TX_BUF_SIZE;
@@ -377,6 +392,7 @@ void picoemu_bridge_serial_tx(int port, int c) {
         uart_tx_buf[uart_tx_head] = (uint16_t)((port << 8) | (uint8_t)c);
         uart_tx_head = next;
     } else serial_drops++;
+    if (port < 2) host_run_ends_soon();
 }
 
 int __attribute__((used)) putchar(int c) {
@@ -821,9 +837,6 @@ static void host_peripherals(uint64_t began, uint64_t cycles) {
     host_peripheral_tick = 0;
 }
 
-/* The cycle at which picoemu_run() returns; picoemu_step() has none. */
-static uint64_t host_run_end = UINT64_MAX;
-
 int picoemu_step(int n_instructions) {
     cpu_outside++; /* the host may have changed anything */
     if (host_bus_count) return 0;
@@ -1141,8 +1154,9 @@ int picoemu_step(int n_instructions) {
 
 /* The step of a host with a circuit: runs until `cycles` system cycles have
  * passed, `steps` steps are done or something happened that the circuit has to
- * see (an edge, a PWM register, a bus request, a reset). Returns the steps: an
- * instruction of one core, or a sleep of both of at most a microsecond. */
+ * see (an edge, a PWM register, a bus request, a reset, and 10 us after it a
+ * byte of a UART). Returns the steps: an instruction of one core, or a sleep of
+ * both of at most a microsecond. */
 static int host_skips_waits = 1;
 int picoemu_run(int cycles, int steps) {
     host_run_end = global_cycle_count + (uint64_t)(cycles > 0 ? cycles : 1);
