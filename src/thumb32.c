@@ -276,7 +276,7 @@ static void t32_ldst_multiple(uint32_t pc, uint16_t upper, uint16_t lower) {
                  * path (unstack + tail-chain check). Branching to the
                  * magic value HardFaults the core (every SDK IRQ handler
                  * epilogue does this; the alarm-pool pump never ran). */
-                if (i == 15 && (val & 0xFFFFFFF0u) == 0xFFFFFFF0u) {
+                if (i == 15 && is_exc_return(val)) {
                     addr += 4;
                     /* Drain any remaining list slots (none follow PC
                      * architecturally, but keep addr accounting exact). */
@@ -414,8 +414,8 @@ static void t32_dp_mod_imm(uint32_t pc, uint16_t upper, uint16_t lower) {
     uint32_t imm8  = lower & 0xFF;
     uint32_t imm12 = (i << 11) | (imm3 << 8) | imm8;
     uint32_t imm32 = thumb32_expand_imm(imm12);
-    /* carry from expansion: MSB of result for rotation case */
-    int carry = (imm32 >> 31) & 1;
+    /* Only a rotated constant gives a carry; the others leave C alone. */
+    int carry = (int)(imm12 >> 10 ? imm32 >> 31 : (cpu.xpsr & FLAG_C) != 0);
     t32_dp_exec(op, S, Rn, Rd, imm32, carry);
 }
 
@@ -521,352 +521,217 @@ static void t32_dp_plain_imm(uint32_t pc, uint16_t upper, uint16_t lower) {
 }
 
 /* ========================================================================
- * Miscellaneous 32-bit: MSR, MRS, DSB/DMB/ISB, UDIV, SDIV, MLA, MLS, etc.
+ * Register data processing (FAxx) and multiplies (FBxx)
+ *
+ * The whole group with the DSP extension of the M33, by the tables of the
+ * ARMv8-M ARM (C2.3.13 to C2.3.16). A shape that is not there returns 0: a
+ * HardFault, never a wild load (these uppers have no load or store).
  * ======================================================================== */
+#define FLAG_Q 0x08000000u
+
+static inline uint32_t ror32(uint32_t v, int n) { return n ? (v >> n) | (v << (32 - n)) : v; }
+/* The low or the high half of a register, signed. */
+static inline int32_t half_of(uint32_t v, int high) { return (int16_t)(high ? v >> 16 : v); }
+
+/* Saturation to 32 bits (QADD ...) and the plain sum that only marks its
+ * overflow (SMLABB, SMLAD ...): both leave Q set. */
+static uint32_t sat32_q(int64_t v) {
+    int64_t r = v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : v;
+    if (r != v) cpu.xpsr |= FLAG_Q;
+    return (uint32_t)r;
+}
+static uint32_t sum32_q(int64_t v) {
+    if (v != (int32_t)v) cpu.xpsr |= FLAG_Q;
+    return (uint32_t)v;
+}
+
+/* Parallel sums: op 0 ADD8, 1 ADD16, 2 ASX, 4 SUB8, 5 SUB16, 6 SAX; kind 0
+ * sets GE (S, U), 1 saturates (Q, UQ), 2 halves (SH, UH). */
+static uint32_t dsp_parallel(int op, int is_unsigned, int kind, uint32_t n, uint32_t m) {
+    int bits = op & 3 ? 16 : 8, crossed = (op & 3) == 2;
+    uint32_t mask = (1u << bits) - 1, res = 0, ge = 0;
+    int32_t high = (int32_t)(is_unsigned ? mask : mask >> 1), low = is_unsigned ? 0 : -high - 1;
+    for (int i = 0; i < 32 / bits; i++) {
+        /* ASX subtracts in the low half and adds in the high one, SAX the
+         * other way round; both cross the halves of m. */
+        int sub = crossed ? (op == 2) == (i == 0) : op >> 2;
+        uint32_t a = (n >> (i * bits)) & mask, b = (m >> ((crossed ? 1 - i : i) * bits)) & mask;
+        int32_t x = (int32_t)a, y = (int32_t)b;
+        if (!is_unsigned && x > high) x -= (int32_t)mask + 1;
+        if (!is_unsigned && y > high) y -= (int32_t)mask + 1;
+        int32_t r = sub ? x - y : x + y;
+        if (kind == 0) {
+            if (is_unsigned && !sub ? r > high : r >= 0) ge |= (bits == 8 ? 1u : 3u) << (i * bits / 8);
+        } else if (kind == 1) r = r < low ? low : r > high ? high : r;
+        else r >>= 1;
+        res |= ((uint32_t)r & mask) << (i * bits);
+    }
+    if (kind == 0) cpu.xpsr = (cpu.xpsr & ~0x000F0000u) | (ge << 16);
+    return res;
+}
+
+static int t32_dp_reg(uint16_t upper, uint16_t lower) {
+    int op = (upper >> 4) & 7, Rn = upper & 0xF, Rd = (lower >> 8) & 0xF;
+    int kind = (lower >> 4) & 3;
+    uint32_t n = cpu.r[Rn], m = cpu.r[lower & 0xF], r;
+    if ((lower & 0xF000) != 0xF000 || Rd == 15) return 0;
+
+    if (!(upper & 0x80) && !(lower & 0x80)) {        /* LSL, LSR, ASR, ROR by a register */
+        int carry;
+        if (lower & 0x70) return 0;
+        r = t32_shift_c(n, op >> 1, (int)(m & 0xFF), &carry);
+        if (op & 1) {
+            update_nz_flags(r);
+            if (carry) cpu.xpsr |= FLAG_C; else cpu.xpsr &= ~FLAG_C;
+        }
+    } else if (!(upper & 0x80)) {                    /* SXT, UXT; with Rn: added to it */
+        if (op > 5 || (lower & 0x40)) return 0;
+        if (Rn == 15) n = 0;
+        m = ror32(m, 8 * kind);
+        switch (op) {
+        case 0: r = n + (uint32_t)(int16_t)m; break;
+        case 1: r = n + (uint16_t)m; break;
+        case 4: r = n + (uint32_t)(int8_t)m; break;
+        case 5: r = n + (uint8_t)m; break;
+        default: {                                   /* SXTAB16, UXTAB16 */
+            uint32_t lo = op & 1 ? (uint8_t)m : (uint32_t)(int8_t)m;
+            uint32_t hi = op & 1 ? (uint8_t)(m >> 16) : (uint32_t)(int8_t)(m >> 16);
+            r = ((n + lo) & 0xFFFFu) | (((n >> 16) + hi) << 16);
+        }
+        }
+    } else if (!(lower & 0x80)) {
+        if (kind == 3 || (op & 3) == 3) return 0;
+        r = dsp_parallel(op, (lower >> 6) & 1, kind, n, m);
+    } else {
+        int64_t sn = (int32_t)n, sm = (int32_t)m;
+        if (op > 3 || (lower & 0x40)) return 0;
+        switch (op << 2 | kind) {
+        case 0x0: r = sat32_q(sm + sn); break;                          /* QADD */
+        case 0x1: r = sat32_q(sm + (int32_t)sat32_q(2 * sn)); break;    /* QDADD */
+        case 0x2: r = sat32_q(sm - sn); break;                          /* QSUB */
+        case 0x3: r = sat32_q(sm - (int32_t)sat32_q(2 * sn)); break;    /* QDSUB */
+        case 0x4: r = __builtin_bswap32(m); break;                      /* REV */
+        case 0x5: r = ror32(__builtin_bswap32(m), 16); break;           /* REV16 */
+        case 0x6:                                                       /* RBIT */
+            r = 0;
+            for (int i = 0; i < 32; i++) r |= ((m >> i) & 1u) << (31 - i);
+            break;
+        case 0x7: r = (uint32_t)(int16_t)__builtin_bswap16((uint16_t)m); break; /* REVSH */
+        case 0x8:                                                       /* SEL */
+            r = 0;
+            for (int i = 0; i < 4; i++)
+                r |= (cpu.xpsr & (0x10000u << i) ? n : m) & (0xFFu << (8 * i));
+            break;
+        case 0xC: r = m ? (uint32_t)__builtin_clz(m) : 32; break;       /* CLZ */
+        default: return 0;
+        }
+    }
+    cpu.r[Rd] = r;
+    return 1;
+}
+
+/* FB0x-FB7x: 32-bit results. Without Ra (15) nothing is accumulated. */
+static int t32_multiply(uint16_t upper, uint16_t lower) {
+    int op = (upper >> 4) & 7, Ra = (lower >> 12) & 0xF, Rd = (lower >> 8) & 0xF;
+    int x = (lower >> 5) & 1, y = (lower >> 4) & 1;
+    uint32_t n = cpu.r[upper & 0xF], m = cpu.r[lower & 0xF], a = Ra == 15 ? 0 : cpu.r[Ra], r;
+    int64_t acc = (int32_t)a, product = (int64_t)(int32_t)n * (int32_t)m;
+    if ((lower & 0xC0) || (x && op != 1) || Rd == 15) return 0;
+    /* The dual ones: y exchanges the halves of m. */
+    int64_t low = (int64_t)half_of(n, 0) * half_of(m, y), high = (int64_t)half_of(n, 1) * half_of(m, !y);
+    switch (op) {
+    case 0:                                                             /* MLA, MUL, MLS */
+        if (y && Ra == 15) return 0;
+        r = y ? a - n * m : a + n * m;
+        break;
+    case 1: r = sum32_q(acc + (int64_t)half_of(n, x) * half_of(m, y)); break; /* SMLAxy, SMULxy */
+    case 2: r = sum32_q(acc + low + high); break;                       /* SMLAD, SMUAD */
+    case 3: r = sum32_q(acc + (((int64_t)(int32_t)n * half_of(m, y)) >> 16)); break; /* SMLAWy, SMULWy */
+    case 4: r = sum32_q(acc + low - high); break;                       /* SMLSD, SMUSD */
+    case 5:                                                             /* SMMLA, SMMUL; y rounds */
+    case 6:                                                             /* SMMLS */
+        if (op == 6 && Ra == 15) return 0;
+        r = (uint32_t)((((uint64_t)a << 32) + (uint64_t)(op == 5 ? product : -product) +
+                        (y ? 0x80000000u : 0)) >> 32);
+        break;
+    default:                                                            /* USADA8, USAD8 */
+        if (y) return 0;
+        r = a;
+        for (int i = 0; i < 32; i += 8)
+            r += (uint32_t)abs((int)((n >> i) & 0xFF) - (int)((m >> i) & 0xFF));
+        break;
+    }
+    cpu.r[Rd] = r;
+    return 1;
+}
+
+/* FB8x-FBFx: 64-bit results in RdHi:RdLo, and the divisions. */
+static int t32_multiply_long(uint16_t upper, uint16_t lower) {
+    int op = (upper & 0x70) | ((lower >> 4) & 0xF), lo = (lower >> 12) & 0xF, hi = (lower >> 8) & 0xF;
+    int x = (lower >> 5) & 1, y = (lower >> 4) & 1;
+    uint32_t n = cpu.r[upper & 0xF], m = cpu.r[lower & 0xF];
+    if (hi == 15) return 0;
+    if (op == 0x1F || op == 0x3F) {                  /* SDIV, UDIV: by zero 0 */
+        if (lo != 15) return 0;
+        if (m == 0) cpu.r[hi] = 0;
+        else if (op == 0x3F) cpu.r[hi] = n / m;
+        /* INT32_MIN / -1 is INT32_MIN; the host division would trap. */
+        else cpu.r[hi] = m == 0xFFFFFFFFu ? 0u - n : (uint32_t)((int32_t)n / (int32_t)m);
+        return 1;
+    }
+    if (lo == 15) return 0;
+    uint64_t acc = ((uint64_t)cpu.r[hi] << 32) | cpu.r[lo], umul = (uint64_t)n * m;
+    int64_t smul = (int64_t)(int32_t)n * (int32_t)m;
+    int64_t low = (int64_t)half_of(n, 0) * half_of(m, y), high = (int64_t)half_of(n, 1) * half_of(m, !y);
+    switch (op) {
+    case 0x00: acc = (uint64_t)smul; break;                             /* SMULL */
+    case 0x20: acc = umul; break;                                       /* UMULL */
+    case 0x40: acc += (uint64_t)smul; break;                            /* SMLAL */
+    case 0x48: case 0x49: case 0x4A: case 0x4B:                         /* SMLALxy */
+        acc += (uint64_t)((int64_t)half_of(n, x) * half_of(m, y));
+        break;
+    case 0x4C: case 0x4D: acc += (uint64_t)(low + high); break;         /* SMLALD */
+    case 0x5C: case 0x5D: acc += (uint64_t)(low - high); break;         /* SMLSLD */
+    case 0x60: acc += umul; break;                                      /* UMLAL */
+    case 0x66: acc = umul + cpu.r[hi] + cpu.r[lo]; break;               /* UMAAL */
+    default: return 0;
+    }
+    cpu.r[lo] = (uint32_t)acc;
+    cpu.r[hi] = (uint32_t)(acc >> 32);
+    return 1;
+}
+
+/* ========================================================================
+ * Miscellaneous 32-bit: PKH, saturation, bit fields, MSR, MRS, barriers, hints
+ * ======================================================================== */
+
+/* Saturation to `bits` bits with the Q flag (SSAT, USAT and the 16 forms). */
+static uint32_t sat_q(int32_t v, int is_unsigned, int bits) {
+    int64_t high = ((int64_t)1 << (is_unsigned ? bits : bits - 1)) - 1, low = is_unsigned ? 0 : -high - 1;
+    int64_t r = v < low ? low : v > high ? high : v;
+    if (r != v) cpu.xpsr |= FLAG_Q;
+    return (uint32_t)r;
+}
+
 static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
-    /* DSP saturating/halving parallel add/sub (ARMv7-M DSP extension,
-     * M33 scalar subset): upper = 1111 1010 op Rn, lower = 1111 Rd xx Rm.
-     * Verified against clang -mcpu=cortex-m33:
-     *   QADD16 FA91/F012 QADD8 FA81/F012 QSUB16 FAD1/F012 QSUB8 FAC1/F012
-     *   QASX FAA1/F012 QSAX FAE1/F012 UQADD16 FA91/F052
-     *   SHADD16 FA91/F022 SHADD8 FA81/F022 SHSUB16 FAD1/F022 SHSUB8 FAC1/F022
-     * Q variants saturate + set Q flag (xPSR bit 27); SH/UH halve.
-     * low3 = lower[7:5]: 010=16-bit, 001=8-bit, 100=ASX/SAX class. */
-    if ((upper & 0xFF80) == 0xFA80 && (lower & 0xF0F0) == 0xF010) {
-        int opA = (upper >> 4) & 0xF;  /* 8/9=ADD class, C/D=SUB class, A=ASX, E=SAX */
-        int opB = (upper >> 8) & 0xF;  /* 1/8/C=8-bit, 9/D/A/E=16-bit class */
-        int Rn = upper & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        int low3 = (lower >> 5) & 7;
-        uint32_t a = cpu.r[Rn], b = cpu.r[Rm];
-        uint32_t res = 0;
-        int q = 0;
-        int is_u = (opA == 0x9 && opB == 0x9); /* UQADD16 (FA91/F052) */
-        int is_h = (low3 == 0x1);             /* halving (SHxxx low3=001) */
-        int is_q = !is_h;                     /* Q flag only for saturating */
-        int is_sub = (opA == 0xC || opA == 0xD || opA == 0xE);
-        int is_ex = (opA == 0xA || opA == 0xE);
-        int lanes, bits;
-        if (is_ex || low3 == 0x0 || low3 == 0x2 || opB == 0x9 || opB == 0xD) {
-            lanes = 2; bits = 16; /* 16-bit ops + QASX/QSAX */
-        } else {
-            lanes = 4; bits = 8;  /* 8-bit ops */
-        }
-        if (is_ex) {
-            int16_t a0 = (int16_t)(a & 0xFFFF), a1 = (int16_t)(a >> 16);
-            int16_t b0 = (int16_t)(b & 0xFFFF), b1 = (int16_t)(b >> 16);
-            int32_t s0, s1;
-            if (opA == 0xA) { s0 = (int32_t)a0 - b1; s1 = (int32_t)a1 + b0; }
-            else { s0 = (int32_t)a0 + b1; s1 = (int32_t)a1 - b0; }
-            if (s0 < -32768) { s0 = -32768; q = 1; } else if (s0 > 32767) { s0 = 32767; q = 1; }
-            if (s1 < -32768) { s1 = -32768; q = 1; } else if (s1 > 32767) { s1 = 32767; q = 1; }
-            res = ((uint32_t)(s0 & 0xFFFF)) | (((uint32_t)(s1 & 0xFFFF)) << 16);
-        } else for (int l = 0; l < lanes; l++) {
-            if (is_u) {
-                uint32_t av = (a >> (l*16)) & 0xFFFF, bv = (b >> (l*16)) & 0xFFFF;
-                uint32_t s = is_sub ? av - bv : av + bv;
-                if (!is_sub && s > 0xFFFF) { s = 0xFFFF; q = 1; }
-                if (is_sub && av < bv) { s = 0; q = 1; }
-                res |= (s & 0xFFFF) << (l*16);
-            } else {
-                int32_t av = (bits == 16) ? (int32_t)(int16_t)(a >> (l*16))
-                                          : (int32_t)(int8_t)(a >> (l*8));
-                int32_t bv = (bits == 16) ? (int32_t)(int16_t)(b >> (l*16))
-                                          : (int32_t)(int8_t)(b >> (l*8));
-                int32_t s = is_sub ? av - bv : av + bv;
-                if (is_h) { s >>= 1; }
-                else {
-                    int32_t lo = (bits == 16) ? -32768 : -128;
-                    int32_t hi = (bits == 16) ? 32767 : 127;
-                    if (s < lo) { s = lo; q = 1; } else if (s > hi) { s = hi; q = 1; }
-                }
-                res |= ((uint32_t)(s & ((bits == 16) ? 0xFFFF : 0xFF))) << (l*bits);
-            }
-        }
-        if (Rd != 15) cpu.r[Rd] = res;
-        if (q && is_q) cpu.xpsr |= (1u << 27); /* Q sticky flag */
-        (void)is_h;
-        return 1;
-    }
-    /* Dual 16-bit MLA, ADD side (SMLAD/X + SMUAD/X, ARMv7-M DSP):
-     * upper = 1111 1011 0010 Rn (FB2x), lower = Ra Rd 000X Rm
-     * (X swaps the Rm halves; Ra==15 means no accumulate = SMUAD/X).
-     * Q on signed overflow. Every shape verified against capstone +
-     * unicorn: smlad FB21 3002, smladx FB21 3012, smuad FB21 F000,
-     * smuadx FB21 F010. (The old code lacked the X forms, which fell
-     * into ldst_single like SMULBB did.) */
-    if ((upper & 0xFFF0) == 0xFB20) {
-        uint32_t op2 = lower & 0x00F0u;
-        if (op2 == 0x0000 || op2 == 0x0010) {
-            int Rn = upper & 0xF;
-            int Ra = (lower >> 12) & 0xF;
-            int Rd = (lower >> 8) & 0xF;
-            int Rm = lower & 0xF;
-            if (Rd == 15) return 0;
-            int X = (lower >> 4) & 1;
-            int32_t a = (int32_t)cpu.r[Rn], b = (int32_t)cpu.r[Rm];
-            int16_t a0 = (int16_t)(a & 0xFFFF), a1 = (int16_t)((a >> 16) & 0xFFFF);
-            int16_t b0 = (int16_t)(b & 0xFFFF), b1 = (int16_t)((b >> 16) & 0xFFFF);
-            int32_t p1 = X ? (int32_t)a0 * b1 : (int32_t)a0 * b0;
-            int32_t p2 = X ? (int32_t)a1 * b0 : (int32_t)a1 * b1;
-            int64_t sum = (Ra == 15 ? 0 : (int64_t)(int32_t)cpu.r[Ra]) +
-                          (int64_t)p1 + p2;
-            if (sum != (int64_t)(int32_t)sum) cpu.xpsr |= (1u << 27);
-            cpu.r[Rd] = (uint32_t)(int32_t)sum;
-            return 1;
-        }
-    }
-    /* Dual 16-bit MLA, SUBTRACT side (SMLSD/X + SMUSD/X): upper =
-     * 1111 1011 0100 Rn (FB4x), lower = Ra Rd 000X Rm (Ra==15 means
-     * no accumulate = SMUSD/X). Verified: smlsd FB41 3002, smlsdx
-     * FB41 3012, smusd FB41 F000 (capstone; the old 010X guess for
-     * SMUSD was wrong and is NOT matched). Q on overflow. */
-    if ((upper & 0xFFF0) == 0xFB40) {
-        uint32_t op2 = lower & 0x00F0u;
-        if (op2 == 0x0000 || op2 == 0x0010) {
-            int Rn = upper & 0xF;
-            int Ra = (lower >> 12) & 0xF;
-            int Rd = (lower >> 8) & 0xF;
-            int Rm = lower & 0xF;
-            if (Rd == 15) return 0;
-            int X = (lower >> 4) & 1;
-            int32_t a = (int32_t)cpu.r[Rn], b = (int32_t)cpu.r[Rm];
-            int16_t a0 = (int16_t)(a & 0xFFFF), a1 = (int16_t)((a >> 16) & 0xFFFF);
-            int16_t b0 = (int16_t)(b & 0xFFFF), b1 = (int16_t)((b >> 16) & 0xFFFF);
-            int32_t p1 = X ? (int32_t)a0 * b1 : (int32_t)a0 * b0;
-            int32_t p2 = X ? (int32_t)a1 * b0 : (int32_t)a1 * b1;
-            int64_t sum = (Ra == 15 ? 0 : (int64_t)(int32_t)cpu.r[Ra]) +
-                          (int64_t)p1 - p2;
-            if (sum != (int64_t)(int32_t)sum) cpu.xpsr |= (1u << 27);
-            cpu.r[Rd] = (uint32_t)(int32_t)sum;
-            return 1;
-        }
-    }
-    /* SMULWB/T + SMLAWB/T (signed 32x16 -> top 32): upper =
-     * 1111 1011 0011 Rn (FB3x), lower = Ra Rd 000M Rm (M: Rm half;
-     * Ra==15 means no accumulate = SMULW). Verified: smulwb FB31
-     * F203, smulwt FB31 F213, smlawb FB31 4203, smlawt FB31 4213.
-     * Q on SMLAW overflow. */
-    if ((upper & 0xFFF0) == 0xFB30) {
-        uint32_t op2 = lower & 0x00F0u;
-        if (op2 == 0x0000 || op2 == 0x0010) {
-            int Rn = upper & 0xF;
-            int Ra = (lower >> 12) & 0xF;
-            int Rd = (lower >> 8) & 0xF;
-            int Rm = lower & 0xF;
-            if (Rd == 15) return 0;
-            int M = (lower >> 4) & 1;
-            int32_t b = (int32_t)cpu.r[Rm];
-            int32_t half = M ? (int32_t)(b >> 16)
-                             : (int32_t)(int16_t)(b & 0xFFFF);
-            int64_t prod = (int64_t)(int32_t)cpu.r[Rn] * half;
-            int32_t w = (int32_t)(prod >> 16);
-            if (Ra == 15) {
-                cpu.r[Rd] = (uint32_t)w;
-            } else {
-                int64_t sum = (int64_t)(int32_t)cpu.r[Ra] + w;
-                if (sum != (int64_t)(int32_t)sum) cpu.xpsr |= (1u << 27);
-                cpu.r[Rd] = (uint32_t)(int32_t)sum;
-            }
-            return 1;
-        }
-    }
-    /* SMMUL/R + SMMLA/R (signed 64-bit top, optional accumulate):
-     * upper = 1111 1011 0101 Rn (FB5x), lower = Ra Rd 000R Rm
-     * (R rounds; Ra==15 means no accumulate = SMMUL). Verified:
-     * smmul FB51 F200, smmulr FB51 F210, smmla FB51 4200,
-     * smmlar FB51 4210. No flags. */
-    if ((upper & 0xFFF0) == 0xFB50) {
-        uint32_t op2 = lower & 0x00F0u;
-        if (op2 == 0x0000 || op2 == 0x0010) {
-            int Rn = upper & 0xF;
-            int Ra = (lower >> 12) & 0xF;
-            int Rd = (lower >> 8) & 0xF;
-            int Rm = lower & 0xF;
-            if (Rd == 15) return 0;
-            int R = (lower >> 4) & 1;
-            int64_t prod = (int64_t)(int32_t)cpu.r[Rn] *
-                           (int64_t)(int32_t)cpu.r[Rm];
-            uint64_t rnd = R ? 0x80000000ULL : 0ULL;
-            uint64_t acc = (Ra == 15) ? 0ULL : ((uint64_t)cpu.r[Ra] << 32);
-            cpu.r[Rd] = (uint32_t)((prod + (int64_t)(acc + rnd)) >> 32);
-            return 1;
-        }
-    }
-    /* SMMLS/R (signed 64-bit top, subtract): upper = 1111 1011 0110
-     * Rn (FB6x), lower = Ra Rd 000R Rm (R rounds; Ra==15 is
-     * UNPREDICTABLE: decline). Verified: smmls FB61 4200, smmlsr
-     * FB61 4210. No flags. */
-    if ((upper & 0xFFF0) == 0xFB60) {
-        uint32_t op2 = lower & 0x00F0u;
-        if (op2 == 0x0000 || op2 == 0x0010) {
-            int Rn = upper & 0xF;
-            int Ra = (lower >> 12) & 0xF;
-            int Rd = (lower >> 8) & 0xF;
-            int Rm = lower & 0xF;
-            if (Rd == 15 || Ra == 15) return 0;
-            int R = (lower >> 4) & 1;
-            int64_t prod = (int64_t)(int32_t)cpu.r[Rn] *
-                           (int64_t)(int32_t)cpu.r[Rm];
-            uint64_t rnd = R ? 0x80000000ULL : 0ULL;
-            uint64_t acc = (uint64_t)cpu.r[Ra] << 32;
-            cpu.r[Rd] = (uint32_t)(((int64_t)(acc - (uint64_t)prod) +
-                                    (int64_t)rnd) >> 32);
-            return 1;
-        }
-    }
-    /* USAD8 + USADA8 (sum of absolute byte differences): upper =
-     * 1111 1011 0111 Rn (FB7x), lower = Ra Rd 0000 Rm (Ra==15 means
-     * no accumulate = USAD8; there is no X form). Verified: usad8
-     * FB71 F000, usada8 FB71 4606. No flags. */
-    if ((upper & 0xFFF0) == 0xFB70 && (lower & 0x00F0) == 0x0000) {
-        int Rn = upper & 0xF;
-        int Ra = (lower >> 12) & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
+    /* PKHBT / PKHTB: one half of Rn, the other of the shifted Rm (LSL, or
+     * ASR where 0 means 32). */
+    if ((upper & 0xFFF0) == 0xEAC0 && (lower & 0x8010) == 0) {
+        int Rd = (lower >> 8) & 0xF, amount = ((lower >> 10) & 0x1C) | ((lower >> 6) & 3);
+        uint32_t n = cpu.r[upper & 0xF], m = cpu.r[lower & 0xF];
         if (Rd == 15) return 0;
-        uint32_t a = cpu.r[Rn], b = cpu.r[Rm];
-        uint32_t s = 0;
-        for (int l = 0; l < 4; l++) {
-            int av = (a >> (l * 8)) & 0xFF, bv = (b >> (l * 8)) & 0xFF;
-            s += (uint32_t)(av >= bv ? av - bv : bv - av);
-        }
-        cpu.r[Rd] = (Ra == 15) ? s : cpu.r[Ra] + s;
+        cpu.r[Rd] = lower & 0x20
+            ? (n & 0xFFFF0000u) | ((uint32_t)((int32_t)m >> (amount ? amount : 31)) & 0xFFFFu)
+            : (n & 0xFFFFu) | ((m << amount) & 0xFFFF0000u);
         return 1;
     }
-    /* SMULBB/BT/TB/TT (signed 16x16 -> 32, ARMv7-M DSP): upper =
-     * 1111 1011 0001 Rn (FB1x), lower = 1111 Rd 00NM Rm (N: Rn half,
-     * M: Rm half; 0=bottom, 1=top). Verified: smulbb FB11 F000 (gcc),
-     * fault bytes FB16 F603. Previously fell through to ldst_single,
-     * which misread it as LDRB Rt=15: PC = a data byte (the M33 I2C
-     * HardFault: 0x3E380000 via ROM detour + stale-LR landing).
-     * Rd==15 is UNPREDICTABLE: decline (loud HardFault), never a
-     * wild PC write. */
-    if ((upper & 0xFFF0) == 0xFB10 && (lower & 0xF0C0) == 0xF000) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
+    /* SSAT16 (F32x, field + 1 bits), USAT16 (F3Ax). */
+    if (((upper & 0xFFF0) == 0xF320 || (upper & 0xFFF0) == 0xF3A0) && (lower & 0xF0F0) == 0) {
+        int is_unsigned = (upper >> 7) & 1, Rd = (lower >> 8) & 0xF, bits = (lower & 0xF) + !is_unsigned;
+        uint32_t n = cpu.r[upper & 0xF];
         if (Rd == 15) return 0;
-        int N = (lower >> 5) & 1, M = (lower >> 4) & 1;
-        int32_t hn = N ? (int32_t)(int16_t)(cpu.r[Rn] >> 16)
-                       : (int32_t)(int16_t)(cpu.r[Rn] & 0xFFFFu);
-        int32_t hm = M ? (int32_t)(int16_t)(cpu.r[Rm] >> 16)
-                       : (int32_t)(int16_t)(cpu.r[Rm] & 0xFFFFu);
-        cpu.r[Rd] = (uint32_t)(hn * hm);
-        return 1;
-    }
-    /* SMLABB/BT/TB/TT (SMUL + accumulate): upper = FB1x, lower =
-     * Ra Rd 00NM Rm (Ra != 15; Ra==15 is the SMUL shape above).
-     * Verified: smlabb FB11 2000, smlatt FB11 2030 + FB10 3431 (gcc).
-     * Q flag on signed accumulate overflow (ARM rule). */
-    if ((upper & 0xFFF0) == 0xFB10 && (lower & 0x00C0) == 0x0000 &&
-        ((lower >> 12) & 0xF) != 15) {
-        int Ra = (lower >> 12) & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
-        if (Rd == 15 || Ra == 15) return 0;
-        int N = (lower >> 5) & 1, M = (lower >> 4) & 1;
-        int32_t hn = N ? (int32_t)(int16_t)(cpu.r[Rn] >> 16)
-                       : (int32_t)(int16_t)(cpu.r[Rn] & 0xFFFFu);
-        int32_t hm = M ? (int32_t)(int16_t)(cpu.r[Rm] >> 16)
-                       : (int32_t)(int16_t)(cpu.r[Rm] & 0xFFFFu);
-        int64_t sum = (int64_t)(int32_t)cpu.r[Ra] + (int64_t)hn * hm;
-        if (sum != (int64_t)(int32_t)sum) cpu.xpsr |= (1u << 27);
-        cpu.r[Rd] = (uint32_t)(int32_t)sum;
-        return 1;
-    }
-    /* SMLALD/SMLSLD (dual MLA long, ARMv7-M DSP): upper = 1111 1011 110M Rn
-     * (M: 0=ALD FBCx, 1=SLD FBDx), lower = RdLo RdHi 1100 Rm.
-     * Verified: smlald FBC2 01C3, smlsld FBD2 01C3. */
-    if (((upper & 0xFFF0) == 0xFBC0 || (upper & 0xFFF0) == 0xFBD0) &&
-        (lower & 0x00F0) == 0x00C0) {        int sub = (upper >> 4) & 1; /* 0=ALD, 1=SLD */
-        int Rn = upper & 0xF;
-        int RdLo = (lower >> 12) & 0xF;
-        int RdHi = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        uint32_t av = cpu.r[Rn], bv = cpu.r[Rm];
-        int16_t a0 = (int16_t)(av & 0xFFFF), a1 = (int16_t)(av >> 16);
-        int16_t b0 = (int16_t)(bv & 0xFFFF), b1 = (int16_t)(bv >> 16);
-        int64_t p = (int64_t)a0 * b0 + (int64_t)a1 * b1;
-        int64_t acc = (int64_t)(((uint64_t)cpu.r[RdHi] << 32) | cpu.r[RdLo]);
-        int64_t r = sub ? acc - p : acc + p;
-        cpu.r[RdLo] = (uint32_t)r;
-        cpu.r[RdHi] = (uint32_t)((uint64_t)r >> 32);
-        return 1;
-    }
-    /* SEL (byte-wise select on GE[3:0] flags, ARMv7-M DSP):
-     * upper = 1111 1010 1010 Rn (FAAx), lower = 1111 Rd 1000 Rm.
-     * Verified: sel FAA1 F082. Rd byte = Rn byte if GE[lane] else Rm. */
-    if ((upper & 0xFFF0) == 0xFAA0 && (lower & 0xF0F0) == 0xF080) {
-        int Rn = upper & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        uint32_t ge = (cpu.xpsr >> 16) & 0xF;
-        uint32_t res = 0;
-        for (int l = 0; l < 4; l++) {
-            uint32_t byte = (ge & (1u << l)) ? (cpu.r[Rn] >> (l*8))
-                                             : (cpu.r[Rm] >> (l*8));
-            res |= (byte & 0xFF) << (l*8);
-        }
-        if (Rd != 15) cpu.r[Rd] = res;
-        return 1;
-    }
-    /* PKHBT/PKHTB (pack halfwords, ARMv7-M DSP): upper = 1110 1010 1100 Rn
-     * (EACx), lower = 00 imm3 Rd imm2 T Rm (T: 0=BT LSL, 1=TB ASR).
-     * Verified: pkhbt EAC1 0082 (lsl #2), pkhtb EAC1 00A2 (asr #2).
-     * Rd = Rn.half[low/high] | Rm.half shifted. */
-    if ((upper & 0xFFF0) == 0xEAC0 && (lower & 0xF000) == 0x0000) {
-        int Rn = upper & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int tb = (lower >> 5) & 1;
-        int Rm = lower & 0xF;
-        int amount = ((lower >> 12) & 7) << 2 | ((lower >> 6) & 3);
-        uint32_t v = cpu.r[Rm], res;
-        if (!tb) { /* PKHBT: Rn[15:0] | v<<amount[31:16] */
-            res = (cpu.r[Rn] & 0xFFFF) | ((amount >= 32) ? 0 : ((v << amount) & 0xFFFF0000u));
-        } else { /* PKHTB: v>>amount[15:0] (ASR) | Rn[31:16] */
-            int32_t s = (amount == 0) ? ((v & 0x80000000u) ? -1 : 0)
-                                      : (amount >= 32) ? ((v & 0x80000000u) ? -1 : 0)
-                                                       : (int32_t)v >> amount;
-            res = ((uint32_t)(s & 0xFFFF)) | (cpu.r[Rn] & 0xFFFF0000u);
-        }
-        if (Rd != 15) cpu.r[Rd] = res;
-        return 1;
-    }
-    /* SSAT16/USAT16 (parallel halfword saturate, ARMv7-M DSP):
-     * upper = 1111 0011 0010 Rn (SSAT16: F321) / 1010 Rn (USAT16: F3A1),
-     * lower = 0000 Rd 00 sat Rm (sat = width-1, 0-15).
-     * Verified: ssat16 F321 0007 (#8), usat16 F3A1 0008 (#8). */
-    if (((upper & 0xFFF0) == 0xF320 || (upper & 0xFFF0) == 0xF3A0) &&
-        (lower & 0xF0C0) == 0x0000) {
-        int is_u = ((upper >> 4) & 1) != 0;
-        int Rn = upper & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int sat = lower & 0xF; /* width-1 */
-        int w = sat + 1;
-        uint32_t a = cpu.r[Rn];
-        uint32_t res = 0;
-        int q = 0;
-        for (int l = 0; l < 2; l++) {
-            int32_t v = (int32_t)(int16_t)(a >> (l*16));
-            int32_t r;
-            if (is_u) {
-                uint32_t hi = (w >= 16) ? 0xFFFFu : ((1u << w) - 1);
-                if (v < 0) { r = 0; q = 1; }
-                else if ((uint32_t)v > hi) { r = (int32_t)hi; q = 1; }
-                else r = v;
-            } else {
-                int32_t lo = (w >= 16) ? (int32_t)0xFFFF8000 : -(1 << (w - 1));
-                int32_t hi = (w >= 16) ? 32767 : ((1 << (w - 1)) - 1);
-                if (v < lo) { r = lo; q = 1; } else if (v > hi) { r = hi; q = 1; }
-                else r = v;
-            }
-            res |= ((uint32_t)(r & 0xFFFF)) << (l*16);
-        }
-        if (Rd != 15) cpu.r[Rd] = res;
-        if (q) cpu.xpsr |= (1u << 27);
+        cpu.r[Rd] = (sat_q(half_of(n, 0), is_unsigned, bits) & 0xFFFFu) |
+                    (sat_q(half_of(n, 1), is_unsigned, bits) << 16);
         return 1;
     }
     /* MSR T1: upper=0xF380|Rn, lower=0x88xx */
@@ -888,167 +753,6 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
         /* CLREX (F3BF 8F2F) drops this core's reservation. */
         if ((lower & 0xF0) == 0x20) arm_excl_clear(get_active_core());
         /* Memory barriers are NOPs in emulator */
-        return 1;
-    }
-    /* SDIV T1: upper = 1111 1011 1001 Rn, lower = 1111 Rd 1111 Rm */
-    if ((upper & 0xFFF0) == 0xFB90 && (lower & 0xF0F0) == 0xF0F0) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
-        int32_t divisor = (int32_t)cpu.r[Rm];
-        if (divisor == 0) cpu.r[Rd] = 0;
-        /* INT32_MIN / -1 overflows to INT32_MIN; the host division would trap. */
-        else if (divisor == -1) cpu.r[Rd] = 0u - cpu.r[Rn];
-        else cpu.r[Rd] = (uint32_t)((int32_t)cpu.r[Rn] / divisor);
-        return 1;
-    }
-    /* UDIV T1: upper = 1111 1011 1011 Rn, lower = 1111 Rd 1111 Rm */
-    if ((upper & 0xFFF0) == 0xFBB0 && (lower & 0xF0F0) == 0xF0F0) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
-        uint32_t divisor = cpu.r[Rm];
-        cpu.r[Rd] = (divisor == 0) ? 0 : (cpu.r[Rn] / divisor);
-        return 1;
-    }
-    /* MUL T2: upper = 1111 1011 0000 Rn, lower = 1111 Rd 0000 Rm */
-    if ((upper & 0xFFF0) == 0xFB00 && (lower & 0xF0F0) == 0xF000) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
-        cpu.r[Rd] = cpu.r[Rn] * cpu.r[Rm];
-        return 1;
-    }
-    /* MLA T1: upper = 1111 1011 0000 Rn, lower = Ra Rd 0000 Rm (Ra != 1111) */
-    if ((upper & 0xFFF0) == 0xFB00 && (lower & 0x00F0) == 0x0000) {
-        int Rd = (lower >> 8) & 0xF;
-        int Ra = (lower >> 12) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
-        if (Ra != 15) { cpu.r[Rd] = cpu.r[Rn] * cpu.r[Rm] + cpu.r[Ra]; return 1; }
-    }
-    /* MLS T1: upper = 1111 1011 0000 Rn, lower = Ra Rd 0001 Rm */
-    if ((upper & 0xFFF0) == 0xFB00 && (lower & 0x00F0) == 0x0010) {
-        int Rd = (lower >> 8) & 0xF;
-        int Ra = (lower >> 12) & 0xF;
-        int Rn = upper & 0xF;
-        int Rm = lower & 0xF;
-        cpu.r[Rd] = cpu.r[Ra] - cpu.r[Rn] * cpu.r[Rm];
-        return 1;
-    }
-    /* SMULL T1: upper = 1111 1011 1000 Rn, lower = RdLo RdHi 0000 Rm */
-    if ((upper & 0xFFF0) == 0xFB80 && (lower & 0x00F0) == 0x0000) {
-        int RdLo = (lower >> 12) & 0xF;
-        int RdHi = (lower >> 8) & 0xF;
-        int Rn   = upper & 0xF;
-        int Rm   = lower & 0xF;
-        int64_t result = (int64_t)(int32_t)cpu.r[Rn] * (int64_t)(int32_t)cpu.r[Rm];
-        cpu.r[RdLo] = (uint32_t)result;
-        cpu.r[RdHi] = (uint32_t)(result >> 32);
-        return 1;
-    }
-    /* UMULL T1: upper = 1111 1011 1010 Rn, lower = RdLo RdHi 0000 Rm */
-    if ((upper & 0xFFF0) == 0xFBA0 && (lower & 0x00F0) == 0x0000) {
-        int RdLo = (lower >> 12) & 0xF;
-        int RdHi = (lower >> 8) & 0xF;
-        int Rn   = upper & 0xF;
-        int Rm   = lower & 0xF;
-        uint64_t result = (uint64_t)cpu.r[Rn] * (uint64_t)cpu.r[Rm];
-        cpu.r[RdLo] = (uint32_t)result;
-        cpu.r[RdHi] = (uint32_t)(result >> 32);
-        return 1;
-    }
-    /* UMLAL T1: upper = 1111 1011 1110 Rn, lower = RdLo RdHi 0000 Rm */
-    if ((upper & 0xFFF0) == 0xFBE0 && (lower & 0x00F0) == 0x0000) {
-        int RdLo = (lower >> 12) & 0xF;
-        int RdHi = (lower >> 8) & 0xF;
-        int Rn   = upper & 0xF;
-        int Rm   = lower & 0xF;
-        uint64_t acc    = ((uint64_t)cpu.r[RdHi] << 32) | cpu.r[RdLo];
-        uint64_t result = acc + (uint64_t)cpu.r[Rn] * (uint64_t)cpu.r[Rm];
-        cpu.r[RdLo] = (uint32_t)result;
-        cpu.r[RdHi] = (uint32_t)(result >> 32);
-        return 1;
-    }
-    /* SMLAL T1: upper = 1111 1011 1100 Rn, lower = RdLo RdHi 0000 Rm */
-    if ((upper & 0xFFF0) == 0xFBC0 && (lower & 0x00F0) == 0x0000) {
-        int RdLo = (lower >> 12) & 0xF;
-        int RdHi = (lower >> 8) & 0xF;
-        int Rn   = upper & 0xF;
-        int Rm   = lower & 0xF;
-        int64_t  acc    = (int64_t)(((uint64_t)cpu.r[RdHi] << 32) | cpu.r[RdLo]);
-        int64_t  result = acc + (int64_t)(int32_t)cpu.r[Rn] * (int64_t)(int32_t)cpu.r[Rm];
-        cpu.r[RdLo] = (uint32_t)result;
-        cpu.r[RdHi] = (uint32_t)((uint64_t)result >> 32);
-        return 1;
-    }
-    /* SMMULR/SMMLAR/SMMUL/SMMLA T1: upper = 1111 1011 0101 Rn,
-     * lower = Ra Rd op2 Rm (op2: 0001 round, 0000 truncate; Ra=15 means
-     * no accumulate). Pico_double ddiv/dsqrt iteration needs these;
-     * previously fell into LDR.W-T2 and silently loaded garbage.
-     * Encodings verified against arm-none-eabi-as -mcpu=cortex-m33. */
-    if ((upper & 0xFFF0) == 0xFB50 && ((lower & 0x00F0) == 0x0010 ||
-                                       (lower & 0x00F0) == 0x0000)) {
-        int Rn = upper & 0xF;
-        int Ra = (lower >> 12) & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        int round = ((lower >> 4) & 1) != 0; /* op2 bit0: 1 round, 0 trunc */
-        int64_t prod = (int64_t)(int32_t)cpu.r[Rn] * (int64_t)(int32_t)cpu.r[Rm];
-        uint32_t hi = (uint32_t)(prod >> 32);
-        if (Rd != 15) {
-            if (round) {
-                uint32_t rounded = (uint32_t)(((uint64_t)prod + 0x80000000ULL) >> 32);
-                cpu.r[Rd] = (Ra == 15) ? rounded : rounded + cpu.r[Ra];
-            } else {
-                cpu.r[Rd] = (Ra == 15) ? hi : hi + cpu.r[Ra];
-            }
-        }
-        return 1;
-    }
-    /* SMUAD/SMUSD T1: upper = 1111 1011 0110 Rn, lower = 1111 Rd 000M Rm. */
-    if ((upper & 0xFFF0) == 0xFB60 && (lower & 0xF0E0) == 0xF000) {
-        int op = (lower >> 4) & 1; /* 0=UAD, 1=USD */
-        int Rn = upper & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        int32_t a = (int32_t)cpu.r[Rn], b = (int32_t)cpu.r[Rm];
-        int32_t p1 = (int16_t)(a & 0xFFFF) * (int16_t)(b & 0xFFFF);
-        int32_t p2 = (int16_t)((a >> 16) & 0xFFFF) * (int16_t)((b >> 16) & 0xFFFF);
-        if (Rd != 15) cpu.r[Rd] = (uint32_t)(op ? (p1 - p2) : (p1 + p2));
-        return 1;
-    }
-    /* SMMLSR T1: upper = 1111 1011 0110 Rn, lower = Ra Rd 0001 Rm
-     * (Ra==15 would be SMUSD, handled above). */
-    if ((upper & 0xFFF0) == 0xFB60 && (lower & 0x00F0) == 0x0010 &&
-        ((lower >> 12) & 0xF) != 15) {
-        int Rn = upper & 0xF;
-        int Ra = (lower >> 12) & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        int64_t prod = (int64_t)(int32_t)cpu.r[Rn] * (int64_t)(int32_t)cpu.r[Rm];
-        uint32_t hi = (uint32_t)(prod >> 32);
-        if (Rd != 15) cpu.r[Rd] = hi - cpu.r[Ra];
-        return 1;
-    }
-    /* CLZ T1: upper = 1111 1010 1011 Rm, lower = 1111 Rd 1000 Rm.
-     * The mask must exclude the variable Rd field (0xF0F0, not 0xF0FF),
-     * or any nonzero Rd (e.g. clz r3, r2 in littleos_pico2 division)
-     * falls through to a bogus load/store decode. */
-    if ((upper & 0xFFF0) == 0xFAB0 && (lower & 0xF0F0) == 0xF080) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        cpu.r[Rd] = cpu.r[Rm] ? __builtin_clz(cpu.r[Rm]) : 32;
-        return 1;
-    }
-    /* RBIT T1: upper = 1111 1010 1001 Rm, lower = 1111 Rd 1010 Rm
-     * (mask excludes variable Rd, see CLZ above). */
-    if ((upper & 0xFFF0) == 0xFA90 && (lower & 0xF0F0) == 0xF0A0) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        uint32_t v = cpu.r[Rm], r = 0;
-        for (int b = 0; b < 32; b++) { r = (r << 1) | (v & 1); v >>= 1; }
-        cpu.r[Rd] = r;
         return 1;
     }
     /* UBFX T1: upper = 1111 0011 1100 Rn, lower = 0 imm3 Rd imm2 widthm1 */
@@ -1073,42 +777,14 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
         cpu.r[Rd] = extracted;
         return 1;
     }
-    /* USAT/SSAT T1: upper = 1111 0011 U0 sh Rm (U=1 USAT F38x,
-     * U=0 SSAT F30x-F33x), lower = imm3 Rd imm2 sat[4:0].
-     * shift: sh=0 LSL amount, sh=1 ASR amount (0 means 32).
-     * sat field is 0-31 for USAT, 1-32 for SSAT. Encodings verified
-     * against arm-none-eabi-as -mcpu=cortex-m33. Was unhandled ->
-     * HardFault in pico_double double2fix64_z (Sage print of floats). */
-    if (((upper & 0xFFC0) == 0xF300 || (upper & 0xFFC0) == 0xF380) &&
-        (lower & 0x8000) == 0x0000) {
-        int is_usat = (upper >> 7) & 1;
-        int sh      = (upper >> 5) & 1;
-        int Rm      = upper & 0xF;
-        int Rd      = (lower >> 8) & 0xF;
-        int amount  = (((lower >> 12) & 7) << 2) | ((lower >> 6) & 3);
-        int sat     = lower & 0x1F;
-        uint32_t v  = cpu.r[Rm];
-        int32_t s;
-        if (sh) s = (amount == 0) ? ((v & 0x80000000u) ? -1 : 0)
-                                  : (int32_t)v >> amount;
-        else    s = (int32_t)(amount ? (v << amount) : v);
-        int satn = is_usat ? sat : sat + 1;
-        int32_t res;
-        int q = 0;
-        if (is_usat) {
-            uint32_t hi = (satn >= 32) ? 0xFFFFFFFFu : ((1u << satn) - 1);
-            if (s < 0) { res = 0; q = 1; }
-            else if ((uint32_t)s > hi) { res = (int32_t)hi; q = 1; }
-            else res = s;
-        } else {
-            int32_t lo = (satn >= 32) ? (int32_t)0x80000000 : -(int32_t)(1u << (satn - 1));
-            int32_t hi = (satn >= 32) ? (int32_t)0x7FFFFFFF : (int32_t)((1u << (satn - 1)) - 1);
-            if (s < lo) { res = lo; q = 1; }
-            else if (s > hi) { res = hi; q = 1; }
-            else res = s;
-        }
-        if (Rd != 15) cpu.r[Rd] = (uint32_t)res;
-        if (q) cpu.xpsr |= (1u << 27); /* Q sticky saturation flag */
+    /* SSAT (F300 | sh << 5, field + 1 bits), USAT (F380 | sh << 5) of Rn
+     * shifted: sh 0 LSL, 1 ASR. */
+    if ((upper & 0xFF50) == 0xF300 && (lower & 0x8020) == 0) {
+        int is_unsigned = (upper >> 7) & 1, Rd = (lower >> 8) & 0xF;
+        int amount = ((lower >> 10) & 0x1C) | ((lower >> 6) & 3), bits = (lower & 0x1F) + !is_unsigned;
+        uint32_t n = cpu.r[upper & 0xF];
+        if (Rd == 15) return 0;
+        cpu.r[Rd] = sat_q((upper & 0x20) ? (int32_t)n >> amount : (int32_t)(n << amount), is_unsigned, bits);
         return 1;
     }
     /* BFI T1 / BFC T1: upper = 1111 0011 0110 Rn, lower = 0 imm3 Rd imm2 0 msbit */
@@ -1122,103 +798,6 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
             uint32_t mask  = ((1u << width) - 1) << lsbit;
             uint32_t src   = (Rn == 15) ? 0 : cpu.r[Rn];
             cpu.r[Rd] = (cpu.r[Rd] & ~mask) | ((src << lsbit) & mask);
-        }
-        return 1;
-    }
-    /* SXTB T2: upper = 1111 1010 0100 1111, lower = 1111 Rd 10RR Rm */
-    if ((upper & 0xFFFF) == 0xFA4F && (lower & 0xF0C0) == 0xF080) {
-        int Rd  = (lower >> 8) & 0xF;
-        int Rm  = lower & 0xF;
-        int rot = ((lower >> 4) & 3) * 8;
-        uint32_t val = cpu.r[Rm];
-        if (rot) val = (val >> rot) | (val << (32 - rot));
-        cpu.r[Rd] = (uint32_t)(int32_t)(int8_t)(val & 0xFF);
-        return 1;
-    }
-    /* SXTH T2: upper = 1111 1010 0000 1111 */
-    if ((upper & 0xFFFF) == 0xFA0F && (lower & 0xF0C0) == 0xF080) {
-        int Rd  = (lower >> 8) & 0xF;
-        int Rm  = lower & 0xF;
-        int rot = ((lower >> 4) & 3) * 8;
-        uint32_t val = cpu.r[Rm];
-        if (rot) val = (val >> rot) | (val << (32 - rot));
-        cpu.r[Rd] = (uint32_t)(int32_t)(int16_t)(val & 0xFFFF);
-        return 1;
-    }
-    /* UXTB T2: upper = 1111 1010 0101 1111 */
-    if ((upper & 0xFFFF) == 0xFA5F && (lower & 0xF0C0) == 0xF080) {
-        int Rd  = (lower >> 8) & 0xF;
-        int Rm  = lower & 0xF;
-        int rot = ((lower >> 4) & 3) * 8;
-        uint32_t val = cpu.r[Rm];
-        if (rot) val = (val >> rot) | (val << (32 - rot));
-        cpu.r[Rd] = val & 0xFF;
-        return 1;
-    }
-    /* UXTH T2: upper = 1111 1010 0001 1111 */
-    if ((upper & 0xFFFF) == 0xFA1F && (lower & 0xF0C0) == 0xF080) {
-        int Rd  = (lower >> 8) & 0xF;
-        int Rm  = lower & 0xF;
-        int rot = ((lower >> 4) & 3) * 8;
-        uint32_t val = cpu.r[Rm];
-        if (rot) val = (val >> rot) | (val << (32 - rot));
-        cpu.r[Rd] = val & 0xFFFF;
-        return 1;
-    }
-    /* SXTAB/SXTAH/UXTAB/UXTAH T1 (extend + add): upper = 1111_1010_op_Rn
-     *   op: 0100=SXTAB 0000=SXTAH 0101=UXTAB 0001=UXTAH
-     * Rd = Rn + Zero/SignExtend(ROR(Rm, rot)). M33 compilers emit these
-     * (e.g. lwIP pbuf_header); without them the pattern falls into the
-     * T2 load/store path and can even alias Rt=15 (wild PC load).
-     * Placed after the exact Rn=15 plain SXT/UXT checks above. */
-    if (((upper & 0xFFF0) == 0xFA40 || (upper & 0xFFF0) == 0xFA00 ||
-         (upper & 0xFFF0) == 0xFA50 || (upper & 0xFFF0) == 0xFA10) &&
-        (lower & 0xF0C0) == 0xF080) {
-        int Rn  = upper & 0xF;
-        int Rd  = (lower >> 8) & 0xF;
-        int rot = ((lower >> 4) & 3) * 8;
-        int Rm  = lower & 0xF;
-        uint32_t val = cpu.r[Rm];
-        if (rot) val = (val >> rot) | (val << (32 - rot));
-        int op = (upper >> 4) & 0xF;
-        uint32_t ext;
-        if (op == 0x4)      ext = (uint32_t)(int32_t)(int8_t)(val & 0xFF);
-        else if (op == 0x0) ext = (uint32_t)(int32_t)(int16_t)(val & 0xFFFF);
-        else if (op == 0x5) ext = val & 0xFF;
-        else                ext = val & 0xFFFF;
-        if (Rd == 15) { cpu.r[15] = cpu.r[Rn] + ext; pc_updated = 1; }
-        else cpu.r[Rd] = cpu.r[Rn] + ext;
-        return 1;
-    }
-    /* REV T2: upper = 1111 1010 1001 Rm, lower = 1111 Rd 1000 Rm
-     * (mask excludes variable Rd, see CLZ above). */
-    if ((upper & 0xFFF0) == 0xFA90 && (lower & 0xF0F0) == 0xF080) {
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        uint32_t v = cpu.r[Rm];
-        cpu.r[Rd] = ((v&0xFF)<<24)|((v&0xFF00)<<8)|((v&0xFF0000)>>8)|((v>>24)&0xFF);
-        return 1;
-    }
-    /* LSL/LSR/ASR/ROR (register) T2: upper = 1111 1010 op(2) S Rn,
-     * lower = 1111 Rd 0000 Rm (e.g. FA02 F101 = lsl.w r1, r2, r1).
-     * SDK clock code uses lsl.w to build its SELECTED wait mask; falling
-     * through to ldst_single left Rd unchanged and hung the wait forever.
-     * Placed after the exact SXT/UXT checks above (0xFA0F/0xFA1F...). */
-    if ((upper & 0xFF80) == 0xFA00 && (lower & 0xF0F0) == 0xF000) {
-        int op = (upper >> 5) & 0x3;  /* 0=LSL 1=LSR 2=ASR 3=ROR */
-        int S  = (upper >> 4) & 0x1;
-        int Rn = upper & 0xF;
-        int Rd = (lower >> 8) & 0xF;
-        int Rm = lower & 0xF;
-        if (Rd != 15) {
-            int n = cpu.r[Rm] & 0xFF;
-            int carry = 0;
-            uint32_t res = t32_shift_c(cpu.r[Rn], op, n, &carry);
-            cpu.r[Rd] = res;
-            if (S) {
-                update_nz_flags(res);
-                if (carry) cpu.xpsr |= FLAG_C; else cpu.xpsr &= ~FLAG_C;
-            }
         }
         return 1;
     }
@@ -1241,6 +820,14 @@ static int t32_misc(uint32_t pc, uint16_t upper, uint16_t lower) {
 
     (void)pc;
     return 0;
+}
+
+/* A load into PC: a branch (the M profile stays in Thumb: bit 0 goes), or
+ * in a handler the return from the exception. */
+static void load_pc(uint32_t value) {
+    if (is_exc_return(value)) cpu_exception_return(value);
+    else cpu.r[15] = value & ~1u;
+    pc_updated = 1;
 }
 
 /* ========================================================================
@@ -1293,12 +880,8 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
         case 0xC: /* STR.W */
             mem_write32(base + imm12, cpu.r[Rt]); break;
         case 0xD: /* LDR.W */
-            /* Loads to PC interwork (bit0 selects Thumb state); the M
-             * profile stays in Thumb, so clear it (an unmasked odd PC
-             * misaligns the next fetch and sends execution wild). */
-            cpu.r[Rt] = (Rt == 15) ? (mem_read32(base + imm12) & ~1u)
-                                   : mem_read32(base + imm12);
-            if (Rt == 15) pc_updated = 1;
+            if (Rt == 15) load_pc(mem_read32(base + imm12));
+            else cpu.r[Rt] = mem_read32(base + imm12);
             break;
         default:
             goto unhandled_ldst;
@@ -1326,6 +909,14 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
 
         int bits74 = (upper >> 4) & 0xF;
         int is_signed = ((upper >> 8) & 0xF) == 9;
+        if (Rt == 15 && (bits74 & 7) == 5) {
+            /* LDR PC, [SP], #4: the base first, an exception return pops
+             * the frame above it. */
+            uint32_t target = mem_read32(addr);
+            if (W) cpu.r[Rn] = offset_addr;
+            load_pc(target);
+            return;
+        }
         switch (bits74) {
         case 0x8: case 0x0:
             if (L) cpu.r[Rt] = mem_read8(addr); else mem_write8(addr, cpu.r[Rt]&0xFF); break;
@@ -1340,11 +931,7 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
         case 0xC: case 0x4:
             if (L) cpu.r[Rt] = mem_read32(addr); else mem_write32(addr, cpu.r[Rt]); break;
         case 0xD: case 0x5:
-            if (L) { cpu.r[Rt] = (Rt == 15) ? (mem_read32(addr) & ~1u)
-                                            : mem_read32(addr);
-                     if (Rt==15) pc_updated=1; }
-            else   { mem_write32(addr, cpu.r[Rt]); }
-            break;
+            if (L) cpu.r[Rt] = mem_read32(addr); else mem_write32(addr, cpu.r[Rt]); break;
         default: goto unhandled_ldst;
         }
         if (W) cpu.r[Rn] = offset_addr;
@@ -1375,10 +962,9 @@ static void t32_ldst_single(uint32_t pc, uint16_t upper, uint16_t lower) {
         case 0xC: case 0x4:
             if (L) cpu.r[Rt] = mem_read32(addr); else mem_write32(addr, cpu.r[Rt]); break;
         case 0xD: case 0x5:
-            if (L) { cpu.r[Rt] = (Rt == 15) ? (mem_read32(addr) & ~1u)
-                                            : mem_read32(addr);
-                     if (Rt==15) pc_updated=1; }
-            else   { mem_write32(addr, cpu.r[Rt]); }
+            if (!L) mem_write32(addr, cpu.r[Rt]);
+            else if (Rt == 15) load_pc(mem_read32(addr));
+            else cpu.r[Rt] = mem_read32(addr);
             break;
         case 0x7: /* LDRSH.W T2 (signed halfword, register offset): upper[15:8]=0xF9, bits74=7 */
             /* 0xF97x Rn: LDRSH.W Rt, [Rn, Rm{, LSL #imm2}] */
@@ -1409,18 +995,21 @@ unhandled_ldst:
  *   Sn[4:1] = upper[3:0],   Sn[0] = lower[7]      (i.e. Sn = Vn:N)
  *   Sm[4:1] = lower[3:0],   Sm[0] = lower[5]      (i.e. Sm = Vm:M)
  *   Dd/Dm (64-bit moves only) = lower[15:12] / lower[3:0]
- * S[d] layout: D[d] = S[2d] (low) | S[2d+1]<<32. Only FPSCR NZCV modeled.
+ * S[d] layout: D[d] = S[2d] (low) | S[2d+1]<<32. FPSCR: the flags follow
+ * VCMP; the cumulative exception bits are not kept, and arithmetic rounds to nearest without
+ * flushing denormals whatever RMode, FZ and DN say.
  * 32-bit VFP insns honor IT predication via the generic cpu_step path.
  * VFP/MVE state is saved across dual-core context switches (bind/unbind
  * carries vfp_s/fpscr/vpr); concurrent FP on both cores stays correct.
  * ======================================================================== */
 static inline uint32_t vfp_s_get(int s) { return cpu.vfp_s[s & 31]; }
 static inline void vfp_s_set(int s, uint32_t v) { cpu.vfp_s[s & 31] = v; }
-static inline float vfp_f_get(int s) {
-    float f; uint32_t v = vfp_s_get(s); memcpy(&f, &v, 4); return f;
-}
-static inline void vfp_f_set(int s, float f) {
-    uint32_t v; memcpy(&v, &f, 4); vfp_s_set(s, v);
+/* The first FP instruction of a piece of code opens an FP context with the
+ * default FPSCR (ExecuteFPCheck of the ARM ARM). */
+static inline void fp_context_used(void) {
+    if (cpu.control & CONTROL_FPCA) return;
+    cpu.control |= CONTROL_FPCA;
+    cpu.vfp_fpscr = 0;
 }
 static inline uint64_t vfp_d_get(int d) {
     d &= 15;
@@ -1453,23 +1042,6 @@ static uint32_t vfp_expand_imm(uint8_t imm8) {
     return (a << 31) | (exp << 23) | frac;
 }
 
-/* float -> int32, round toward zero, NaN -> 0, saturate (ARM VCVT rule). */
-static int32_t vfp_f2i(float f) {
-    if (isnan(f)) return 0;
-    if (f >= 2147483648.0f) return INT32_MAX;
-    if (f <= -2147483648.0f) return INT32_MIN;
-    return (int32_t)f;
-}
-
-/* float -> uint32, round toward zero, NaN -> 0, saturate (ARM VCVT rule). */
-static uint32_t vfp_f2u(float f) {
-    if (isnan(f)) return 0;
-    if (f <= 0.0f) return 0;
-    if (f >= 4294967296.0f) return UINT32_MAX;
-    if (f < 2147483648.0f) return (uint32_t)(int32_t)f;
-    return (uint32_t)((int32_t)(f - 2147483648.0f)) + 0x80000000u;
-}
-
 /* double -> int32/uint32 for DCP RDIC/RDUC (round mode: 0 trunc, 1 near). */
 static int32_t dcp_d2i(double f, int rnd) {
     double r = rnd ? nearbyint(f) : trunc(f);
@@ -1488,17 +1060,136 @@ static uint32_t dcp_d2u(double f, int rnd) {
     return (uint32_t)((int32_t)(r - 2147483648.0)) + 0x80000000u;
 }
 
-/* VCMP(E).F32: NZCV into FPSCR (V always 0). ARM rule: C is set for
- * equal and unordered ONLY, not greater-than (unlike SUB borrow!).
- * GT must yield all-clear or BHI/BLS invert (littleOS shell crash).
- * APSR is untouched (a following VMRS makes flags visible). */
-static void vfp_cmp(float a, float b) {
-    uint32_t nzcv;
-    if (isnan(a) || isnan(b))      nzcv = FLAG_C;
-    else if (a == b)               nzcv = FLAG_Z | FLAG_C;
-    else if (a < b)                nzcv = FLAG_N;
-    else                           nzcv = 0;
-    cpu.vfp_fpscr = nzcv;
+/* ------------------------------------------------------------------------
+ * Arithmetic of the FPv5 unit (ARMv8-M ARM, E2: the FP pseudocode)
+ *
+ * The host gives the rounded value; the NaN rules are ARM's. A signalling NaN
+ * among the operands comes first, then a quiet one, returned quiet with its
+ * payload. An invalid operation gives the default NaN 0x7FC00000 (hosts
+ * differ in the sign). Arithmetic rounds to nearest: the rounding mode of the
+ * FPSCR counts only for VCVTR, VRINTR and VRINTX. FZ, DN, AHP and the
+ * cumulative exception flags have no effect.
+ * ------------------------------------------------------------------------ */
+#define F32_SIGN        0x80000000u
+#define F32_QUIET       0x00400000u
+#define F32_INF         0x7F800000u
+#define F32_DEFAULT_NAN 0x7FC00000u
+
+static inline float f32_of(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
+static inline uint32_t f32_bits(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
+static inline int f32_is_nan(uint32_t v) { return (v & ~F32_SIGN) > F32_INF; }
+static inline int f32_is_snan(uint32_t v) { return f32_is_nan(v) && !(v & F32_QUIET); }
+static inline uint32_t f32_result(float f) { return isnan(f) ? F32_DEFAULT_NAN : f32_bits(f); }
+
+/* The operand NaN an operation returns, 0 without one. */
+static uint32_t f32_nan_of(uint32_t a, uint32_t b, uint32_t c) {
+    const uint32_t in[3] = { a, b, c };
+    for (int i = 0; i < 3; i++) if (f32_is_snan(in[i])) return in[i] | F32_QUIET;
+    for (int i = 0; i < 3; i++) if (f32_is_nan(in[i])) return in[i];
+    return 0;
+}
+
+static uint32_t f32_add(uint32_t a, uint32_t b) {
+    uint32_t nan = f32_nan_of(a, b, 0);
+    return nan ? nan : f32_result(f32_of(a) + f32_of(b));
+}
+static uint32_t f32_sub(uint32_t a, uint32_t b) {
+    uint32_t nan = f32_nan_of(a, b, 0);
+    return nan ? nan : f32_result(f32_of(a) - f32_of(b));
+}
+static uint32_t f32_mul(uint32_t a, uint32_t b) {
+    uint32_t nan = f32_nan_of(a, b, 0);
+    return nan ? nan : f32_result(f32_of(a) * f32_of(b));
+}
+static uint32_t f32_div(uint32_t a, uint32_t b) {
+    uint32_t nan = f32_nan_of(a, b, 0);
+    return nan ? nan : f32_result(f32_of(a) / f32_of(b));
+}
+
+/* a + n * m, rounded once. */
+static uint32_t f32_muladd(uint32_t a, uint32_t n, uint32_t m) {
+    uint32_t an = n & ~F32_SIGN, am = m & ~F32_SIGN;
+    uint32_t nan = f32_nan_of(a, n, m);
+    if (nan && !((an == F32_INF && am == 0) || (an == 0 && am == F32_INF))) return nan;
+    if (nan) return f32_is_snan(a) ? nan : F32_DEFAULT_NAN;
+    return f32_result(fmaf(f32_of(n), f32_of(m), f32_of(a)));
+}
+
+/* maxNum / minNum of IEEE 754-2008: a number wins over one quiet NaN. */
+static uint32_t f32_max_num(uint32_t a, uint32_t b, int min) {
+    if (f32_is_snan(a) || f32_is_snan(b)) return f32_nan_of(a, b, 0);
+    if (f32_is_nan(b)) return a;
+    if (f32_is_nan(a)) return b;
+    float fa = f32_of(a), fb = f32_of(b);
+    if (fa == fb) return min ? a | b : a & b;  /* +0 is above -0 */
+    return (min ? fa < fb : fa > fb) ? a : b;
+}
+
+/* Rounding: FPSCR.RMode in its order, and "to nearest, ties away" of VRINTA
+ * and VCVTA. */
+enum { RM_NEAREST, RM_UP, RM_DOWN, RM_ZERO, RM_AWAY };
+static inline int fpscr_rounding(void) { return (int)((cpu.vfp_fpscr >> 22) & 3u); }
+static float f32_round(float f, int mode) {
+    switch (mode) {
+    case RM_UP:   return ceilf(f);
+    case RM_DOWN: return floorf(f);
+    case RM_ZERO: return truncf(f);
+    case RM_AWAY: return roundf(f);
+    default:      return rintf(f);
+    }
+}
+static uint32_t f32_round_int(uint32_t v, int mode) {
+    return f32_is_nan(v) ? v | F32_QUIET : f32_bits(f32_round(f32_of(v), mode));
+}
+
+/* To an integer of 16 or 32 bits with `frac` fraction bits: a NaN is 0, a
+ * value outside saturates. */
+static uint32_t f32_to_fixed(uint32_t v, int is_signed, int size, int frac, int mode) {
+    if (f32_is_nan(v)) return 0;
+    double x = ldexp((double)f32_of(v), frac);
+    switch (mode) {
+    case RM_UP:   x = ceil(x); break;
+    case RM_DOWN: x = floor(x); break;
+    case RM_ZERO: x = trunc(x); break;
+    case RM_AWAY: x = round(x); break;
+    default:      x = rint(x); break;
+    }
+    double top = ldexp(1.0, is_signed ? size - 1 : size) - 1.0, low = is_signed ? -top - 1.0 : 0.0;
+    if (x > top) x = top;
+    if (x < low) x = low;
+    return is_signed ? (uint32_t)(int32_t)x : (uint32_t)x;
+}
+static uint32_t f32_from_fixed(uint32_t v, int is_signed, int size, int frac) {
+    double x = is_signed ? (double)(size == 16 ? (int32_t)(int16_t)v : (int32_t)v)
+                         : (double)(size == 16 ? v & 0xFFFFu : v);
+    return f32_bits((float)ldexp(x, -frac));
+}
+
+/* Half precision (IEEE), rounding to nearest. */
+static uint32_t f16_to_f32(uint32_t h) {
+    uint32_t sign = (h & 0x8000u) << 16, exp = (h >> 10) & 31u, frac = h & 0x3FFu;
+    if (exp == 31) return sign | F32_INF | (frac ? F32_QUIET | (frac << 13) : 0);
+    if (exp == 0) return sign | f32_bits((float)frac * 0x1p-24f);
+    return sign | ((exp + 112u) << 23) | (frac << 13);
+}
+static uint32_t f32_to_f16(uint32_t v) {
+    uint32_t sign = (v >> 16) & 0x8000u, mag = v & ~F32_SIGN;
+    if (mag > F32_INF) return sign | 0x7E00u | ((v >> 13) & 0x1FFu);
+    if (mag >= 0x477FF000u) return sign | 0x7C00u;  /* 65520 and more */
+    if (mag < 0x38800000u) return sign | (uint32_t)rintf(f32_of(mag) * 0x1p24f);
+    uint32_t h = (mag - 0x38000000u) >> 13, rest = mag & 0x1FFFu;
+    if (rest > 0x1000u || (rest == 0x1000u && (h & 1u))) h++;
+    return sign | h;
+}
+
+/* VCMP(E): the flags of FPCompare. Less N, equal Z C, greater C, unordered
+ * C V. They reach the APSR with VMRS APSR_nzcv, FPSCR. */
+static void vfp_cmp(uint32_t a, uint32_t b) {
+    float fa = f32_of(a), fb = f32_of(b);
+    uint32_t nzcv = isnan(fa) || isnan(fb) ? FLAG_C | FLAG_V
+                  : fa == fb ? FLAG_Z | FLAG_C
+                  : fa < fb ? FLAG_N : FLAG_C;
+    cpu.vfp_fpscr = (cpu.vfp_fpscr & 0x0FFFFFFFu) | nzcv;
 }
 
 /* ========================================================================
@@ -1831,6 +1522,94 @@ static int t32_dcp2(uint32_t pc, uint16_t upper, uint16_t lower) {
     return 0;
 }
 
+/* U[7], U[5:4] = 111: one operand, compare, convert. opc2 = U[3:0]. */
+static int t32_vfp_other(uint16_t upper, uint16_t lower) {
+    int opc2 = upper & 0xF, high = (lower >> 7) & 1;
+    int Sd = vfp_Sd(upper, lower);
+    uint32_t d = vfp_s_get(Sd), m = vfp_s_get(vfp_Sm(upper, lower)), r;
+
+    if (!(lower & 0x40)) {                                /* VMOV.F32 #imm */
+        if (lower & 0xA0) return 0;
+        vfp_s_set(Sd, vfp_expand_imm((uint8_t)((opc2 << 4) | (lower & 0xF))));
+        return 1;
+    }
+    switch (opc2) {
+    case 0x0: r = high ? m & ~F32_SIGN : m; break;        /* VABS, VMOV */
+    case 0x1:                                             /* VSQRT, VNEG */
+        r = !high ? m ^ F32_SIGN
+          : f32_is_nan(m) ? m | F32_QUIET : f32_result(sqrtf(f32_of(m)));
+        break;
+    case 0x2: r = f16_to_f32(high ? m >> 16 : m); break;  /* VCVTT, VCVTB .F32.F16 */
+    case 0x3:                                             /* VCVTT, VCVTB .F16.F32 */
+        r = high ? (d & 0xFFFFu) | (f32_to_f16(m) << 16) : (d & 0xFFFF0000u) | f32_to_f16(m);
+        break;
+    case 0x4: vfp_cmp(d, m); return 1;                    /* VCMP, VCMPE */
+    case 0x5: vfp_cmp(d, 0); return 1;                    /* with #0.0 */
+    case 0x6: r = f32_round_int(m, high ? RM_ZERO : fpscr_rounding()); break; /* VRINTZ, VRINTR */
+    case 0x7:                                             /* VRINTX */
+        if (high) return 0;                               /* double precision */
+        r = f32_round_int(m, fpscr_rounding());
+        break;
+    case 0x8: r = f32_from_fixed(m, high, 32, 0); break;  /* VCVT.F32.S32, .U32 */
+    case 0xC: case 0xD:                                   /* VCVT(R).U32, .S32.F32 */
+        r = f32_to_fixed(m, opc2 & 1, 32, 0, high ? RM_ZERO : fpscr_rounding());
+        break;
+    case 0xA: case 0xB: case 0xE: case 0xF: {             /* fixed point, in place */
+        int size = high ? 32 : 16, is_signed = !(opc2 & 1);
+        int frac = size - (((lower & 0xF) << 1) | ((lower >> 5) & 1));
+        if (frac < 0) return 0;
+        r = opc2 & 4 ? f32_to_fixed(d, is_signed, size, frac, RM_ZERO)
+                     : f32_from_fixed(d, is_signed, size, frac);
+        break;
+    }
+    default: return 0;
+    }
+    vfp_s_set(Sd, r);
+    return 1;
+}
+
+/* EE: data processing, and with L[4] = 1 the moves of one register. The unit
+ * of the M33 is single precision (L[11:8] = 1010): of 1011 only the moves of
+ * the halves of a doubleword register exist. */
+static int t32_vfp_ee(uint16_t upper, uint16_t lower) {
+    int single = ((lower >> 8) & 0xF) == 0xA;
+    if (lower & 0x0010) {
+        int Rt = (lower >> 12) & 0xF, to_core = (upper >> 4) & 1, s;
+        if (single && (upper == 0xEEF1 || upper == 0xEEE1) && (lower & 0x0FFF) == 0x0A10) {
+            if (!to_core) cpu.vfp_fpscr = cpu.r[Rt] & 0xF7C0009Fu;         /* VMSR */
+            else if (Rt != 15) cpu.r[Rt] = cpu.vfp_fpscr;                  /* VMRS */
+            else cpu.xpsr = (cpu.xpsr & 0x0FFFFFFFu) | (cpu.vfp_fpscr & 0xF0000000u);
+            return 1;
+        }
+        if (single && (upper & 0x00E0) == 0 && (lower & 0x006F) == 0) s = vfp_Sn(upper, lower);
+        else if (!single && (upper & 0x00C0) == 0 && (lower & 0x00EF) == 0)
+            s = 2 * (upper & 0xF) + ((upper >> 5) & 1);                    /* Dn[x] */
+        else return 0;
+        if (!to_core) vfp_s_set(s, cpu.r[Rt]);
+        else if (Rt != 15) cpu.r[Rt] = vfp_s_get(s);
+        return 1;
+    }
+    if (!single) return 0;
+    {
+        int op = ((upper >> 5) & 4) | ((upper >> 4) & 3), Sd = vfp_Sd(upper, lower);
+        uint32_t neg = lower & 0x40 ? F32_SIGN : 0;
+        uint32_t n = vfp_s_get(vfp_Sn(upper, lower)), m = vfp_s_get(vfp_Sm(upper, lower));
+        uint32_t d = vfp_s_get(Sd), r;
+        switch (op) {
+        case 0: r = f32_add(d, f32_mul(n, m) ^ neg); break;                /* VMLA, VMLS */
+        case 1: r = f32_add(d ^ F32_SIGN, f32_mul(n, m) ^ neg); break;     /* VNMLS, VNMLA */
+        case 2: r = f32_mul(n, m) ^ neg; break;                            /* VMUL, VNMUL */
+        case 3: r = neg ? f32_sub(n, m) : f32_add(n, m); break;            /* VADD, VSUB */
+        case 4: if (neg) return 0; r = f32_div(n, m); break;               /* VDIV */
+        case 5: r = f32_muladd(d ^ F32_SIGN, n ^ neg, m); break;           /* VFNMS, VFNMA */
+        case 6: r = f32_muladd(d, n ^ neg, m); break;                      /* VFMA, VFMS */
+        default: return t32_vfp_other(upper, lower);
+        }
+        vfp_s_set(Sd, r);
+        return 1;
+    }
+}
+
 /* Execute a VFP instruction in group 0x1D (EC/ED/EE/EF uppers).
  * Returns 1 if the shape is VFP (handled or explicit NOP), 0 otherwise
  * (caller falls through to TT/exclusives/LDRD/etc.). The integer
@@ -1844,20 +1623,20 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
     int sub = (lower >> 8) & 0xF;
     int is_vfp_ls = (sub == 0xA || sub == 0xB) &&
         ((upper & 0x0F00) == 0x0C00 || (upper & 0x0F00) == 0x0D00);
-    /* EC pair-move VMOV FIRST: it overlaps EC+101x multi shapes, but its
-     * U[7:4] of 0100/0101 never collides with multi's 1001/1010/1011/001x.
-     * Direction lives in U[4] (EC55: Rt,Rt2 <- Dm; EC45: Dm <- Rt,Rt2),
-     * so match (upper&0x0FE0)==0x0C40 to cover both (0x0C50 missed EC45
-     * and silently dropped `vmov Dm, Rt, Rt2`). */
-    if ((upper & 0x0FE0) == 0x0C40 && (lower & 0x0FF0) == 0x0B10) {
-        int dir = (upper >> 4) & 1; /* 1: Rt,Rt2 <- Dm, 0: Dm <- Rt,Rt2 */
-        int Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF, Dm = lower & 0xF;
-        if (dir) {
-            uint64_t v = vfp_d_get(Dm);
-            if (Rt != 15) cpu.r[Rt] = (uint32_t)v;
-            if (Rt2 != 15) cpu.r[Rt2] = (uint32_t)(v >> 32);
+    /* Two-register moves FIRST: they overlap the EC+101x multi shapes, but
+     * U[7:5] = 010 never collides with a multi (U[7:5] 01x with P = 0 and
+     * U = 0 is not one). U[4]: 1 to the core registers. */
+    if ((upper & 0x0FE0) == 0x0C40) {
+        int to_core = (upper >> 4) & 1, Rt = (lower >> 12) & 0xF, Rt2 = upper & 0xF, s;
+        if ((lower & 0x0FF0) == 0x0B10) s = 2 * (lower & 0xF);        /* Dm */
+        else if ((lower & 0x0FD0) == 0x0A10) s = vfp_Sm(upper, lower); /* Sm, Sm+1 */
+        else return 0;
+        if (to_core) {
+            if (Rt != 15) cpu.r[Rt] = vfp_s_get(s);
+            if (Rt2 != 15) cpu.r[Rt2] = vfp_s_get(s + 1);
         } else {
-            vfp_d_set(Dm, (uint64_t)cpu.r[Rt] | ((uint64_t)cpu.r[Rt2] << 32));
+            vfp_s_set(s, cpu.r[Rt]);
+            vfp_s_set(s + 1, cpu.r[Rt2]);
         }
         return 1;
     }
@@ -1868,7 +1647,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
         (((upper & 0x0F00) == 0x0C00) ||
          (((upper >> 5) & 1) && ((upper & 0x0F00) == 0x0D00)))) {
         int U = (upper >> 7) & 1, P = (upper >> 8) & 1;
-        int Ld = (upper >> 4) & 1, Rn = upper & 0xF;
+        int Ld = (upper >> 4) & 1, W = (upper >> 5) & 1, Rn = upper & 0xF;
         int is64 = (sub == 0xB);
         int start_s = is64 ? (((lower >> 12) & 0xF) * 2)
                            : ((((lower >> 12) & 0xF) << 1) | ((upper >> 6) & 1));
@@ -1885,7 +1664,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
             if (Ld) vfp_s_set(start_s + i, mem_read32(a));
             else    mem_write32(a, vfp_s_get(start_s + i));
         }
-        if (Rn != 15)
+        if (W && Rn != 15)
             cpu.r[Rn] = U ? base + 4u * (uint32_t)count
                           : base - 4u * (uint32_t)count;
         return 1;
@@ -1922,119 +1701,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
         return 1;
     }
 
-    /* EE group */
-    if ((upper & 0x0F00) != 0x0E00) return 0;
-    {
-        int u74 = (upper >> 4) & 0xF;   /* includes D bit */
-        int Sd = vfp_Sd(upper, lower);
-
-        /* VMOV.F32 immediate: U[7:4]==1011 (D-masked), L[7:4]==0000 */
-        if ((u74 & ~0x4) == 0xB && ((lower >> 4) & 0xF) == 0x0 &&
-            ((lower >> 8) & 0xF) == 0xA) {
-            uint8_t imm8 = (uint8_t)(((upper & 0xF) << 4) | (lower & 0xF));
-            vfp_s_set(Sd, vfp_expand_imm(imm8));
-            return 1;
-        }
-
-        /* VMOV between GP reg and S reg: U[7:4] 0000/0001, L[11:8]==1010 */
-        if (u74 <= 1 && ((lower >> 8) & 0xF) == 0xA) {
-            int dir = (upper >> 4) & 1; /* 1: Rt <- Sn, 0: Sn <- Rt */
-            int Rt = (lower >> 12) & 0xF, Sn = vfp_Sn(upper, lower);
-            if (dir) { if (Rt != 15) cpu.r[Rt] = vfp_s_get(Sn); }
-            else     { vfp_s_set(Sn, cpu.r[Rt]); }
-            return 1;
-        }
-
-        /* 3-operand data processing: opc = {U[7],U[5],U[4]}, N = L[6].
-         * (The old (u74&~4)==3 gate only matched VADD/VSUB and silently
-         * NOP'd VMUL/VDIV/VMLA/VFMA.) */
-        {
-            int opc3 = (((upper >> 7) & 1) << 2) | ((upper >> 4) & 3);
-            if (((lower >> 8) & 0xF) == 0xA && (opc3 <= 4 || opc3 == 6)) {
-            int opc = opc3;
-            int N = (lower >> 6) & 1;
-            int Sn = vfp_Sn(upper, lower), Sm = vfp_Sm(upper, lower);
-            float n = vfp_f_get(Sn), m = vfp_f_get(Sm), d = vfp_f_get(Sd), r = 0;
-            switch (opc) {
-            case 0: r = N ? d - n * m : d + n * m; break;          /* VMLS/VMLA */
-            case 1: r = N ? -(d - n * m) : -(d + n * m); break;    /* VNMLS/VNMLA */
-            case 2: r = n * m; if (N) r = -r; break;               /* VMUL/VNMUL */
-            case 3: r = N ? n - m : n + m; break;                  /* VSUB/VADD */
-            case 4: r = n / m; break;                              /* VDIV */
-            case 6: { /* VFMA/VFMS: fused (single rounding via double) */
-                double dd = (double)d + (N ? -1.0 : 1.0) * (double)n * (double)m;
-                r = (float)dd;
-                break;
-            }
-            default:
-                if (cpu.debug_enabled)
-                    fprintf(stderr, "[T32] VFP unhandled 3-op opc=%d @ PC=0x%08X\n",
-                            opc, pc);
-                return 1;
-            }
-            vfp_f_set(Sd, r);
-            return 1;
-            }
-        }
-
-        /* VMRS/VMSR: U = EEF1/EEE1, L[11:0] == 0xA10. Checked BEFORE the
-         * 1-register group below: EEF1 FA10 also matches that group's
-         * gate and would execute as VNEG (vmrs never ran, so VCMP-set
-         * flags never reached APSR). Exact match collides with nothing:
-         * 1-reg ops use L[7:0] 0x41/0x40/0xC0/0xC1/0xE7/0xC7/0x67/0x47. */
-        if (((upper == 0xEEF1) || (upper == 0xEEE1)) &&
-            (lower & 0x0FFF) == 0x0A10) {
-            int Rt = (lower >> 12) & 0xF;
-            if (upper == 0xEEF1) { /* VMRS */
-                if (Rt == 15) cpu.xpsr = (cpu.xpsr & ~0xF0000000u) |
-                                                 (cpu.vfp_fpscr & 0xF0000000u);
-                else cpu.r[Rt] = cpu.vfp_fpscr;
-            } else {               /* VMSR */
-                cpu.vfp_fpscr = (cpu.vfp_fpscr & ~0xF8000000u) |
-                                (cpu.r[Rt] & 0xF8000000u);
-            }
-            return 1;
-        }
-
-        /* 1-register ops + VCMP + VCVT-int: U[7:4] 1011/1111 (D-masked) */
-        if ((u74 & ~0x4) == 0xB && ((lower >> 8) & 0xF) == 0xA) {
-            /* VCVT between float and int: U[3] == 1 */
-            if (upper & 0x0008) {
-                int to_fp = ((upper >> 2) & 1) == 0; /* U[2]: 0 int->fp */
-                if (to_fp) {
-                    int sgned = (lower >> 7) & 1;    /* L[7]: 1 signed */
-                    int Sm = vfp_Sm(upper, lower);
-                    uint32_t iv = vfp_s_get(Sm);     /* integer bit pattern */
-                    vfp_f_set(Sd, sgned ? (float)(int32_t)iv : (float)iv);
-                } else {
-                    int sgned = upper & 1;           /* U[0]: 1 signed */
-                    int Sm = vfp_Sm(upper, lower);
-                    float f = vfp_f_get(Sm);
-                    uint32_t iv = sgned ? (uint32_t)vfp_f2i(f) : vfp_f2u(f);
-                    vfp_s_set(Sd, iv);
-                }
-                return 1;
-            }
-            /* VCMP(E): U[2] == 1, E = L[7] */
-            if (upper & 0x0004) {
-                int Sm = vfp_Sm(upper, lower);
-                vfp_cmp(vfp_f_get(Sd), vfp_f_get(Sm));
-                return 1;
-            }
-            /* MOV/NEG/ABS/SQRT by {U[0], L[7]} */
-            {
-                int Sm = vfp_Sm(upper, lower);
-                float m = vfp_f_get(Sm), r = m;
-                int sel = (((upper & 1) << 1) | ((lower >> 7) & 1));
-                if (sel == 2) r = -m;                /* VNEG */
-                else if (sel == 1) r = fabsf(m);     /* VABS */
-                else if (sel == 3) r = sqrtf(m);     /* VSQRT */
-                vfp_f_set(Sd, r);
-                return 1;
-            }
-        }
-    }
-    return 0;
+    return (upper & 0x0F00) == 0x0E00 ? t32_vfp_ee(upper, lower) : 0;
 }
 
 /* ========================================================================
@@ -2440,18 +2107,26 @@ static int t32_mve(uint32_t pc, uint16_t upper, uint16_t lower) {
     return 0;
 }
 
-/* VSEL (group 0x1F, FE uppers): cond2 = U[5:4] (00 EQ, 01 VS, 10 GE, 11 GT).
- * Sd = cond ? Sn : Sm. Returns 1 if VSEL-shaped, 0 otherwise. */
-static int t32_vsel(uint32_t pc, uint16_t upper, uint16_t lower) {
-    (void)pc;
-    if ((upper & 0xFF00) != 0xFE00) return 0;
-    if (((lower >> 8) & 0xF) != 0xA) return 0;
-    int c2 = (upper >> 4) & 3;
-    int cond = (c2 == 0) ? 0x0 : (c2 == 1) ? 0x6 : (c2 == 2) ? 0xA : 0xC;
-    int Sd = vfp_Sd(upper, lower);
-    int Sn = vfp_Sn(upper, lower);
-    int Sm = vfp_Sm(upper, lower);
-    vfp_s_set(Sd, t32_check_cond((uint8_t)cond) ? vfp_s_get(Sn) : vfp_s_get(Sm));
+/* FE uppers, the additions of FPv5: VSEL (cond U[5:4]: EQ, VS, GE, GT),
+ * VMAXNM / VMINNM, VRINT and VCVT with a rounding mode of their own (U[1:0]:
+ * A, N, P, M). Returns 0 for any other shape. */
+static int t32_vfp_fe(uint16_t upper, uint16_t lower) {
+    static const int mode[4] = { RM_AWAY, RM_NEAREST, RM_UP, RM_DOWN };
+    if ((upper & 0xFF00) != 0xFE00 || (lower & 0x0F10) != 0x0A00) return 0;
+    int Sd = vfp_Sd(upper, lower), op6 = (lower >> 6) & 1, op7 = (lower >> 7) & 1;
+    uint32_t n = vfp_s_get(vfp_Sn(upper, lower)), m = vfp_s_get(vfp_Sm(upper, lower)), r;
+    if (!(upper & 0x80)) {
+        static const uint8_t cond[4] = { 0x0, 0x6, 0xA, 0xC };
+        if (op6) return 0;
+        r = t32_check_cond(cond[(upper >> 4) & 3]) ? n : m;
+    } else if ((upper & 0x30) == 0) {
+        r = f32_max_num(n, m, op6);
+    } else if ((upper & 0x3C) == 0x38 && op6 && !op7) {
+        r = f32_round_int(m, mode[upper & 3]);
+    } else if ((upper & 0x3C) == 0x3C && op6) {
+        r = f32_to_fixed(m, op7, 32, 0, mode[upper & 3]);
+    } else return 0;
+    vfp_s_set(Sd, r);
     return 1;
 }
 
@@ -2548,8 +2223,7 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
          * coprocessor decodes below (VLDRW/VSTRW share ED shapes with
          * VFP single loads; VDUP/VADDV/VMLAVA share EE shapes). */
         if (t32_mve(pc, upper, lower)) return 1;
-        /* DSP pack/saturate (EACx PKH, F32x/F3Ax SSAT16/USAT16) precede
-         * the DCP/VFP coprocessor shapes in this group. */
+        /* PKHBT / PKHTB (EACx). */
         if (t32_misc(pc, upper, lower)) return 1;
         /* DCP double-coprocessorbundle first (MCRR/MRRC/CDP/MRC shapes are
          * disjoint from VFP's by lower[11:8]: 0x4 vs 0xA/B/F). */
@@ -2566,17 +2240,14 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
          * already rejected by is_vfp_ls) AND the exclusive-access
          * decodes below. t32_vfp returns 0 for non-VFP ED shapes so
          * they keep falling through to LDM/STM. */
-        if ((upper & 0xFC00) == 0xEC00 || (upper & 0xFE00) == 0xEE00) {
-            /* EC/EE = VFP (t32_dcp already ran above and declined, so
-             * this is not a DCP MCRR/MRRC shape — run VFP
-             * unconditionally). EE covers vmov.f32 immediate (EEB3)
-             * and the vcvt/arith/vsel DP shapes. */
-            t32_vfp(pc, upper, lower);
-            return 1;
-        }
-        if ((upper & 0xFF00) == 0xED00) {
+        if ((upper & 0xFC00) == 0xEC00 && (lower & 0x0E00) == 0x0A00) {
+            /* CP10 / CP11. An ED shape t32_vfp declines falls through; the
+             * others are UNDEFINED (a HardFault), never a silent NOP. */
+            fp_context_used();
             if (t32_vfp(pc, upper, lower)) return 1;
-            /* else fall through to TT / exclusives / LDM/STM below */
+            if ((upper & 0xFF00) != 0xED00) return 0;
+        } else if ((upper & 0xFF00) == 0xEC00 || (upper & 0xFE00) == 0xEE00) {
+            return 1;  /* another coprocessor: skipped */
         }
         /* TT, table branch, exclusives and load-acquire / store-release. */
         if ((upper & 0xFFE0) == 0xE840 || (upper & 0xFFE0) == 0xE8C0)
@@ -2616,9 +2287,8 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
     /* Group 11110: F0xx-F7xx                                              */
     /* ------------------------------------------------------------------ */
     if (top5 == 0x1E) {
-        /* DSP parallel add/sub + SMLAD/SMLSD + SEL + PKH + SSAT16/USAT16
-         * (FAxx/EAxx/F3xx uppers) precede VFP: FA91/F052 (UQADD16) also
-         * matches the VFP/NEON mask below and must not NOP there. */
+        /* Saturation, bit fields, MSR, MRS, barriers, hints: with bit 15 of
+         * lower set they would pass for branches below. */
         if (t32_misc(pc, upper, lower)) return 1;
         /* Check for VFP/NEON instructions (M33 FPU) */
         if ((upper & 0xEF00) == 0xEE00 || (upper & 0xEF00) == 0xED00) {
@@ -2628,9 +2298,6 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
             return 1;
         }
 
-        /* Check MSR/MRS/barriers first: they have lower bit[15]=1 and would
-         * otherwise be misidentified as branches (e.g. MSR F380 8808). */
-        /* (t32_misc already ran above; MSR/MRS/SDIV/UDIV/MUL live there) */
         /* BL T1: lower bits[15,14,12] = 1,1,1 */
         if ((lower & 0xD000) == 0xD000) {
             t32_bl(pc, upper, lower);
@@ -2663,19 +2330,14 @@ int thumb32_step(uint32_t pc, uint16_t upper, uint16_t lower) {
         /* DCP MRC2/MRRC2 first (FE10/FC50 shapes are disjoint from VSEL's
          * FE+0x0Axx and from misc/ldst by full-pattern match). */
         if (t32_dcp2(pc, upper, lower)) return 1;
-        /* VSEL.F32 (M33 FPU, FE uppers): select on APSR flags. Must
-         * precede misc/ldst: as LDR.W it would corrupt memory. */
-        if (t32_vsel(pc, upper, lower)) return 1;
-        /* Check misc 32-bit first (SDIV, UDIV, MUL, CLZ etc.) */
-        if (t32_misc(pc, upper, lower)) return 1;
-        /* DSP/multiply/vector/coprocessor space (FAxx through FFxx)
-         * with no decode is UNPREDICTABLE, and no 32-bit load/store
-         * form uses these uppers (loads are F8/F9; DCP MRC2/MRRC2
-         * claim their FC50/FE10 shapes first): refuse the ldst_single
-         * misdecode below, which can alias Rt=15 into a wild PC load
-         * (SMULBB-as-LDRB sent M33 display() to 0x10, then via stale
-         * LR into the I2C loop for a delayed 0x3E380000 HardFault).
-         * Loud fault instead. (upper[10:9] != 0 excludes F8/F9.) */
+        /* VSEL, VMAXNM, VRINT, VCVT of FPv5 (FE uppers). Must precede
+         * misc/ldst: as LDR.W they would corrupt memory. */
+        if (t32_vfp_fe(upper, lower)) { fp_context_used(); return 1; }
+        if ((upper & 0xFF00) == 0xFA00) return t32_dp_reg(upper, lower);
+        if ((upper & 0xFF80) == 0xFB00) return t32_multiply(upper, lower);
+        if ((upper & 0xFF80) == 0xFB80) return t32_multiply_long(upper, lower);
+        /* The loads and stores are F8xx and F9xx; what is left of FCxx to
+         * FFxx (coprocessors, vectors) is UNDEFINED: a loud fault. */
         if (((upper >> 9) & 3u) != 0) return 0;
         /* Load/Store single */
         t32_ldst_single(pc, upper, lower);
