@@ -157,16 +157,22 @@ static cyw43_rx_frame_t *rx_queue_peek(void) {
     return &cyw43.rx_queue[cyw43.rx_tail];
 }
 
+static void cyw43_open_window(void);
+
 static void rx_queue_pop(void) {
     if (rx_queue_count() > 0) {
         cyw43.rx_tail = (cyw43.rx_tail + 1) % CYW43_RX_QUEUE_SIZE;
         cyw43_update_irq();
+        cyw43_open_window();
     }
 }
 
 /* ========================================================================
  * SDPCM Frame Construction Helpers
  * ======================================================================== */
+
+/* How many frames the host may send beyond the last one the chip has taken. */
+#define CYW43_BUS_CREDIT 20
 
 static void sdpcm_fill_header(uint8_t *buf, int total_size, uint8_t channel, uint8_t hdr_len) {
     sdpcm_header_t *h = (sdpcm_header_t *)buf;
@@ -176,7 +182,20 @@ static void sdpcm_fill_header(uint8_t *buf, int total_size, uint8_t channel, uin
     h->sequence = cyw43.tx_seq++;
     h->channel_and_flags = channel;
     h->header_length = hdr_len;
-    h->bus_data_credit = (uint8_t)(cyw43.last_fw_seq + 20);
+    cyw43.told_credit = (uint8_t)(cyw43.last_fw_seq + CYW43_BUS_CREDIT);
+    h->bus_data_credit = cyw43.told_credit;
+}
+
+/* The host learns of its credit from the frames of the chip, and a data frame has no answer:
+ * an access point that nobody joined sends broadcasts alone. With half of the window used and
+ * nothing for the host to read, the chip sends a header without data (the driver of the SDK
+ * calls it a flow control packet). When exactly the real chip does so is not documented. */
+static void cyw43_open_window(void) {
+    uint8_t left = (uint8_t)(cyw43.told_credit - cyw43.last_fw_seq);
+    if (rx_queue_count() > 0 || left > CYW43_BUS_CREDIT / 2) return;
+    uint8_t head[12];
+    sdpcm_fill_header(head, (int)sizeof(head), SDPCM_DATA_CHANNEL, sizeof(head));
+    rx_queue_push(head, (int)sizeof(head));
 }
 
 /* Build an IOCTL response and queue it */
@@ -1358,6 +1377,7 @@ static void cyw43_wlan_tx_complete(void) {
         break;
     }
 
+    cyw43_open_window();
     cyw43.wlan_tx_offset = 0;
 }
 

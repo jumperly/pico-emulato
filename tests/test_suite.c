@@ -7392,6 +7392,58 @@ static void gspi_run_embassy(void) {
     PASS();
 }
 
+/* The host sends no more frames than the chip allowed (bus_data_credit). A frame that has no
+ * answer, a broadcast of an access point nobody joined, still opens the window again: the chip
+ * sends a header without data, which the driver of the SDK calls a flow control packet. */
+static void gspi_run_credit(void) {
+    gspi_begin(7);
+    uint32_t tx[32], rx[64];
+    tx[0] = gspi_swap16(gspi_cmd(1, 0, 0x00, 4));
+    tx[1] = gspi_swap16(0x000304B1);
+    ASSERT_TRUE(gspi_transfer(0, tx, 2, rx, 1), "write of SPI_BUS_CONTROL");
+    static const uint8_t ioctl[44] = {
+        44, 0, 0xD3, 0xFF, 0, 0, 0, 12, 0, 0, 0, 0,    /* SDPCM */
+        7, 1, 0, 0, 16, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, /* CDC: WLC_SET_VAR, id 1 */
+        'g', 'p', 'i', 'o', 'o', 'u', 't', 0, 1, 0, 0, 0, 1, 0, 0, 0,
+    };
+    tx[0] = gspi_cmd(1, 2, 0, 44);
+    memcpy(&tx[1], ioctl, 44);
+    ASSERT_TRUE(gspi_transfer(0, tx, 12, rx, 1), "F2 write of an ioctl");
+    uint32_t status = rx[0];
+    uint8_t seq = 1, credit = 1, frame[80];
+    int empty = 0, answers = 0;
+    for (int i = 0; i < 300; i++) {  /* the numbers of the frames wrap */
+        while (status & 0x100) {
+            uint32_t len = (status >> 9) & 0x7FF;
+            int words = (int)(len + 3) / 4;
+            tx[0] = gspi_cmd(0, 2, 0, len);
+            ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, words + 1), "F2 read of a packet");
+            const uint8_t *head = (const uint8_t *)rx;
+            ASSERT_EQ(len, (uint32_t)head[0] | ((uint32_t)head[1] << 8), "its length");
+            ASSERT_TRUE((head[5] & 0xF) < 3, "a channel whose credit counts");
+            ASSERT_TRUE((uint8_t)(head[9] - credit) <= 20, "a step the driver takes");
+            credit = head[9];
+            if (len == 12) empty++; else answers++;
+            status = rx[words];
+        }
+        ASSERT_TRUE(credit != seq, "the host may send");
+        memset(frame, 0, sizeof(frame));
+        frame[0] = 78; frame[2] = (uint8_t)~78; frame[3] = 0xFF;
+        frame[4] = seq++; frame[5] = 2; frame[7] = 14;  /* SDPCM: data */
+        frame[14] = 0x20; frame[16] = 1;                /* BDC: the access point */
+        memset(&frame[18], 0xFF, 6);                    /* a broadcast */
+        frame[24] = 2; frame[29] = 1;
+        frame[30] = 0x88; frame[31] = 0xB5;             /* a protocol of nobody */
+        tx[0] = gspi_cmd(1, 2, 0, 80);
+        memcpy(&tx[1], frame, sizeof(frame));
+        ASSERT_TRUE(gspi_transfer(0, tx, 21, rx, 1), "F2 write of a broadcast");
+        status = rx[0];
+    }
+    ASSERT_EQ(1, answers, "only the ioctl has an answer");
+    ASSERT_TRUE(empty >= 15 && empty <= 60, "a header now and then, not one for each frame");
+    PASS();
+}
+
 static void gspi_run(void (*body)(void), int by_dma) {
     dma_init();
     dma_set_paced(by_dma);
@@ -7408,6 +7460,7 @@ TEST(test_cyw43_gspi_pico_sdk) { gspi_run(gspi_run_pico_sdk, 0); }
 TEST(test_cyw43_gspi_embassy) { gspi_run(gspi_run_embassy, 0); }
 TEST(test_cyw43_gspi_pico_sdk_dma) { gspi_run(gspi_run_pico_sdk, 1); }
 TEST(test_cyw43_gspi_embassy_dma) { gspi_run(gspi_run_embassy, 1); }
+TEST(test_cyw43_bus_credit) { gspi_run(gspi_run_credit, 0); }
 
 /* ========================================================================
  * Rest: waiting state machines and requests of the serial blocks let the run
@@ -14282,6 +14335,7 @@ int main(void) {
     RUN_TEST(test_cyw43_gspi_embassy);
     RUN_TEST(test_cyw43_gspi_pico_sdk_dma);
     RUN_TEST(test_cyw43_gspi_embassy_dma);
+    RUN_TEST(test_cyw43_bus_credit);
     RUN_TEST(test_pio_rest_keeps_the_clock_phase);
     RUN_TEST(test_pio_rest_wakes_on_pins_and_flags);
     RUN_TEST(test_pio_counting_loops);

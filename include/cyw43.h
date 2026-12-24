@@ -357,6 +357,7 @@ typedef struct {
     /* SDPCM sequencing */
     uint8_t tx_seq;          /* Our TX sequence (for responses/events) */
     uint8_t last_fw_seq;     /* Last sequence received from firmware */
+    uint8_t told_credit;     /* bus_data_credit of the last frame for the host */
     uint16_t ioctl_id_next;  /* Next IOCTL ID for matching */
 
     /* Auto-detected PIO/SM for gSPI (set when sideset pin == WL_CLK) */
