@@ -179,6 +179,7 @@ static host_bus_op_t host_bus_ops[HOST_BUS_CAP];
 static unsigned int host_bus_count = 0, host_bus_drops = 0;
 void picoemu_bridge_deferred_buses(int enabled) {
     host_buses = enabled != 0;
+    gpio_set_wired(host_buses);
     dma_set_paced(host_buses);
     adc_set_timed(host_buses);
     host_bus_count = host_bus_drops = 0;

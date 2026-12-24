@@ -11613,6 +11613,7 @@ static void chip_begin(int rp2350) {
     membus_rp2350_mode = membus_rp2350_arm = rp2350;
     membus_rp2350_periph = rp2350 ? &chip_periph : NULL;
     rp2350_periph_init(&chip_periph, 1);
+    gpio_set_wired(1);
     reset_cpu();
     if (rp2350) rom_patch_rp2350_arm();
     clocks_init();
@@ -11622,6 +11623,7 @@ static void chip_begin(int rp2350) {
 
 static void chip_end(void) {
     dma_set_paced(0);
+    gpio_set_wired(0);
     membus_rp2350_mode = membus_rp2350_arm = 0;
     membus_rp2350_periph = NULL;
     reset_cpu();
@@ -12054,6 +12056,85 @@ CHIP_TEST(test_dma_irq_2_and_3, ON_RP2350) {
 /* ------------------------------------------------------------------------
  * Pads and PWM
  * ------------------------------------------------------------------------ */
+
+/* INTR of `pin`: EDGE_HIGH, EDGE_LOW, LEVEL_HIGH, LEVEL_LOW in bits 3:0 */
+static uint32_t pin_intr(uint32_t pin) {
+    uint32_t base = by_chip(IO_BANK0_BASE + 0xF0, IO_BANK0_BASE_RP2350 + 0x230);
+    return mem_read32(base + 4 * (pin / 8)) >> (4 * (pin % 8)) & 0xF;
+}
+static uint32_t pad_of(uint32_t pin) {
+    return by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * pin;
+}
+
+/* A button to ground on an input with pull-up: the pull-down of the reset
+ * holds the pin low, and what a host tells of it before the firmware has set
+ * it up is no press. */
+static void button_at_start(void) {
+    const uint32_t pin = 17, bit = 1u << pin;
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "low out of reset");
+    ASSERT_EQ(GPIO_INTR_LEVEL_LOW, pin_intr(pin), "and no edge");
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(GPIO_INTR_LEVEL_LOW, pin_intr(pin), "the host says the same");
+
+    mem_write32(pad_of(pin), 0x5A); /* IE, PUE, SCHMITT, 4 mA */
+    gpio_set_input_pin(pin, 1);
+    ASSERT_EQ(GPIO_INTR_EDGE_HIGH | GPIO_INTR_LEVEL_HIGH, pin_intr(pin), "the pull-up raises it");
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(GPIO_INTR_EDGE_HIGH | GPIO_INTR_EDGE_LOW | GPIO_INTR_LEVEL_LOW, pin_intr(pin), "pressed");
+    PASS();
+}
+CHIP_TEST(test_button_at_start_rp2040, ON_RP2040) { button_at_start(); }
+CHIP_TEST(test_button_at_start_rp2350, ON_RP2350) { button_at_start(); }
+
+/* The interrupt logic stands behind the input buffer as well. */
+static void intr_behind_the_buffer(void) {
+    const uint32_t pin = 9;
+    mem_write32(pad_of(pin), 0x16); /* no IE */
+    gpio_set_input_pin(pin, 1);
+    gpio_set_input_pin(pin, 0);
+    gpio_set_input_pin(pin, 1);
+    ASSERT_EQ(GPIO_INTR_LEVEL_LOW, pin_intr(pin), "nothing comes through");
+    mem_write32(pad_of(pin), 0x56);
+    ASSERT_EQ(GPIO_INTR_EDGE_HIGH | GPIO_INTR_LEVEL_HIGH, pin_intr(pin), "the buffer on");
+    mem_write32(by_chip(IO_BANK0_BASE + 0xF4, IO_BANK0_BASE_RP2350 + 0x234), 0xFu << 4);
+    ASSERT_EQ(GPIO_INTR_LEVEL_HIGH, pin_intr(pin), "the edge is answered, the level stays");
+    mem_write32(pad_of(pin), 0x16);
+    ASSERT_EQ(GPIO_INTR_EDGE_LOW | GPIO_INTR_LEVEL_LOW, pin_intr(pin), "the buffer off");
+    PASS();
+}
+CHIP_TEST(test_intr_behind_the_buffer_rp2040, ON_RP2040) { intr_behind_the_buffer(); }
+CHIP_TEST(test_intr_behind_the_buffer_rp2350, ON_RP2350) { intr_behind_the_buffer(); }
+
+/* A pin nobody drives stands where its pull holds it; one with a level from
+ * outside returns to that when its output is switched off. */
+static void pulls_hold_free_pins(void) {
+    const uint32_t bit = 1u << 6;
+    mem_write32(pad_of(6), 0x56);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "the pull-down");
+    mem_write32(pad_of(6), 0x5A);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "the pull-up");
+    mem_write32(pad_of(6), 0x52);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "neither: the charge stays");
+    mem_write32(pad_of(6), 0x56);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "the pull-down takes it");
+
+    gpio_set_pin(6, 1);
+    gpio_set_direction(6, 1);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "driven high");
+    gpio_set_direction(6, 0);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "released to its pull");
+    ASSERT_EQ(GPIO_INTR_EDGE_HIGH | GPIO_INTR_EDGE_LOW | GPIO_INTR_LEVEL_LOW, pin_intr(6), "with both edges");
+
+    gpio_set_input_pin(6, 1);
+    gpio_set_pin(6, 0);
+    gpio_set_direction(6, 1);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "an open drain pulls the line down");
+    gpio_set_direction(6, 0);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "and the line goes up again");
+    PASS();
+}
+CHIP_TEST(test_pulls_hold_free_pins_rp2040, ON_RP2040) { pulls_hold_free_pins(); }
+CHIP_TEST(test_pulls_hold_free_pins_rp2350, ON_RP2350) { pulls_hold_free_pins(); }
 
 static void input_buffer(void) {
     uint32_t pad = by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * 14, bit = 1u << 14;
@@ -13180,6 +13261,12 @@ int main(void) {
     RUN_TEST(test_flash_stream_rp2040);
     RUN_TEST(test_flash_stream_rp2350);
     RUN_TEST(test_dma_irq_2_and_3);
+    RUN_TEST(test_button_at_start_rp2040);
+    RUN_TEST(test_button_at_start_rp2350);
+    RUN_TEST(test_intr_behind_the_buffer_rp2040);
+    RUN_TEST(test_intr_behind_the_buffer_rp2350);
+    RUN_TEST(test_pulls_hold_free_pins_rp2040);
+    RUN_TEST(test_pulls_hold_free_pins_rp2350);
     RUN_TEST(test_input_buffer_rp2040);
     RUN_TEST(test_input_buffer_rp2350);
     RUN_TEST(test_driven_pin_reads_back_rp2040);

@@ -61,15 +61,62 @@ static uint32_t gpio_driven_mask = 0;
 /* Pads whose input buffer is on; the others read 0. PADS.IE switches it, and
  * an isolated pad of the RP2350 keeps the setting it had when its ISO bit was
  * set: the input signal itself is not isolated (RP2350 datasheet 9.7). */
+#define PADS_PDE  (1u << 2)
+#define PADS_PUE  (1u << 3)
 #define PADS_IE   (1u << 6)
 #define PADS_ISO  (1u << 8)
 static uint64_t gpio_input_on;
+
+/* Pins with a level from outside (the host, a board, a slave on the line) and
+ * that level; the others stand where the pull of their pad holds them. */
+static uint64_t gpio_given, gpio_outside;
+
+/* A host describes the circuit around the pins (gpio_set_wired). */
+static int gpio_wired;
+
+/* What the interrupt logic saw at its last check (gpio_refresh_levels). */
+static uint64_t gpio_seen;
+
+static void gpio_put_in(uint32_t pin, uint32_t level) {
+    uint32_t *in = pin < 32 ? &gpio_state.gpio_in : &gpio_state.gpio_in_hi;
+    uint32_t bit = 1u << (pin & 31u);
+    *in = level ? *in | bit : *in & ~bit;
+}
+
+static void gpio_from_outside(uint32_t pin, uint32_t level) {
+    uint64_t bit = 1ull << pin;
+    gpio_given |= bit;
+    gpio_outside = level ? gpio_outside | bit : gpio_outside & ~bit;
+    gpio_put_in(pin, level);
+}
+
+/* The level of a pad that the chip does not drive: the one from outside, else
+ * its pull. Without a pull the pad keeps its charge, as with both of them (the
+ * bus keeper). On the bare core a free pin is high whatever its pull: the I2C
+ * slaves attached there bring no pull-ups of a bus. */
+static void gpio_undriven(uint32_t pin) {
+    uint32_t oe = pin < 32 ? gpio_state.gpio_oe : gpio_state.gpio_oe_hi;
+    uint32_t pull = gpio_state.pads[pin] & (PADS_PUE | PADS_PDE);
+    if (oe >> (pin & 31u) & 1u) return;
+    if (gpio_given >> pin & 1u)
+        gpio_put_in(pin, (uint32_t)(gpio_outside >> pin) & 1u);
+    else if (!gpio_wired)
+        gpio_put_in(pin, 1);
+    else if (pull == PADS_PUE || pull == PADS_PDE)
+        gpio_put_in(pin, pull == PADS_PUE);
+}
+
+/* Pads the chip has just stopped driving, bit 0 of `pins` being pin `first` */
+static void gpio_released(uint32_t pins, uint32_t first) {
+    for (; pins; pins &= pins - 1) gpio_undriven(first + (uint32_t)__builtin_ctz(pins));
+}
 
 static void gpio_pad_changed(uint32_t pin) {
     uint32_t pad = gpio_state.pads[pin];
     if (membus_rp2350_mode && (pad & PADS_ISO)) return;
     uint64_t bit = 1ull << pin;
     gpio_input_on = pad & PADS_IE ? gpio_input_on | bit : gpio_input_on & ~bit;
+    gpio_undriven(pin);
 }
 
 /* Each core's IO_IRQ_BANK0 line as of the last check (gpio_check_irq). */
@@ -83,6 +130,22 @@ void gpio_unmark_driven(uint8_t pin) {
     if (pin < NUM_GPIO_PINS) gpio_driven_mask &= ~(1u << (uint32_t)pin);
 }
 
+/* What stands behind the input buffers: 0 while a buffer is off. The RP2040
+ * has GPIO 0-29; RP2350 mode keeps all 48 pins (the RP2350B; the emulator does
+ * not tell the A package apart). */
+static uint64_t gpio_buffered(void) {
+    uint32_t hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+    uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
+    return (gpio_effective_pins() | (uint64_t)hi << 32) & gpio_input_on & exist;
+}
+
+void gpio_set_wired(int wired) {
+    gpio_wired = wired;
+    for (uint32_t pin = 0; pin < NUM_GPIO_PINS; pin++) gpio_undriven(pin);
+    gpio_seen = gpio_buffered();
+}
+
 /* Force an input-latch level with no edge/IRQ side effects: models a
  * slave device pulling an open-drain line (bit-bang I2C ACK/data bits).
  * Unlike gpio_set_input_pin (board lines: fires GPIO IRQs), this is
@@ -92,20 +155,14 @@ void gpio_inject_level(uint8_t pin, uint8_t value) {
     if (pin >= 32) return;
     uint32_t mask = 1u << (uint32_t)pin;
     if (gpio_driven_mask & mask) return;
-    if (value) gpio_state.gpio_in |= mask;
-    else gpio_state.gpio_in &= ~mask;
+    gpio_from_outside(pin, value);
+    gpio_seen = (gpio_seen & ~(uint64_t)mask) | (gpio_buffered() & mask);
 }
 
 /* Sync the IN latch to the OUT latch for pins becoming outputs (mask).
  * Real silicon: IN reads the driven pad for output pins. Without this, a
  * pin left high in IN by an earlier input phase shadows the new OUT level
  * through the OE-gated effective rule and bit-banged CS never asserts.
- * No INTR/edge side effects: direction changes are not transitions.
- * NOTE: gpio_reset() memsets state to 0, but the IN pull for undriven
- * pins must read HIGH (pull-up): the reset default below sets IN=1 for
- * all pins, and the attach path re-syncs CS/RST to their driven levels.
- * The earlier default (IN=0) is what wedged CS low after the first
- * OUT_SET: OE_SET synced IN:=OUT(0) over the pulled-high attach state.
  * Driven input pins are excluded (see gpio_driven_mask). */
 static void gpio_sync_in_to_out(uint32_t mask) {
     uint32_t m = mask & ~gpio_driven_mask;
@@ -121,28 +178,23 @@ void gpio_init(void) {
 void gpio_reset(void) {
     memset(&gpio_state, 0, sizeof(gpio_state_t));
     gpio_driven_mask = 0;
+    gpio_given = gpio_outside = gpio_seen = 0;
     gpio_bank0_line[0] = gpio_bank0_line[1] = 0;
 
     /* No function until firmware selects one: FUNCSEL is 0x1F (RP2040
      * datasheet 2.19.6.1, RP2350 9.11.1). The pad has its pull-down, 4 mA and
      * the Schmitt trigger; its input is on in the RP2040 (0x56) except for
      * the ADC pins of version B2 (0x16), off and the pad isolated in the
-     * RP2350 (0x116; 9.3 "Pads ... reset state"). */
+     * RP2350 (0x116; 9.3 "Pads ... reset state"). All pins are inputs (OE is
+     * 0) and stand at the pull-down (gpio_undriven). */
     gpio_input_on = 0;
+    gpio_state.gpio_in = gpio_wired ? 0u : 0xFFFFFFFFu;
     for (uint32_t i = 0; i < NUM_GPIO_PINS; i++) {
         gpio_state.pins[i].ctrl = GPIO_FUNC_NULL;
         gpio_state.pads[i] = membus_rp2350_mode ? 0x116u : i >= 26 && i < 30 ? 0x16u : 0x56u;
         gpio_pad_changed(i);
     }
-
-    /* All pins start as inputs (OE=0) with pull-ups: undriven IN
-     * reads HIGH (0x3E-style QSPI default, pads PUE=1). IN=0 here is
-     * what wedged bit-banged CS: the attach OE_SET synced IN:=OUT(0)
-     * over the idle-high state and every later OUT_SET reasserted
-     * against a stale-low IN latch. */
-    gpio_state.gpio_oe = 0x00000000;
-    gpio_state.gpio_out = 0x00000000;
-    gpio_state.gpio_in = 0xFFFFFFFF;
+    gpio_seen = gpio_buffered();
     gpio_state.voltage_select = 0x00000001;  /* L5: default 3V3 bank voltage */
 }
 
@@ -163,24 +215,25 @@ static inline uint32_t gpio_nibble_spread(uint32_t b) {
     return x;
 }
 
-/* The level bits follow the current pin levels; the latched edge bits
- * stay. Recomputed on every check, so neither an edge acknowledge nor a
- * path that changes a level without an edge leaves them stale. The
- * RP2040 has GPIO 0-29: the INTR3 fields of 30 and 31 are reserved and
- * read 0 (RP2040 datasheet 2.19.6.1, INTR3). RP2350 mode keeps all 48
- * pins (the RP2350B; the emulator does not tell the A package apart). */
+/* The level bits follow what stands behind the input buffers, and a change
+ * since the last check latches the bit of its edge, whatever made it: the
+ * outside, an output, a pull or the buffer itself, which reads 0 while it is
+ * off. The RP2040 has GPIO 0-29: the INTR3 fields of 30 and 31 are reserved
+ * and read 0 (RP2040 datasheet 2.19.6.1, INTR3). */
 static void gpio_refresh_levels(void) {
-    uint64_t pins = (uint64_t)gpio_effective_pins() |
-                    ((uint64_t)((gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                                (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi)) << 32);
+    uint64_t pins = gpio_buffered();
+    uint64_t changed = pins ^ gpio_seen;
     uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
+    gpio_seen = pins;
     for (int reg = 0; reg < 6; reg++) {
         uint32_t v = (uint32_t)(pins >> (reg * 8)) & 0xFFu;
+        uint32_t c = (uint32_t)(changed >> (reg * 8)) & 0xFFu;
         uint32_t present = gpio_nibble_spread((uint32_t)(exist >> (reg * 8))) * 0xFu;
-        uint32_t level_bits = (gpio_nibble_spread(v) * GPIO_INTR_LEVEL_HIGH) |
-                              (gpio_nibble_spread(~v) * GPIO_INTR_LEVEL_LOW);
-        gpio_state.intr[reg] = ((gpio_state.intr[reg] & GPIO_INTR_EDGE_BITS) | level_bits)
-                               & present;
+        uint32_t bits = (gpio_nibble_spread(v) * GPIO_INTR_LEVEL_HIGH) |
+                        (gpio_nibble_spread(~v) * GPIO_INTR_LEVEL_LOW) |
+                        (gpio_nibble_spread(c & v) * GPIO_INTR_EDGE_HIGH) |
+                        (gpio_nibble_spread(c & ~v) * GPIO_INTR_EDGE_LOW);
+        gpio_state.intr[reg] = ((gpio_state.intr[reg] & GPIO_INTR_EDGE_BITS) | bits) & present;
     }
 }
 
@@ -240,38 +293,6 @@ void gpio_irq_exception_return(int core, uint32_t vector) {
     uint32_t irq = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
     if (vector == 16u + irq && gpio_irq_line_up(core))
         nvic_signal_irq_core(core, irq);
-}
-
-/*
- * Detect GPIO edge/level events by comparing old and new pin values.
- * Sets INTR bits: per pin 4 bits = [edge_high, edge_low, level_high, level_low]
- * Level interrupts are continuously asserted while the pin is at that level.
- * Edge interrupts are latched (W1C) when a transition occurs.
- */
-static void gpio_detect_events(uint32_t old_pins, uint32_t new_pins) {
-    /* Level bits are not latched: gpio_check_irq recomputes them from the
-     * current pins. Detect edges from changed pins (iterate only set bits,
-     * safe for 0-31) */
-    uint32_t changed = old_pins ^ new_pins;
-    while (changed) {
-        int pin = __builtin_ctz(changed);
-        changed &= changed - 1;
-        {
-            int reg = pin / 8;
-            int bit = pin % 8;
-            uint32_t shift = (uint32_t)bit * 4u;
-            int new_val = (int)((new_pins >> (uint32_t)pin) & 1u);
-            if (new_val) {
-                /* Rising edge */
-                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_HIGH << shift);
-            } else {
-                /* Falling edge */
-                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_LOW << shift);
-            }
-        }
-    }
-
-    gpio_check_irq();
 }
 
 /* Compute effective pin values (what SIO_GPIO_IN would return).
@@ -465,8 +486,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
         uint32_t old_pins = gpio_effective_pins();
         uint32_t old_out = gpio_state.gpio_out;
         uint32_t old_oe = gpio_state.gpio_oe;
-        uint32_t old_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+        uint32_t old_oe_hi = gpio_state.gpio_oe_hi;
         switch (addr) {
             case SIO_GPIO_OUT: {
                 uint32_t old = gpio_state.gpio_out;
@@ -557,51 +577,19 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     } else if (off == 0x1C) { /* HI_OE_XOR */
                         gpio_state.gpio_oe_hi ^= m;
                     }
-                    /* edge detect for hi pins into intr[4..5] */
-                    {
-                        uint32_t new_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
-                        uint32_t chg = old_hi ^ new_hi;
-                        while (chg) {
-                            int b = __builtin_ctz(chg);
-                            chg &= chg - 1;
-                            int pin = 32 + b;
-                            int reg = pin / 8;
-                            int bit = pin % 8;
-                            uint32_t shift = (uint32_t)bit * 4u;
-                            if ((new_hi >> (uint32_t)b) & 1u)
-                                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_HIGH << shift);
-                            else
-                                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_LOW << shift);
-                            /* recompute level bits for this bank */
-                            gpio_state.intr[reg] &= ~((0x3u) << shift);
-                            if ((new_hi >> (uint32_t)b) & 1u)
-                                gpio_state.intr[reg] |= (GPIO_INTR_LEVEL_HIGH << shift);
-                            else
-                                gpio_state.intr[reg] |= (GPIO_INTR_LEVEL_LOW << shift);
-                        }
-                        if (old_hi != new_hi) gpio_check_irq();
-                    }
                 }
                 break;
         }
-        /* Open-drain release restore + bit-bang I2C slave bridge.
-         * Real silicon with pulls-up returns a released line HIGH;
-         * without this the IN latch keeps the last driven level and
-         * soft-I2C masters (MicroPython scan) can neither see their
-         * own STOP nor sample a slave ACK (and burn 50ms timeouts
-         * polling a stuck-low clock). The restore is unconditional
-         * silicon fidelity; only the slave observer is gated on
-         * attached I2C devices, so a bare board keeps no extra ACKs. */
-        {
-            uint32_t released = old_oe & ~gpio_state.gpio_oe;
-            if (released) {
-                gpio_state.gpio_in |= (released & ~gpio_driven_mask);
-            }
-            i2c_bb_observe(old_pins, gpio_effective_pins());
-        }
-        /* Detect edge/level events from pin value changes */
-        gpio_detect_events(old_pins, gpio_effective_pins());
+        /* A released line returns to its pull or to the level from outside:
+         * without this the IN latch keeps the last driven level and soft-I2C
+         * masters (MicroPython scan) can neither see their own STOP nor
+         * sample a slave ACK (and burn 50ms timeouts polling a stuck-low
+         * clock). The slave observer is gated on attached I2C devices, so a
+         * bare board keeps no extra ACKs. */
+        gpio_released(old_oe & ~gpio_state.gpio_oe & ~gpio_driven_mask, 0);
+        gpio_released(old_oe_hi & ~gpio_state.gpio_oe_hi, 32);
+        i2c_bb_observe(old_pins, gpio_effective_pins());
+        gpio_check_irq();
         /* pico-eth CSn/RSTn watch: firmware bit-bangs these via OUT with
          * OE set (gpio_set_dir OUT + gpio_put), so the effective level
          * is the driven level. */
@@ -791,6 +779,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     break;
             }
             gpio_pad_changed(pin_idx);
+            gpio_check_irq();
             PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
 #ifdef __EMSCRIPTEN__
             extern void picoemu_bridge_pwm_changed(void);
@@ -814,7 +803,6 @@ void gpio_write32(uint32_t addr, uint32_t val) {
 void gpio_set_pin(uint8_t pin, uint8_t value) {
     if (pin >= NUM_GPIO_PINS) return;
     if (pin < 32) {
-        uint32_t old_pins = gpio_effective_pins();
         uint32_t old_out = gpio_state.gpio_out;
         uint32_t old_oe = gpio_state.gpio_oe;
         uint32_t mask = 1u << (uint32_t)pin;
@@ -825,7 +813,7 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
         }
         /* The input of a driven pad follows it, as after a SIO write. */
         if (gpio_state.gpio_oe & mask) gpio_sync_in_to_out(mask);
-        gpio_detect_events(old_pins, gpio_effective_pins());
+        gpio_check_irq();
         PICOEMU_BRIDGE_GPIO(old_out, old_oe);
         /* pico-eth CSn/RSTn watch (PIO writes land here). */
         if ((pin == 17 || pin == 20) && w5500_board_enabled()) {
@@ -840,28 +828,9 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
             w6300_board_gpio_write(22, (eff >> 22) & 1u);
         }
     } else {
-        uint32_t b = (uint32_t)pin - 32u;
-        uint32_t mask = 1u << b;
-        uint32_t old_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+        uint32_t mask = 1u << ((uint32_t)pin - 32u);
         if (value) gpio_state.gpio_out_hi |= mask;
         else gpio_state.gpio_out_hi &= ~mask;
-        uint32_t new_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
-        /* reuse hi edge logic via direct intr update */
-        uint32_t chg = old_hi ^ new_hi;
-        while (chg) {
-            int bb = __builtin_ctz(chg);
-            chg &= chg - 1;
-            int p = 32 + bb;
-            int reg = p / 8;
-            int bit = p % 8;
-            uint32_t shift = (uint32_t)bit * 4u;
-            if ((new_hi >> (uint32_t)bb) & 1u)
-                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_HIGH << shift);
-            else
-                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_LOW << shift);
-        }
         gpio_check_irq();
     }
 }
@@ -902,46 +871,13 @@ uint32_t gpio_hi_in(void) {
     return hi & (uint32_t)(gpio_input_on >> 32) & 0xFFFFu;
 }
 
+/* A level from outside (a button, CYW43 HOST_WAKE) signals the NVIC like the
+ * changes the guest makes itself. */
 void gpio_set_input_pin(uint8_t pin, uint8_t value) {
     if (pin >= NUM_GPIO_PINS) return;
-    if (pin < 32) {
-        uint32_t old_pins = gpio_effective_pins();
-        uint32_t mask = 1u << (uint32_t)pin;
-        if (value) {
-            gpio_state.gpio_in |= mask;
-        } else {
-            gpio_state.gpio_in &= ~mask;
-        }
-        gpio_detect_events(old_pins, gpio_effective_pins());
-        /* Emulator-driven input change (e.g. CYW43 HOST_WAKE) must
-         * signal NVIC like guest-driven changes do, or level/edge
-         * IRQs (IO_BANK0) never fire. */
-        gpio_check_irq();
-        pwm_input_changed(pin);
-    } else {
-        uint32_t b = (uint32_t)pin - 32u;
-        uint32_t mask = 1u << b;
-        uint32_t old_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
-        if (value) gpio_state.gpio_in_hi |= mask;
-        else gpio_state.gpio_in_hi &= ~mask;
-        uint32_t new_hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                          (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
-        uint32_t chg = old_hi ^ new_hi;
-        while (chg) {
-            int bb = __builtin_ctz(chg);
-            chg &= chg - 1;
-            int p = 32 + bb;
-            int reg = p / 8;
-            int bit = p % 8;
-            uint32_t shift = (uint32_t)bit * 4u;
-            if ((new_hi >> (uint32_t)bb) & 1u)
-                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_HIGH << shift);
-            else
-                gpio_state.intr[reg] |= (GPIO_INTR_EDGE_LOW << shift);
-        }
-        gpio_check_irq();
-    }
+    gpio_from_outside(pin, value);
+    gpio_check_irq();
+    pwm_input_changed(pin);
 }
 
 void gpio_set_direction(uint8_t pin, uint8_t output) {
@@ -955,16 +891,20 @@ void gpio_set_direction(uint8_t pin, uint8_t output) {
             gpio_sync_in_to_out(mask);
         } else {
             gpio_state.gpio_oe &= ~mask;
+            gpio_released(old_oe & mask & ~gpio_driven_mask, 0);
         }
         PICOEMU_BRIDGE_GPIO(old_out, old_oe);
     } else {
+        uint32_t old_oe_hi = gpio_state.gpio_oe_hi;
         uint32_t mask = 1u << ((uint32_t)pin - 32u);
         if (output) {
             gpio_state.gpio_oe_hi |= mask;
         } else {
             gpio_state.gpio_oe_hi &= ~mask;
+            gpio_released(old_oe_hi & mask, 32);
         }
     }
+    gpio_check_irq();
 }
 
 void gpio_set_function(uint8_t pin, uint8_t func) {

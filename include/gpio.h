@@ -118,6 +118,9 @@ uint32_t gpio_effective_pins(void);
  * guest OE/OUT writes can no longer clobber its driven level. */
 void gpio_mark_driven(uint8_t pin);
 void gpio_unmark_driven(uint8_t pin);
+/* A host describes the circuit: a pad without a level from it stands at its
+ * pull. On the bare core free pins are high, as on a bus with pull-ups. */
+void gpio_set_wired(int wired);
 /* Slave-driven line level (bit-bang I2C ACK/data): force the IN latch
  * without edge/IRQ side effects. Skips emulator-driven board lines so
  * a slave can never fight W5500 INTn / CYW43 HOST_WAKE. */
