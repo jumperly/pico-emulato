@@ -190,6 +190,7 @@ void     pio_write32(int pio_num, uint32_t offset, uint32_t val);
 /* Step all enabled state machines in all PIO blocks (call from main loop) */
 void     pio_step(void);
 int      pio_dreq(unsigned request);
+int      pio_irq_line(int pio_num, int n);  /* level of PIOx_IRQ_n */
 void     pio_forced_step(void);
 /* 0 while time may pass without pio_step: no state machine can do anything
  * before a register, a FIFO, an IRQ flag or a pin changes. */

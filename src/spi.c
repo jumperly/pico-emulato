@@ -143,10 +143,12 @@ static void spi_update_irq(int spi_num) {
         s->ris &= ~SPI_INT_RX;
     }
 
-    if (s->ris & s->imsc) {
+    if (spi_irq_line(spi_num)) {
         nvic_signal_rp2350_irq(spi_num == 0 ? IRQ_SPI0_IRQ : IRQ_SPI1_IRQ);
     }
 }
+
+int spi_irq_line(int spi_num) { return (spi_state[spi_num].ris & spi_state[spi_num].imsc) != 0; }
 
 /* ========================================================================
  * Register access

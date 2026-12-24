@@ -112,6 +112,9 @@
 #define PLL_CS_LOCK             (1u << 31)
 
 /* Watchdog (0x40058000) */
+/* The bootrom's reboot(): the watchdog resets the chip in `us` microseconds. */
+void watchdog_reboot_in(uint32_t us);
+
 #define WATCHDOG_BASE           0x40058000
 #define WATCHDOG_CTRL           (WATCHDOG_BASE + 0x00)
 #define WATCHDOG_LOAD           (WATCHDOG_BASE + 0x04)

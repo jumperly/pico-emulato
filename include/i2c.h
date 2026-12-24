@@ -142,6 +142,8 @@ extern i2c_state_t i2c_state[2];
 void i2c_init(void);
 uint32_t i2c_read32(int i2c_num, uint32_t offset);
 void i2c_write32(int i2c_num, uint32_t offset, uint32_t val);
+/* Level of the controller's interrupt. */
+int i2c_irq_line(int i2c_num);
 int i2c_match(uint32_t addr);
 
 /* Attach a device to an I2C bus at the given 7-bit address */

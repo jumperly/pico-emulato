@@ -54,6 +54,7 @@ void timer_tick(uint32_t cycles);  /* Update timer based on CPU cycles */
 uint32_t timer_next_wakeup_us(void);  /* µs until next armed alarm (WFI fast-forward) */
 uint32_t timer_read32(uint32_t addr);
 void timer_write32(uint32_t addr, uint32_t val);
+int timer_irq_line(int i);         /* level of TIMER_IRQ_i */
 
 extern timer_state_t timer_state;
 

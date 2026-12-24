@@ -107,6 +107,8 @@ void gpio_write32(uint32_t addr, uint32_t val);
 void gpio_set_pin(uint8_t pin, uint8_t value);
 uint8_t gpio_get_pin(uint8_t pin);
 void gpio_set_input_pin(uint8_t pin, uint8_t value);
+int gpio_input_level(uint8_t pin);
+uint32_t gpio_hi_in(void);
 void gpio_set_direction(uint8_t pin, uint8_t output);
 void gpio_set_function(uint8_t pin, uint8_t func);
 /* Effective pin levels (OUT iff OE, else IN; driven inputs always IN).

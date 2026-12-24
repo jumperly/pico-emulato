@@ -9,6 +9,11 @@
 #include <stdio.h>
 #include "rp2350_rv/rp2350_periph.h"
 #include "rp2350_rv/rp2350_memmap.h"
+#include "emulator.h"
+#include "nvic.h"
+
+static void powman_init(rp2350_powman_state_t *p);
+static void otp_init(rp2350_otp_state_t *o);
 
 /* ========================================================================
  * Initialization
@@ -29,17 +34,13 @@ void rp2350_periph_init(rp2350_periph_state_t *state, int for_arm) {
     state->ticks.ctrl[3] = 1;  /* TIMER1 enabled */
     state->ticks.ctrl[4] = 1;  /* WATCHDOG enabled */
 
-    /* POWMAN: default power state (all domains on) */
-    state->powman.state = 0x0000000F;  /* All domains powered */
-    state->powman.vreg_ctrl = 0x000000B1;  /* Default VREG (1.1V, enabled) */
-    state->powman.bod_ctrl = 0x00000091;   /* Default BOD (enabled) */
+    powman_init(&state->powman);
 
     /* QMI: default flash read command (03h, standard SPI) */
     state->qmi.m0_rcmd = 0x03000000;
     state->qmi.direct_csr = 0x01;  /* EN=1 */
 
-    /* OTP: unprogrammed (all 0xFFFF) */
-    memset(state->otp.data, 0xFF, sizeof(state->otp.data));
+    otp_init(&state->otp);
 
     /* BOOTRAM: cleared */
     memset(state->bootram, 0, BOOTRAM_SIZE);
@@ -72,7 +73,7 @@ int rp2350_periph_match(uint32_t addr) {
     /* OTP controller */
     if (base >= RP2350_OTP_BASE && base < RP2350_OTP_BASE + 0x100) return 1;
     /* OTP data */
-    if (addr >= RP2350_OTP_DATA_BASE && addr < RP2350_OTP_DATA_BASE + OTP_NUM_ROWS * 4) return 1;
+    if (addr >= RP2350_OTP_DATA_BASE && addr < RP2350_OTP_DATA_BASE + OTP_DATA_SIZE) return 1;
     /* BOOTRAM scratch plus adjacent bootrom-owned registers */
     if (addr >= RP2350_BOOTRAM_BASE && addr < RP2350_BOOTRAM_BASE + BOOTRAM_REGS_END) return 1;
     /* TIMER1 */
@@ -116,36 +117,153 @@ static void ticks_write(rp2350_ticks_state_t *t, uint32_t offset, uint32_t val) 
 
 /* ========================================================================
  * POWMAN (0x40100000)
+ *
+ * Registers up to DBGCONFIG (0xAC) take 16 bits, and only with the password
+ * 0x5AFE in the upper half of the write; SCRATCH, BOOT and the interrupt
+ * registers are plain (RP2350 datasheet 6.4). The always-on timer counts
+ * milliseconds of the LPOSC (32.768 kHz) or the XOSC (12 MHz) through a 16.16
+ * divider (12.10). The voltage regulator, the brown-out detector, the ticks
+ * from a GPIO and the power-down of the domains have no model: their registers
+ * read back.
  * ======================================================================== */
 
-static uint32_t powman_read(rp2350_powman_state_t *p, uint32_t offset) {
-    switch (offset) {
-    case 0x00: return p->vreg_ctrl;
-    case 0x04: return p->vreg_ctrl | 0x00001000;  /* VREG_STATUS: ROK=1 */
-    case 0x08: return p->bod_ctrl;
-    case 0x0C: return p->bod_ctrl | 0x00001000;   /* BOD_STATUS: OK=1 */
-    case 0x10: return p->state;
-    case 0x50: return (uint32_t)p->timer;
-    case 0x54: return p->timer_hi;
-    case 0x60: return p->inte;
-    case 0x64: return p->intf;
-    case 0x68: return p->ints;
-    default:
-        if (offset / 4 < 32) return p->regs[offset / 4];
-        return 0;
+enum {
+    PM_BADPASSWD = 0x00, PM_VREG_STS = 0x08, PM_STATE = 0x38,
+    PM_LPOSC_KHZ = 0x50, PM_XOSC_KHZ = 0x58, PM_SET_TIME = 0x60,
+    PM_READ_UPPER = 0x70, PM_READ_LOWER = 0x74, PM_ALARM_TIME = 0x78,
+    PM_TIMER = 0x88, PM_LAST_PWRUP = 0xA0, PM_DBGCONFIG = 0xAC,
+    PM_INTR = 0xE0, PM_INTE = 0xE4, PM_INTF = 0xE8, PM_INTS = 0xEC,
+};
+/* TIMER */
+#define PM_RUN          (1u << 1)
+#define PM_CLEAR        (1u << 2)
+#define PM_ALARM_ENAB   (1u << 4)
+#define PM_ALARM        (1u << 6)
+#define PM_USE_LPOSC    (1u << 8)
+#define PM_USE_XOSC     (1u << 9)
+#define PM_USING_XOSC   (1u << 16)
+#define PM_USING_LPOSC  (1u << 17)
+#define PM_TIMER_RW     0x2033u  /* USE_GPIO_1HZ, PWRUP_ON_ALARM, ALARM_ENAB, RUN, NONSEC_WRITE */
+#define PM_INT_TIMER    (1u << 1)
+
+#define PM_REG(p, offset) ((p)->regs[(offset) / 4u])
+
+static void powman_init(rp2350_powman_state_t *p) {
+    static const struct { uint32_t offset, val; } reset[] = {
+        { 0x04, 0x8050 }, { PM_VREG_STS, 0x10 }, { 0x0C, 0xB0 }, { 0x10, 0xB4 }, { 0x14, 0xB0 },
+        { 0x1C, 0xB1 }, { 0x20, 0xB0 }, { 0x24, 0xB1 }, { 0x28, 0x203 },
+        { POWMAN_CHIP_RESET, 1u << 16 /* HAD_POR */ }, { 0x34, 0x1011F0 }, { 0x3C, 0x40 },
+        { 0x40, 0x2011 }, { 0x44, 0x3F }, { 0x48, 0x3F },
+        { PM_LPOSC_KHZ, 32 }, { PM_LPOSC_KHZ + 4, 0xC49C }, { PM_XOSC_KHZ, 12000 },
+    };
+    memset(p, 0, sizeof(*p));
+    for (unsigned i = 0; i < sizeof(reset) / sizeof(reset[0]); i++)
+        PM_REG(p, reset[i].offset) = reset[i].val;
+}
+
+/* SET_TIME and ALARM_TIME: four registers of 16 bits, the upper ones first */
+static uint64_t powman_time(const rp2350_powman_state_t *p, uint32_t offset) {
+    uint64_t time = 0;
+    for (uint32_t i = 0; i < 4; i++) time = time << 16 | PM_REG(p, offset + 4 * i);
+    return time;
+}
+
+static uint32_t powman_ints(const rp2350_powman_state_t *p) {
+    uint32_t intr = PM_REG(p, PM_TIMER) & PM_ALARM ? PM_INT_TIMER : 0u;
+    return (intr | PM_REG(p, PM_INTF)) & PM_REG(p, PM_INTE);
+}
+
+/* The alarm stays due while the time is not before it. */
+static void powman_update(rp2350_powman_state_t *p) {
+    const uint32_t on = PM_RUN | PM_ALARM_ENAB;
+    if ((PM_REG(p, PM_TIMER) & on) == on && p->time_ms >= powman_time(p, PM_ALARM_TIME))
+        PM_REG(p, PM_TIMER) |= PM_ALARM;
+    uint32_t ints = powman_ints(p);
+    for (int c = 0; c < 2; c++) {
+        nvic_set_line(c, RP2350_IRQ_POWMAN_IRQ_POW, (ints & ~PM_INT_TIMER) != 0);
+        nvic_set_line(c, RP2350_IRQ_POWMAN_IRQ_TIMER, (ints & PM_INT_TIMER) != 0);
     }
 }
 
-static void powman_write(rp2350_powman_state_t *p, uint32_t offset, uint32_t val) {
+static void powman_tick(rp2350_powman_state_t *p, uint32_t us) {
+    if (!(PM_REG(p, PM_TIMER) & PM_RUN)) return;
+    uint32_t khz = p->xosc ? PM_XOSC_KHZ : PM_LPOSC_KHZ;
+    uint64_t divider = (uint64_t)PM_REG(p, khz) << 16 | PM_REG(p, khz + 4);
+    if (!divider) return;
+    /* the source's kHz in 16.16, for each microsecond */
+    p->phase += us * (p->xosc ? 12000ull << 16 : 32ull << 16 | 0xC49Cu);
+    uint64_t ms = divider * 1000u;
+    if (p->phase < ms) return;
+    p->time_ms += p->phase / ms;
+    p->phase %= ms;
+    powman_update(p);
+}
+
+static uint32_t powman_read(const rp2350_powman_state_t *p, uint32_t offset) {
+    uint32_t val = PM_REG(p, offset);
     switch (offset) {
-    case 0x00: p->vreg_ctrl = val; break;
-    case 0x08: p->bod_ctrl = val; break;
-    case 0x60: p->inte = val; break;
-    case 0x64: p->intf = val; break;
+    case PM_READ_UPPER: return (uint32_t)(p->time_ms >> 32);
+    case PM_READ_LOWER: return (uint32_t)p->time_ms;
+    case PM_TIMER:
+        return val & PM_RUN ? val | (p->xosc ? PM_USING_XOSC : PM_USING_LPOSC) : val;
+    case PM_INTR: return PM_REG(p, PM_TIMER) & PM_ALARM ? PM_INT_TIMER : 0;
+    case PM_INTS: return powman_ints(p);
+    default: return val;
+    }
+}
+
+static void powman_write_timer(rp2350_powman_state_t *p, uint32_t next, int clear_alarm) {
+    uint32_t cur = PM_REG(p, PM_TIMER);
+    if (next & PM_CLEAR) p->time_ms = p->phase = 0;
+    if (next & PM_USE_LPOSC) p->xosc = 0;
+    if (next & PM_USE_XOSC) p->xosc = 1;
+    if ((next & PM_RUN) && !(cur & PM_RUN)) {
+        p->time_ms = powman_time(p, PM_SET_TIME);
+        p->phase = 0;
+    }
+    PM_REG(p, PM_TIMER) = (next & PM_TIMER_RW) | (clear_alarm ? 0u : cur & PM_ALARM);
+}
+
+/* `alias`: the atomic access of the address, 0 or 0x1000 XOR, 0x2000 SET, 0x3000 CLR */
+static void powman_write(rp2350_powman_state_t *p, uint32_t offset, uint32_t val, uint32_t alias) {
+    uint32_t cur = PM_REG(p, offset);
+    if (offset <= PM_DBGCONFIG) {
+        if (val >> 16 != 0x5AFEu) {
+            PM_REG(p, PM_BADPASSWD) = 1;
+            return;
+        }
+        val &= 0xFFFFu;
+    }
+    uint32_t next = alias == 0x1000u ? cur ^ val : alias == 0x2000u ? cur | val
+                  : alias == 0x3000u ? cur & ~val : val;
+    switch (offset) {
+    case PM_BADPASSWD:
+        if (val & 1u) PM_REG(p, offset) = 0;
+        return;
+    case PM_VREG_STS: case PM_READ_UPPER: case PM_READ_LOWER: case PM_LAST_PWRUP:
+    case PM_INTR: case PM_INTS:
+        return;
+    case PM_STATE: {
+        /* A set bit of REQ asks to power a domain down. The memories follow at
+         * once; the switched core waits for the processors to sleep and stays
+         * on here (WAITING). */
+        uint32_t req = next >> 4 & 0xFu;
+        PM_REG(p, offset) = req << 4 | (req & 8u ? cur & 0xFu : req) | (req & 8u ? 1u << 12 : 0u);
+        return;
+    }
+    case PM_TIMER:
+        powman_write_timer(p, next, (val & PM_ALARM) && alias != 0x2000u);
+        break;
+    case PM_INTE: case PM_INTF:
+        PM_REG(p, offset) = next & 0xFu;
+        break;
     default:
-        if (offset / 4 < 32) p->regs[offset / 4] = val;
+        if (offset >= PM_SET_TIME && offset < PM_READ_UPPER && (PM_REG(p, PM_TIMER) & PM_RUN))
+            return;  /* "can only be written when the AON Timer is stopped" */
+        PM_REG(p, offset) = offset <= PM_DBGCONFIG ? (cur & 0xFFFF0000u) | (next & 0xFFFFu) : next;
         break;
     }
+    powman_update(p);
 }
 
 /* ========================================================================
@@ -197,15 +315,35 @@ static void qmi_write(rp2350_qmi_state_t *q, uint32_t offset, uint32_t val) {
 
 /* ========================================================================
  * OTP (0x40120000 control, 0x40130000 data readout)
+ *
+ * The rows a chip leaves the factory with (RP2350 datasheet 13.10); the others
+ * are blank and read 0. The chip id is the one of the bootrom's get_sys_info.
  * ======================================================================== */
 
+static void otp_init(rp2350_otp_state_t *o) {
+    static const uint16_t rows[] = {
+        0x0001, 0x2350, 0x0001, 0x0000,                         /* CHIPID0-3 */
+        0x5D1C, 0x83E7, 0x2A90, 0xF46B, 0x0C35, 0xB7D2, 0x619E, 0xE84F, /* RANDID0-7 */
+    };
+    memset(o, 0, sizeof(*o));
+    memcpy(o->data, rows, sizeof(rows));
+    o->data[0x010] = 11000;  /* ROSC_CALIB, kHz */
+    o->data[0x011] = 32768;  /* LPOSC_CALIB, Hz */
+    o->data[0x018] = 30;     /* NUM_GPIOS */
+}
+
+/* 0x40130000: two rows a word, corrected by their ECC; 0x40134000: one raw
+ * row a word (its ECC bits read 0 here); 0x40138000 and 0x4013C000: the same
+ * two, guarded (13.1). */
+static uint32_t otp_data_read(const rp2350_otp_state_t *o, uint32_t offset) {
+    uint32_t word = (offset & 0x3FFFu) / 4u;
+    if (offset & 0x4000u) return o->data[word];
+    if (word >= OTP_NUM_ROWS / 2) return 0;
+    return o->data[2 * word] | (uint32_t)o->data[2 * word + 1] << 16;
+}
+
 static uint32_t otp_read(rp2350_otp_state_t *o, uint32_t addr) {
-    if (addr >= RP2350_OTP_DATA_BASE) {
-        /* Data readout: each row is 32-bit aligned, returns 16-bit data in low halfword */
-        uint32_t row = (addr - RP2350_OTP_DATA_BASE) / 4;
-        if (row < OTP_NUM_ROWS) return o->data[row];
-        return 0;
-    }
+    if (addr >= RP2350_OTP_DATA_BASE) return otp_data_read(o, addr - RP2350_OTP_DATA_BASE);
     /* Controller registers */
     uint32_t offset = (addr - RP2350_OTP_BASE) & 0xFFF;
     if (offset / 4 < 32) return o->ctrl_regs[offset / 4];
@@ -364,6 +502,18 @@ void rp2350_timer1_tick(rp2350_periph_state_t *state, uint32_t us) {
     }
 }
 
+int rp2350_timer1_irq_line(int i) {
+    const rp2350_periph_state_t *state = membus_rp2350_periph;
+    if (!state) return 0;
+    const rp2350_timer1_state_t *t = &state->timer1;
+    return (int)((t->intr | t->intf) & t->inte) >> i & 1;
+}
+
+void rp2350_periph_tick(rp2350_periph_state_t *state, uint32_t us) {
+    rp2350_timer1_tick(state, us);
+    powman_tick(&state->powman, us);
+}
+
 uint32_t rp2350_timer1_next_wakeup_us(rp2350_periph_state_t *state) {
     rp2350_timer1_state_t *t;
     uint32_t now, best = 0xFFFFFFFF;
@@ -411,7 +561,7 @@ uint32_t rp2350_periph_read32(rp2350_periph_state_t *state, uint32_t addr) {
     /* OTP controller + data */
     if (base >= RP2350_OTP_BASE && base < RP2350_OTP_BASE + 0x100)
         return otp_read(&state->otp, base);
-    if (addr >= RP2350_OTP_DATA_BASE && addr < RP2350_OTP_DATA_BASE + OTP_NUM_ROWS * 4)
+    if (addr >= RP2350_OTP_DATA_BASE && addr < RP2350_OTP_DATA_BASE + OTP_DATA_SIZE)
         return otp_read(&state->otp, addr);
 
     /* BOOTRAM scratch plus adjacent bootrom registers */
@@ -469,6 +619,16 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
      * same rule as the shared RP2040 timer path in membus.c). */
     uint32_t alias = addr & 0x3000u;
     uint32_t base = addr & ~0x3000u;
+
+    /* POWMAN looks for its password before the bits are combined. */
+    if (base >= RP2350_POWMAN_BASE && base < RP2350_POWMAN_BASE + 0x100) {
+        powman_write(&state->powman, base - RP2350_POWMAN_BASE, val, alias);
+        return;
+    }
+    /* The rows of the OTP are read-only, and their addresses use the bits of
+     * the aliases. */
+    if (addr >= RP2350_OTP_DATA_BASE && addr < RP2350_OTP_DATA_BASE + OTP_DATA_SIZE) return;
+
     if (alias == 0x2000u) {  /* SET: cur | val */
         uint32_t cur = rp2350_periph_read32(state, base);
         /* INTR has no SET meaning; INTE/INTF/ARMED do. Guard INTR. */
@@ -496,12 +656,6 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
     /* TICKS */
     if (base >= RP2350_TICKS_BASE && base < RP2350_TICKS_BASE + 0x100) {
         ticks_write(&state->ticks, base - RP2350_TICKS_BASE, val);
-        return;
-    }
-
-    /* POWMAN */
-    if (base >= RP2350_POWMAN_BASE && base < RP2350_POWMAN_BASE + 0x100) {
-        powman_write(&state->powman, base - RP2350_POWMAN_BASE, val);
         return;
     }
 

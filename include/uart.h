@@ -97,6 +97,8 @@ void uart_advance(uint32_t cycles);
 /* Register access */
 uint32_t uart_read32(int uart_num, uint32_t offset);
 void uart_write32(int uart_num, uint32_t offset, uint32_t val);
+/* Level of the controller's interrupt. */
+int uart_irq_line(int uart_num);
 
 /* Check if address is in UART space, returns 0 or 1 for uart_num, -1 if not */
 int uart_match(uint32_t addr);

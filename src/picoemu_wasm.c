@@ -725,7 +725,15 @@ static void picoemu_watchdog_reboot(void) {
         host_retired_offset[1] += cores[1].step_count;
     }
     clocks_state.wdog_ctrl &= ~(1u << 31);
+    /* POWMAN is always on: its timer, scratch and alarm outlive the reset. */
+    rp2350_periph_state_t *periph = current_arch == ARCH_M33 ? membus_rp2350_periph : NULL;
+    static rp2350_powman_state_t powman;
+    if (periph) powman = periph->powman;
     reset_runtime_peripherals();
+    if (periph) {
+        periph->powman = powman;
+        periph->powman.regs[POWMAN_CHIP_RESET / 4] = POWMAN_HAD_WATCHDOG_RESET;
+    }
     if (host_buses) {
         memcpy(clocks_state.wdog_scratch, scratch, sizeof(scratch));
         clocks_state.wdog_reason = reason;
@@ -856,7 +864,7 @@ int picoemu_step(int n_instructions) {
                 uint32_t t0 = timer_state.intr;
                 uint32_t t1 = rv_bus.periph.timer1.intr;
                 timer_tick(1);
-                rp2350_timer1_tick(&rv_bus.periph, 1);
+                rp2350_periph_tick(&rv_bus.periph, 1);
                 /* TIMER alarms have no CLINT line: bridge fresh edges so
                  * SDK alarm-pool sleep (TIMER + WFI) can wake the hart. */
                 if ((timer_state.intr & ~t0) != 0)
@@ -980,7 +988,7 @@ int picoemu_step(int n_instructions) {
                     rtc_tick(chunk_us);
                 }
                 if (membus_rp2350_mode && membus_rp2350_periph) {
-                    rp2350_timer1_tick((rp2350_periph_state_t *)membus_rp2350_periph,
+                    rp2350_periph_tick((rp2350_periph_state_t *)membus_rp2350_periph,
                                        chunk_us);
                 }
                 for (int c = 0; c < ncores; c++) {
@@ -1032,6 +1040,7 @@ int picoemu_step(int n_instructions) {
                  * cycles elapses before returning to the circuit. */
                 uint64_t cycles = global_cycle_count - before_cycles;
                 watchdog_advance(cycles, timing_config.cycles_per_us);
+                dma_pace(cycles);
                 if (pio_has_work() || dma_has_work() || adc_has_work()) {
                     if (!cycles) pio_forced_step();
                     for (uint64_t c = 0; c < cycles; ++c) {

@@ -368,6 +368,21 @@ void watchdog_write(uint32_t addr, uint32_t val, uint32_t alias) {
     }
 }
 
+void watchdog_reboot_in(uint32_t us) {
+    if (!us) {
+        clocks_state.wdog_reason = 2;
+        watchdog_reboot_pending = 1;
+        return;
+    }
+    rp2350_periph_state_t *p = (rp2350_periph_state_t *)membus_rp2350_periph;
+    if (membus_rp2350_mode && p) {
+        p->ticks.ctrl[RP2350_TICK_WATCHDOG] = 1;
+        if (!p->ticks.cycles[RP2350_TICK_WATCHDOG]) p->ticks.cycles[RP2350_TICK_WATCHDOG] = 12;
+    }
+    clocks_state.wdog_load = clocks_state.wdog_remaining = us < 0xFFFFFFu ? us : 0xFFFFFFu;
+    clocks_state.wdog_ctrl |= 1u << 30;
+}
+
 uint64_t clocks_ref_ticks(unsigned gen, uint64_t *phase, uint64_t sys_cycles,
                           uint32_t sys_mhz) {
     uint32_t divider;

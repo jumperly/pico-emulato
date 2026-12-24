@@ -35,6 +35,10 @@ void timer_reset(void) {
     timer_state.paused = 0;    /* Timer running */
 }
 
+int timer_irq_line(int i) {
+    return (int)((timer_state.intr | timer_state.intf) & timer_state.inte) >> i & 1;
+}
+
 /* Fire alarm i: set INTR, disarm, signal NVIC (INTS = (INTR | INTF) & INTE) */
 static void timer_fire_alarm(int i) {
     timer_state.intr |= (1 << i);

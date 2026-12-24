@@ -1409,7 +1409,7 @@ skip_fuse:
                 uint32_t t0 = timer_state.intr;
                 uint32_t t1 = rv_bus.periph.timer1.intr;
                 timer_tick(1);
-                rp2350_timer1_tick(&rv_bus.periph, 1);
+                rp2350_periph_tick(&rv_bus.periph, 1);
                 /* TIMER alarms have no CLINT line: bridge fresh edges so
                  * SDK alarm-pool sleep (TIMER + WFI) can wake the hart. */
                 if ((timer_state.intr & ~t0) != 0)

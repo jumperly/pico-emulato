@@ -56,10 +56,12 @@ static uint32_t usb_compute_intr(void) {
     return intr;
 }
 
+int usb_irq_line(void) {
+    return ((usb_compute_intr() | usb_state.intf) & usb_state.inte) != 0;
+}
+
 static void usb_fire_irq(void) {
-    uint32_t intr = usb_compute_intr();
-    uint32_t ints = (intr | usb_state.intf) & usb_state.inte;
-    if (ints) {
+    if (usb_irq_line()) {
         nvic_signal_rp2350_irq(IRQ_USBCTRL_IRQ_ACPI);  /* USBCTRL_IRQ */
     }
 }

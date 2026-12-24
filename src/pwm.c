@@ -1,12 +1,21 @@
 #include <string.h>
 #include "pwm.h"
 #include "nvic.h"
+#include "dma.h"
+#include "gpio.h"
 #include "emulator.h"
 #include "rp2350_rv/rp2350_memmap.h"
 
 pwm_state_t pwm_state;
 static uint32_t pwm_div_acc[PWM_NUM_SLICES];
 static uint8_t pwm_down[PWM_NUM_SLICES];
+/* CSR.DIVMODE: what the counter counts */
+enum { DIV_FREE, DIV_LEVEL, DIV_RISE, DIV_FALL };
+static uint8_t pwm_b_level[PWM_NUM_SLICES];
+static uint32_t pwm_b_edges[PWM_NUM_SLICES]; /* edges since the last tick */
+
+static void pwm_signal_irq(void);
+static uint8_t pwm_read_b(int slice);
 
 static void pwm_changed(void) {
 #ifdef __EMSCRIPTEN__
@@ -27,6 +36,8 @@ void pwm_init(void) {
     memset(&pwm_state, 0, sizeof(pwm_state));
     memset(pwm_div_acc, 0, sizeof(pwm_div_acc));
     memset(pwm_down, 0, sizeof(pwm_down));
+    memset(pwm_b_level, 0, sizeof(pwm_b_level));
+    memset(pwm_b_edges, 0, sizeof(pwm_b_edges));
     /* Default TOP = 0xFFFF for all slices */
     for (int i = 0; i < PWM_NUM_SLICES; i++) {
         pwm_state.slice[i].top = 0xFFFF;
@@ -113,6 +124,8 @@ void pwm_write32(uint32_t offset, uint32_t val) {
         switch (reg) {
         case PWM_CH_CSR:
             s->csr = val & 0xFF;
+            pwm_b_edges[slice] = 0;
+            pwm_b_level[slice] = pwm_read_b(slice);
             /* EN is one physical bit per slice, aliased by the global
              * EN register (datasheet): keep them in sync both ways. */
             if (s->csr & PWM_CSR_EN) pwm_state.en |= (1u << (uint32_t)slice);
@@ -175,43 +188,126 @@ void pwm_write32(uint32_t offset, uint32_t val) {
         }
     }
 
-    /* Signal NVIC if any masked interrupt is active (either IRQ line) */
-    if (((pwm_state.intr | pwm_state.intf) & pwm_state.inte) ||
-        ((pwm_state.intr | pwm_state.intf1) & pwm_state.inte1))
-        nvic_signal_rp2350_irq(IRQ_PWM_IRQ_WRAP);
+    pwm_signal_irq();
     pwm_changed();
 }
 
-/* Counter progression from shared system-clock cycles. Gated B input
- * modes and hardware double-buffering of CC/TOP remain separate work. */
+/* PWM_IRQ_WRAP, and on RP2350 PWM_IRQ_WRAP_0 and PWM_IRQ_WRAP_1 */
+int pwm_irq_line(int n) {
+    return (n ? (pwm_state.intr | pwm_state.intf1) & pwm_state.inte1
+              : (pwm_state.intr | pwm_state.intf) & pwm_state.inte) != 0;
+}
+
+static void pwm_signal_irq(void) {
+    if (pwm_irq_line(0)) nvic_signal_rp2350_irq(IRQ_PWM_IRQ_WRAP);
+    if (membus_rp2350_mode && pwm_irq_line(1)) nvic_signal_irq(RP2350_IRQ_PWM_IRQ_WRAP_1);
+}
+
+/* ========================================================================
+ * The B pin as an input
+ *
+ * With DIVMODE 1-3 the divider counts system clocks while B is high, its
+ * rising edges or its falling edges instead of all clocks (RP2040 datasheet
+ * 4.5.2.5, RP2350 12.5.2.5). B of slice i is every pin 2i + 1 (modulo the
+ * slices; on RP2350 the pins from 32 on belong to slices 8-11) with function
+ * PWM; two pins of a slice are ORed.
+ * ======================================================================== */
+
+#define PWM_GPIO_FUNC 4u
+
+static int pwm_mode(int slice) {
+    return (int)(pwm_state.slice[slice].csr >> PWM_CSR_DIVMODE_SHIFT) & 3;
+}
+
+/* Slice whose B is `pin`, or -1 */
+static int pwm_slice_of_b(unsigned pin) {
+    if (!(pin & 1u) || pin >= (membus_rp2350_mode ? 48u : 30u)) return -1;
+    if ((gpio_state.pins[pin].ctrl & 0x1Fu) != PWM_GPIO_FUNC) return -1;
+    return pin < 32 ? (int)(pin >> 1) & 7 : 8 + ((int)(pin >> 1) & 3);
+}
+
+static uint8_t pwm_read_b(int slice) {
+    for (unsigned pin = 1; pin < (membus_rp2350_mode ? 48u : 30u); pin += 2)
+        if (pwm_slice_of_b(pin) == slice && gpio_input_level((uint8_t)pin)) return 1;
+    return 0;
+}
+
+static void pwm_follow_b(int slice) {
+    uint8_t level = pwm_read_b(slice);
+    if (level == pwm_b_level[slice]) return;
+    pwm_b_level[slice] = level;
+    if ((pwm_state.slice[slice].csr & PWM_CSR_EN) &&
+        pwm_mode(slice) == (level ? DIV_RISE : DIV_FALL))
+        pwm_b_edges[slice]++;
+}
+
+void pwm_input_changed(uint8_t pin) {
+    int slice = pwm_slice_of_b(pin);
+    if (slice >= 0) pwm_follow_b(slice);
+}
+
+/* What the divider of a slice counts in `cycles` system clocks */
+static uint64_t pwm_count(int slice, uint32_t cycles) {
+    int mode = pwm_mode(slice);
+    if (mode == DIV_FREE) return cycles;
+    if (mode == DIV_LEVEL) return pwm_read_b(slice) ? cycles : 0;
+    pwm_follow_b(slice);
+    uint32_t edges = pwm_b_edges[slice];
+    pwm_b_edges[slice] = 0;
+    return edges;
+}
+
+/* An INT of 0 divides by 256 (RP2040 datasheet 4.5.2.1). */
+static uint32_t pwm_divider(const pwm_slice_t *s) {
+    uint32_t div = s->div & 0xFFFu;
+    return div < 16 ? div + 256u * 16u : div;
+}
+
+uint32_t pwm_wrap_cycles(int slice) {
+    if (slice < 0 || slice >= pwm_nslices()) return UINT32_MAX;
+    const pwm_slice_t *s = &pwm_state.slice[slice];
+    if (!(s->csr & PWM_CSR_EN) || pwm_mode(slice) != DIV_FREE) return UINT32_MAX;
+    uint64_t left = (s->csr & PWM_CSR_PH_CORRECT) && s->top
+        ? (pwm_down[slice] ? s->ctr : 2ull * s->top - s->ctr)
+        : (s->ctr > s->top ? 0x10000ull : s->top + 1ull) - s->ctr;
+    uint64_t sixteenths = left * pwm_divider(s) - pwm_div_acc[slice];
+    uint64_t cycles = (sixteenths + 15u) / 16u;
+    return cycles > UINT32_MAX ? UINT32_MAX : cycles ? (uint32_t)cycles : 1u;
+}
+
+/* Counter progression from shared system-clock cycles. Hardware
+ * double-buffering of CC and TOP remains separate work. */
 void pwm_tick(uint32_t cycles) {
     if (!pwm_state.en || !cycles) return;
     for (int i = 0; i < pwm_nslices(); ++i) {
         pwm_slice_t *s = &pwm_state.slice[i];
-        if (!(s->csr & PWM_CSR_EN) || ((s->csr >> 4) & 3u)) continue;
-        uint32_t div = s->div & 0xfffu;
-        if (div < 16) continue;
-        uint64_t acc = (uint64_t)pwm_div_acc[i] + (uint64_t)cycles * 16;
+        if (!(s->csr & PWM_CSR_EN)) continue;
+        uint32_t div = pwm_divider(s);
+        uint64_t acc = (uint64_t)pwm_div_acc[i] + pwm_count(i, cycles) * 16;
         uint64_t ticks = acc / div;
         pwm_div_acc[i] = acc % div;
         if (!ticks) continue;
+        uint64_t wraps;
         uint32_t top = s->top;
         if ((s->csr & PWM_CSR_PH_CORRECT) && top) {
             uint32_t period = top * 2;
             uint32_t ctr = s->ctr > top ? top : s->ctr;
             uint64_t phase = (pwm_down[i] ? period - ctr : ctr) + ticks;
-            if (phase >= period) pwm_state.intr |= 1u << i;
+            wraps = phase / period;
             phase %= period;
             pwm_down[i] = phase >= top;
             s->ctr = pwm_down[i] ? period - phase : phase;
         } else {
-            uint64_t next = (uint64_t)s->ctr + ticks;
-            if (next > top) pwm_state.intr |= 1u << i;
-            s->ctr = next % (top + 1u);
+            /* A counter above TOP runs on to 0xFFFF first. */
+            uint64_t next = (uint64_t)s->ctr + ticks, over = s->ctr > top ? 0x10000u : top + 1u;
+            wraps = next < over ? 0 : 1 + (next - over) / (top + 1u);
+            s->ctr = next < over ? next : (next - over) % (top + 1u);
         }
+        if (!wraps) continue;
+        pwm_state.intr |= 1u << i;
+        dma_pwm_wraps((unsigned)i, wraps);
     }
-    if ((pwm_state.intr | pwm_state.intf) & pwm_state.inte)
-        nvic_signal_rp2350_irq(IRQ_PWM_IRQ_WRAP);
+    pwm_signal_irq();
 }
 
 /* JS tap: frequency/duty readback (see pwm.h). DIV is 8.4 fixed-point:
@@ -221,12 +317,8 @@ int picoemu_pwm_read(int slice, uint32_t *freq_hz, uint32_t *duty_a,
     if (slice < 0 || slice >= PWM_NUM_SLICES) return -1;
     const pwm_slice_t *s = &pwm_state.slice[slice];
     uint32_t top = s->top;
-    uint32_t div_raw = s->div & 0xFFFu;
-    uint64_t freq = 0;
-    if (div_raw != 0) {
-        uint64_t sysclk = (uint64_t)timing_config.cycles_per_us * 1000000ull;
-        freq = (sysclk * 16ull) / ((uint64_t)div_raw * (uint64_t)(top + 1u));
-    }
+    uint64_t sysclk = (uint64_t)timing_config.cycles_per_us * 1000000ull;
+    uint64_t freq = (sysclk * 16ull) / ((uint64_t)pwm_divider(s) * (uint64_t)(top + 1u));
     uint32_t denom = top + 1u;
     uint32_t cca = s->cc & 0xFFFFu;
     uint32_t ccb = (s->cc >> 16) & 0xFFFFu;

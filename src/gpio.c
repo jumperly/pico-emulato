@@ -2,6 +2,7 @@
 #include <string.h>
 #include <stdint.h>
 #include "gpio.h"
+#include "pwm.h"
 #include "emulator.h"
 #include "nvic.h"
 #include "devtools.h"
@@ -57,6 +58,20 @@ gpio_state_t gpio_state;
  * read from it regardless of OE. */
 static uint32_t gpio_driven_mask = 0;
 
+/* Pads whose input buffer is on; the others read 0. PADS.IE switches it, and
+ * an isolated pad of the RP2350 keeps the setting it had when its ISO bit was
+ * set: the input signal itself is not isolated (RP2350 datasheet 9.7). */
+#define PADS_IE   (1u << 6)
+#define PADS_ISO  (1u << 8)
+static uint64_t gpio_input_on;
+
+static void gpio_pad_changed(uint32_t pin) {
+    uint32_t pad = gpio_state.pads[pin];
+    if (membus_rp2350_mode && (pad & PADS_ISO)) return;
+    uint64_t bit = 1ull << pin;
+    gpio_input_on = pad & PADS_IE ? gpio_input_on | bit : gpio_input_on & ~bit;
+}
+
 /* Each core's IO_IRQ_BANK0 line as of the last check (gpio_check_irq). */
 static uint8_t gpio_bank0_line[2];
 
@@ -108,10 +123,16 @@ void gpio_reset(void) {
     gpio_driven_mask = 0;
     gpio_bank0_line[0] = gpio_bank0_line[1] = 0;
 
-    /* Default: all pins as inputs with SIO function */
-    for (int i = 0; i < NUM_GPIO_PINS; i++) {
-        gpio_state.pins[i].ctrl = GPIO_FUNC_SIO;  /* Default to SIO function */
-        gpio_state.pads[i] = 0x00000056;  /* Default pad config: IE=1, OD=0, PUE=1, PDE=1 */
+    /* No function until firmware selects one: FUNCSEL is 0x1F (RP2040
+     * datasheet 2.19.6.1, RP2350 9.11.1). The pad has its pull-down, 4 mA and
+     * the Schmitt trigger; its input is on in the RP2040 (0x56) except for
+     * the ADC pins of version B2 (0x16), off and the pad isolated in the
+     * RP2350 (0x116; 9.3 "Pads ... reset state"). */
+    gpio_input_on = 0;
+    for (uint32_t i = 0; i < NUM_GPIO_PINS; i++) {
+        gpio_state.pins[i].ctrl = GPIO_FUNC_NULL;
+        gpio_state.pads[i] = membus_rp2350_mode ? 0x116u : i >= 26 && i < 30 ? 0x16u : 0x56u;
+        gpio_pad_changed(i);
     }
 
     /* All pins start as inputs (OE=0) with pull-ups: undriven IN
@@ -266,6 +287,18 @@ uint32_t gpio_effective_pins(void) {
            (gpio_state.gpio_in & ~(gpio_state.gpio_oe & ~gpio_driven_mask));
 }
 
+/* GPIOx_STATUS: what goes to the pad and what comes from it. OUTTOPAD 9,
+ * OETOPAD 13, INFROMPAD 17, and on RP2040 the same before the overrides,
+ * OUTFROMPERI 8, OEFROMPERI 12, INTOPERI 19. The bits of the interrupt stay 0. */
+static uint32_t gpio_status(uint32_t pin) {
+    uint32_t bit = 1u << (pin & 31u);
+    uint32_t out = ((pin < 32 ? gpio_state.gpio_out : gpio_state.gpio_out_hi) & bit) != 0;
+    uint32_t oe = ((pin < 32 ? gpio_state.gpio_oe : gpio_state.gpio_oe_hi) & bit) != 0;
+    uint32_t in = (uint32_t)gpio_input_level((uint8_t)pin);
+    uint32_t status = out << 9 | oe << 13 | in << 17;
+    return membus_rp2350_mode ? status : status | out << 8 | oe << 12 | in << 19;
+}
+
 /* Read from GPIO register space */
 uint32_t gpio_read32(uint32_t addr) {
     /* SIO GPIO registers (fast access) */
@@ -280,7 +313,7 @@ uint32_t gpio_read32(uint32_t addr) {
                  * sets OE=1 via gpio_init+gpio_set_dir(OUT) in the Arduino
                  * attach path — effective-pins would return OUT=0 forever
                  * and ioLibrary DHCP never sees the OFFER). */
-                return gpio_state.gpio_in;
+                return gpio_state.gpio_in & (uint32_t)gpio_input_on;
 
             case SIO_GPIO_HI_IN:
                 /* QSPI GPIO input: 6 pins (SCLK=0, SS=1, SD0-3=2-5) */
@@ -381,7 +414,7 @@ uint32_t gpio_read32(uint32_t addr) {
 
             if (pin < NUM_GPIO_PINS) {
                 if (reg == GPIO_STATUS_OFFSET) {
-                    return gpio_state.pins[pin].status;
+                    return gpio_status(pin);
                 } else if (reg == GPIO_CTRL_OFFSET) {
                     return gpio_state.pins[pin].ctrl;
                 }
@@ -757,6 +790,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     gpio_state.pads[pin_idx] &= ~val;  /* Clear bits where val=1 */
                     break;
             }
+            gpio_pad_changed(pin_idx);
             PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
 #ifdef __EMSCRIPTEN__
             extern void picoemu_bridge_pwm_changed(void);
@@ -789,6 +823,8 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
         } else {
             gpio_state.gpio_out &= ~mask;
         }
+        /* The input of a driven pad follows it, as after a SIO write. */
+        if (gpio_state.gpio_oe & mask) gpio_sync_in_to_out(mask);
         gpio_detect_events(old_pins, gpio_effective_pins());
         PICOEMU_BRIDGE_GPIO(old_out, old_oe);
         /* pico-eth CSn/RSTn watch (PIO writes land here). */
@@ -852,6 +888,20 @@ uint8_t gpio_get_pin(uint8_t pin) {
     }
 }
 
+/* What a peripheral reads from the pad: 0 while the input buffer is off. */
+int gpio_input_level(uint8_t pin) {
+    if (pin >= NUM_GPIO_PINS || !(gpio_input_on >> pin & 1u)) return 0;
+    return pin < 32 ? (int)(gpio_state.gpio_in >> pin) & 1
+                    : (int)(gpio_state.gpio_in_hi >> (pin - 32)) & 1;
+}
+
+/* GPIO32-47 as the SIO of the RP2350 reads them, in bits 15:0. */
+uint32_t gpio_hi_in(void) {
+    uint32_t hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
+                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
+    return hi & (uint32_t)(gpio_input_on >> 32) & 0xFFFFu;
+}
+
 void gpio_set_input_pin(uint8_t pin, uint8_t value) {
     if (pin >= NUM_GPIO_PINS) return;
     if (pin < 32) {
@@ -867,6 +917,7 @@ void gpio_set_input_pin(uint8_t pin, uint8_t value) {
          * signal NVIC like guest-driven changes do, or level/edge
          * IRQs (IO_BANK0) never fire. */
         gpio_check_irq();
+        pwm_input_changed(pin);
     } else {
         uint32_t b = (uint32_t)pin - 32u;
         uint32_t mask = 1u << b;

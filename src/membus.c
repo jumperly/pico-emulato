@@ -1188,9 +1188,7 @@ static uint32_t sio_rp2350_gpio_offset(uint32_t offset) {
  * 26, CSn 27, SD0-3 28-31. CSn and the data lines rest high, so the BOOTSEL
  * button reads released. */
 static uint32_t sio_rp2350_gpio_hi_in(void) {
-    uint32_t hi = (gpio_state.gpio_out_hi & gpio_state.gpio_oe_hi) |
-                  (gpio_state.gpio_in_hi & ~gpio_state.gpio_oe_hi);
-    return 0xF8000000u | (hi & 0xFFFFu);
+    return 0xF8000000u | gpio_hi_in();
 }
 
 static void sio_write32(uint32_t offset, uint32_t val) {
@@ -1319,6 +1317,21 @@ static inline int sio_subword_match(uint32_t addr) {
  * Single-Core Memory Access Functions
  * ======================================================================== */
 
+/* The RP2350 maps the flash again at 0x14000000 (neither cached nor allocated)
+ * and 0x1C000000 (the same without the address translation of the QMI, which
+ * has no model); a write to 0x18000000 is a cache operation (datasheet 4.4.1).
+ * The SSI and the cache controls of the RP2040 are not there. */
+static int is_rp2350_flash_window(uint32_t addr) {
+    return membus_rp2350_arm && addr >= 0x14000000u && addr < 0x20000000u;
+}
+
+static uint32_t rp2350_flash_window_read(uint32_t addr) {
+    uint32_t offset = addr & 0x03FFFFFFu, val = 0;
+    if ((addr >> 26) != (0x18000000u >> 26) && offset + 4u <= FLASH_XIP_SIZE)
+        memcpy(&val, &cpu.flash[offset], 4);
+    return val;
+}
+
 void mem_write32(uint32_t addr, uint32_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 4);
@@ -1344,6 +1357,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     if (addr >= FLASH_BASE && addr < FLASH_BASE + FLASH_XIP_SIZE) {
         return;
     }
+    if (is_rp2350_flash_window(addr)) return;
     if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) return;
     if (addr >= XIP_NOCACHE_BASE && addr < XIP_NOCACHE_BASE + FLASH_SIZE) return;
     if (addr >= XIP_NOCACHE_NOALLOC && addr < XIP_NOCACHE_NOALLOC + FLASH_SIZE) return;
@@ -1693,7 +1707,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
     }
 
     /* RP2350-specific peripherals (both shared stubs and M33-mode routing) */
-    if (sha256_match(addr)) { sha256_write(addr & 0xFFF, val); return; }
+    if (sha256_match(addr)) { sha256_write(addr & 0x3FFF, val); return; }
     if (hstx_match(addr)) {
         uint32_t base = addr & ~0x3000u;
         if (base >= HSTX_FIFO_BASE && base < HSTX_FIFO_BASE + HSTX_FIFO_SIZE)
@@ -2043,6 +2057,7 @@ uint32_t mem_read32(uint32_t addr) {
         memcpy(&val, &cpu.flash[offset], 4);
         return val;
     }
+    if (is_rp2350_flash_window(addr)) return rp2350_flash_window_read(addr);
     if (addr >= XIP_NOALLOC_BASE && addr < XIP_NOALLOC_BASE + FLASH_SIZE) {
         uint32_t offset = addr - XIP_NOALLOC_BASE;
         uint32_t val;

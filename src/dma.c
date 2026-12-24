@@ -2,8 +2,9 @@
  * RP2040 / RP2350 DMA Controller Emulation
  *
  * The legacy native path runs synchronous transfers. The product bridge
- * (RP2040 and RP2350) opts into shared-clock DMA beats paced by the PIO
- * FIFO, ADC, SPI and UART DREQs.
+ * (RP2040 and RP2350) opts into shared-clock DMA beats paced by the requests
+ * of the PIO, SPI, UART, PWM, I2C, ADC, the flash stream, SHA-256 and the
+ * four pacing timers.
  *
  * Supports:
  * - READ_ADDR / WRITE_ADDR with optional increment
@@ -11,7 +12,8 @@
  * - TRANS_COUNT transfers per trigger
  * - CHAIN_TO: automatically triggers another channel on completion
  * - IRQ_QUIET: suppress interrupt on completion
- * - Global INTR/INTE/INTF/INTS interrupt registers
+ * - Global INTR/INTE/INTF/INTS interrupt registers, two IRQs on RP2040 and
+ *   four on RP2350
  * - All 4 alias register layouts per channel
  */
 
@@ -25,6 +27,8 @@
 #include "adc.h"
 #include "spi.h"
 #include "uart.h"
+#include "i2c.h"
+#include "pwm.h"
 #include "devtools.h"
 
 dma_state_t dma_state;
@@ -39,10 +43,12 @@ void dma_set_paced(int enabled) { paced = enabled; }
  *
  * RP2350 moved several CTRL fields (BSWAP 22->24, IRQ_QUIET 21->23,
  * INCR_WRITE 5->6, CHAIN_TO 14:11->16:13, ...) and added INCR_READ_REV (5)
- * and INCR_WRITE_REV (7); its DREQs number PIO0..PIO2 0-23, SPI and UART
- * 24-31 and the ADC 48 (RP2350 datasheet 12.6.10, CH0_CTRL_TRIG; RP2040:
- * PIO0, PIO1 0-15, SPI and UART 16-23, ADC 36). DREQ 63 is the permanent
- * request on both.
+ * and INCR_WRITE_REV (7) (RP2350 datasheet 12.6.10, CH0_CTRL_TRIG).
+ *
+ * The request numbers keep their order (RP2040 datasheet 2.5.3.1, RP2350
+ * 12.6.4.1): the PIO blocks (0-15 / 0-23), eight of SPI and UART, one a PWM
+ * slice (8 / 12), four of I2C, the ADC (36 / 48), the flash stream; 59-62
+ * are the pacing timers and 63 is always up.
  * ======================================================================== */
 
 typedef struct {
@@ -113,24 +119,34 @@ static void dma_beat(dma_channel_t *c, const dma_layout_t *l) {
 }
 
 /* ========================================================================
- * SPI and UART requests
+ * SPI, UART and I2C requests
  *
- * Eight DREQs after those of the PIO, in the same order on both chips: SPI0
- * TX, SPI0 RX, SPI1 TX, SPI1 RX, UART0 TX, UART0 RX, UART1 TX, UART1 RX. The
- * TXDMAE and RXDMAE bits of the block's DMACR enable them. A frame written to
- * the data register leaves at once in these models, so for DMA the wire sets
- * the pace: the next frame is asked for when the previous one, at the bit
- * rate of the block, has gone.
+ * SPI0 TX, SPI0 RX, SPI1 TX, SPI1 RX, UART0 TX, UART0 RX, UART1 TX, UART1 RX,
+ * and further on I2C0 TX, I2C0 RX, I2C1 TX, I2C1 RX. The TXDMAE and RXDMAE
+ * bits of the block's DMACR enable them. A frame written to the data register
+ * leaves at once in these models, so for DMA the wire sets the pace: the next
+ * frame is asked for when the previous one, at the bit rate of the block, has
+ * gone.
  * ======================================================================== */
 
 #define SERIAL_DREQS  8u
+#define I2C_DREQS     4u
 #define DMACR_RXDMAE  1u
 #define DMACR_TXDMAE  2u
+#define PORT_I2C      4u  /* ports: SPI0, SPI1, UART0, UART1, I2C0, I2C1 */
 
-static uint64_t wire_free[SERIAL_DREQS / 2];  /* SPI0, SPI1, UART0, UART1 */
+static uint64_t wire_free[PORT_I2C + 2u];
 
 /* System cycles of one frame (clk_peri = clk_sys). */
 static uint32_t frame_cycles(unsigned port) {
+    if (port >= PORT_I2C) {
+        /* A byte and its acknowledge; IC_CON.SPEED 1 is the standard mode */
+        const i2c_state_t *c = &i2c_state[port - PORT_I2C];
+        int standard = ((c->con >> 1) & 3u) == 1u;
+        uint32_t bit = standard ? c->ss_scl_hcnt + c->ss_scl_lcnt
+                                : c->fs_scl_hcnt + c->fs_scl_lcnt;
+        return bit ? 9u * bit : 1u;
+    }
     if (port < 2) {
         const spi_state_t *s = &spi_state[port];
         uint32_t prescale = s->cpsr & 0xFEu;
@@ -154,35 +170,117 @@ static void wire_take(unsigned port) {
 int dma_spi_busy(int n) { return global_cycle_count < wire_free[n & 1]; }
 
 static uint32_t serial_dmacr(unsigned port) {
-    return port < 2 ? spi_state[port].dmacr : uart_state[port - 2].dmacr;
+    return port < 2 ? spi_state[port].dmacr
+         : port < PORT_I2C ? uart_state[port - 2].dmacr : i2c_state[port - PORT_I2C].dma_cr;
 }
 
-static int serial_dreq(unsigned req) {
-    unsigned port = req / 2;
+/* `n`: two a port, transmit first. */
+static int serial_dreq(unsigned n) {
+    unsigned port = n / 2;
     uint32_t dmacr = serial_dmacr(port);
-    if (!(req & 1)) return (dmacr & DMACR_TXDMAE) && global_cycle_count >= wire_free[port];
-    int count = port < 2 ? spi_state[port].rx_count : (int)uart_state[port - 2].rx_count;
-    return (dmacr & DMACR_RXDMAE) && count > 0;
+    if (!(n & 1)) return (dmacr & DMACR_TXDMAE) && global_cycle_count >= wire_free[port];
+    if (!(dmacr & DMACR_RXDMAE)) return 0;
+    if (port < 2) return spi_state[port].rx_count > 0;
+    if (port < PORT_I2C) return uart_state[port - 2].rx_count > 0;
+    const i2c_state_t *c = &i2c_state[port - PORT_I2C];
+    return c->rx_count > (int)c->dma_rdlr;
 }
 
-static int dreq_ready(unsigned req, const dma_layout_t *l) {
-    if (req == 63) return 1;
-    if (req < l->dreq_pio_end) return pio_dreq(req);
-    if (req < l->dreq_pio_end + SERIAL_DREQS) return serial_dreq(req - l->dreq_pio_end);
-    if (req == l->dreq_adc) return adc_dreq();
-    return 0; /* I2C, PWM and pacing-timer DREQs stall */
+/* Number of a SPI, UART or I2C request for serial_dreq, -1 for another one. */
+static int serial_index(unsigned req, const dma_layout_t *l) {
+    if (req >= l->dreq_pio_end && req < l->dreq_pio_end + SERIAL_DREQS)
+        return (int)(req - l->dreq_pio_end);
+    if (req >= l->dreq_adc - I2C_DREQS && req < l->dreq_adc)
+        return (int)(req - (l->dreq_adc - I2C_DREQS) + 2u * PORT_I2C);
+    return -1;
 }
 
 static unsigned channel_treq(const dma_channel_t *c, const dma_layout_t *l) {
     return (c->ctrl >> l->treq_shift) & 63u;
 }
 
+/* ========================================================================
+ * Requests that are pulses
+ *
+ * A wrap of a PWM slice and a tick of a pacing timer ask for one transfer
+ * each. The channel counts the pulses it has not answered, up to 63, from its
+ * trigger on (RP2350 datasheet 12.6.4.2). A pacing timer divides the system
+ * clock by X/Y: TIMERn has X in 31:16 and Y in 15:0.
+ * ======================================================================== */
+
+#define PACING_TIMERS   4u
+#define DREQ_TIMER0     59u
+#define DREQ_PERMANENT  63u
+#define DREQ_SHA256     54u  /* RP2350 */
+#define CREDIT_MAX      63u
+
+static uint8_t credits[DMA_NUM_CHANNELS];
+static uint32_t timer_phase[PACING_TIMERS];
+
+static int is_pulse(unsigned req, const dma_layout_t *l) {
+    return (req >= l->dreq_pio_end + SERIAL_DREQS && req < l->dreq_adc - I2C_DREQS) ||
+           (req >= DREQ_TIMER0 && req < DREQ_PERMANENT);
+}
+
+static void dreq_pulses(unsigned req, uint64_t n, const dma_layout_t *l) {
+    for (uint32_t left = busy_channels; left; left &= left - 1) {
+        unsigned ch = (unsigned)__builtin_ctz(left);
+        if (channel_treq(&dma_state.ch[ch], l) != req) continue;
+        uint64_t sum = credits[ch] + n;
+        credits[ch] = (uint8_t)(sum > CREDIT_MAX ? CREDIT_MAX : sum);
+    }
+}
+
+void dma_pwm_wraps(unsigned slice, uint64_t n) {
+    if (!paced || !busy_channels) return;
+    const dma_layout_t *l = layout();
+    dreq_pulses(l->dreq_pio_end + SERIAL_DREQS + slice, n, l);
+}
+
+void dma_pace(uint64_t cycles) {
+    for (unsigned t = 0; t < PACING_TIMERS; t++) {
+        uint32_t x = dma_state.timer[t] >> 16, y = dma_state.timer[t] & 0xFFFFu;
+        if (!x || !y) continue;
+        if (x >= y) {
+            dreq_pulses(DREQ_TIMER0 + t, cycles, layout());
+            continue;
+        }
+        uint64_t phase = timer_phase[t] + cycles * x;
+        timer_phase[t] = (uint32_t)(phase % y);
+        if (phase >= y) dreq_pulses(DREQ_TIMER0 + t, phase / y, layout());
+    }
+}
+
+/* Cycles to the next pulse of `req`, UINT32_MAX while its source stands. */
+static uint32_t pulse_cycles(unsigned req, const dma_layout_t *l) {
+    if (req < DREQ_TIMER0) return pwm_wrap_cycles((int)(req - l->dreq_pio_end - SERIAL_DREQS));
+    uint32_t timer = dma_state.timer[req - DREQ_TIMER0];
+    uint32_t x = timer >> 16, y = timer & 0xFFFFu;
+    if (!x || !y) return UINT32_MAX;
+    if (x >= y) return 1;
+    return (y - timer_phase[req - DREQ_TIMER0] + x - 1u) / x;
+}
+
+/* Is the request of channel `ch` up? The FIFOs of the flash interface (SSI,
+ * QMI), HSTX and CoreSight have no model: their requests never come. */
+static int channel_ready(unsigned ch, const dma_layout_t *l) {
+    unsigned req = channel_treq(&dma_state.ch[ch], l);
+    if (req == DREQ_PERMANENT) return 1;
+    if (req < l->dreq_pio_end) return pio_dreq(req);
+    int serial = serial_index(req, l);
+    if (serial >= 0) return serial_dreq((unsigned)serial);
+    if (is_pulse(req, l)) return credits[ch] != 0;
+    if (req == l->dreq_adc) return adc_dreq();
+    if (req == l->dreq_adc + 1u) return xip_stream_dreq();
+    return membus_rp2350_mode && req == DREQ_SHA256 && sha256_dreq();
+}
+
 int dma_has_work(void) {
     if (!busy_channels) return 0;
     const dma_layout_t *l = layout();
     for (uint32_t left = busy_channels; left; left &= left - 1) {
-        const dma_channel_t *c = &dma_state.ch[__builtin_ctz(left)];
-        if ((c->ctrl & DMA_CTRL_EN) && dreq_ready(channel_treq(c, l), l)) return 1;
+        unsigned ch = (unsigned)__builtin_ctz(left);
+        if ((dma_state.ch[ch].ctrl & DMA_CTRL_EN) && channel_ready(ch, l)) return 1;
     }
     return 0;
 }
@@ -193,12 +291,17 @@ uint32_t dma_wait_cycles(void) {
     const dma_layout_t *l = layout();
     for (uint32_t left = busy_channels; left; left &= left - 1) {
         const dma_channel_t *c = &dma_state.ch[__builtin_ctz(left)];
-        unsigned req = channel_treq(c, l) - l->dreq_pio_end;
-        if (!(c->ctrl & DMA_CTRL_EN) || req >= SERIAL_DREQS || (req & 1)) continue;
-        if (!(serial_dmacr(req / 2) & DMACR_TXDMAE)) continue;
-        uint64_t free = wire_free[req / 2];
-        uint64_t due = free > global_cycle_count ? free - global_cycle_count : 0;
-        if (due < wait) wait = (uint32_t)due;
+        if (!(c->ctrl & DMA_CTRL_EN)) continue;
+        unsigned req = channel_treq(c, l);
+        uint32_t due = UINT32_MAX;
+        int serial = serial_index(req, l);
+        if (is_pulse(req, l)) {
+            due = pulse_cycles(req, l);
+        } else if (serial >= 0 && !(serial & 1) && (serial_dmacr((unsigned)serial / 2) & DMACR_TXDMAE)) {
+            uint64_t free = wire_free[serial / 2];
+            due = free > global_cycle_count ? (uint32_t)(free - global_cycle_count) : 0;
+        }
+        if (due < wait) wait = due;
     }
     return wait;
 }
@@ -210,6 +313,8 @@ uint32_t dma_wait_cycles(void) {
 void dma_init(void) {
     memset(&dma_state, 0, sizeof(dma_state));
     memset(wire_free, 0, sizeof(wire_free));
+    memset(credits, 0, sizeof(credits));
+    memset(timer_phase, 0, sizeof(timer_phase));
     busy_channels = next_channel = 0;
     /* Default CHAIN_TO = self (no chaining) for each channel */
     int rp2350 = membus_rp2350_mode;
@@ -245,6 +350,7 @@ static void dma_do_transfer(int ch_idx) {
         if (!(c->trans_count & l->count_mask)) return;
         c->ctrl |= l->busy;
         busy_channels |= 1u << ch_idx;
+        credits[ch_idx] = 0;
         return;
     }
 
@@ -283,11 +389,7 @@ static void dma_do_transfer(int ch_idx) {
     /* Set interrupt if not IRQ_QUIET */
     if (!(c->ctrl & (rp2350 ? DMA_CTRL_RP2350_IRQ_QUIET : DMA_CTRL_IRQ_QUIET))) {
         dma_state.intr |= (1u << ch_idx);
-        /* Signal NVIC if enabled in INTE0 or INTE1 */
-        if (dma_state.inte0 & (1u << ch_idx))
-            nvic_signal_rp2350_irq(IRQ_DMA_IRQ_0);
-        if (dma_state.inte1 & (1u << ch_idx))
-            nvic_signal_rp2350_irq(IRQ_DMA_IRQ_1);
+        dma_refresh_irq();
     }
 
     /* Chain: if CHAIN_TO != self, trigger the chained channel */
@@ -302,8 +404,6 @@ static void dma_do_transfer(int ch_idx) {
 
 /* Product bridge: one granted bus beat per system tick. FIFO DREQ is a
  * level request, not permission to drain the whole block synchronously.
- * The DREQs of I2C, PWM and the pacing timers remain stalled until their
- * models expose them.
  * RP2350 TRANS_COUNT.MODE: TRIGGER_SELF re-triggers the channel after the
  * CHAIN_TO trigger, ENDLESS never decrements (datasheet 12.6.2.2.1). */
 void dma_tick(void) {
@@ -313,9 +413,11 @@ void dma_tick(void) {
         unsigned ch = (next_channel + i) % l->channels;
         dma_channel_t *c = &dma_state.ch[ch];
         if (!(busy_channels & (1u << ch)) || !(c->ctrl & DMA_CTRL_EN)) continue;
-        unsigned treq = channel_treq(c, l), serial = treq - l->dreq_pio_end;
-        if (!dreq_ready(treq, l)) continue;
-        if (serial < SERIAL_DREQS && !(serial & 1)) wire_take(serial / 2);
+        if (!channel_ready(ch, l)) continue;
+        unsigned treq = channel_treq(c, l);
+        int serial = serial_index(treq, l);
+        if (serial >= 0 && !(serial & 1)) wire_take((unsigned)serial / 2);
+        if (is_pulse(treq, l)) credits[ch]--;
         dma_beat(c, l);
         unsigned mode = count_mode(c);
         if (mode != DMA_MODE_ENDLESS) c->trans_count--;
@@ -332,9 +434,22 @@ void dma_tick(void) {
     }
 }
 
+/* INTS of one of the interrupts: two on RP2040, four on RP2350 */
+static uint32_t dma_ints(int n) {
+    switch (n) {
+    case 0: return (dma_state.intr & dma_state.inte0) | dma_state.intf0;
+    case 1: return (dma_state.intr & dma_state.inte1) | dma_state.intf1;
+    default: return (dma_state.intr & dma_state.inte23[n & 1]) | dma_state.intf23[n & 1];
+    }
+}
+int dma_irq_line(int n) { return dma_ints(n) != 0; }
+
 static void dma_check_irq(void) {
-    if ((dma_state.intr & dma_state.inte0) | dma_state.intf0) nvic_signal_rp2350_irq(IRQ_DMA_IRQ_0);
-    if ((dma_state.intr & dma_state.inte1) | dma_state.intf1) nvic_signal_rp2350_irq(IRQ_DMA_IRQ_1);
+    if (dma_ints(0)) nvic_signal_rp2350_irq(IRQ_DMA_IRQ_0);
+    if (dma_ints(1)) nvic_signal_rp2350_irq(IRQ_DMA_IRQ_1);
+    if (!membus_rp2350_mode) return;
+    if (dma_ints(2)) nvic_signal_irq(RP2350_IRQ_DMA_IRQ_2);
+    if (dma_ints(3)) nvic_signal_irq(RP2350_IRQ_DMA_IRQ_3);
 }
 void dma_refresh_irq(void) { dma_check_irq(); }
 /* ========================================================================
@@ -404,14 +519,37 @@ static const enum dma_field alias_layout[4][4] = {
     /* Alias 3 */ { F_CTRL,  F_WRITE, F_COUNT, F_READ  },
 };
 
+/* The registers of interrupts 2 and 3 of the RP2350, 0x420-0x43C: INTR, INTE,
+ * INTF, INTS of each. INTR1 (0x410) to INTR3 read as INTR0. */
+static uint32_t irq23_read(uint32_t offset) {
+    int n = (int)(offset >> 4) & 1;
+    switch (offset & 0xCu) {
+    case 0x0: return dma_state.intr;
+    case 0x4: return dma_state.inte23[n];
+    case 0x8: return dma_state.intf23[n];
+    default: return dma_ints(2 + n);
+    }
+}
+
+static void irq23_write(uint32_t offset, uint32_t val) {
+    int n = (int)(offset >> 4) & 1;
+    switch (offset & 0xCu) {
+    case 0x4: dma_state.inte23[n] = val & 0xFFFFu; break;
+    case 0x8: dma_state.intf23[n] = val & 0xFFFFu; break;
+    default: dma_state.intr &= ~val; break;
+    }
+}
+
+static int is_irq23(uint32_t offset) {
+    return membus_rp2350_mode && offset >= 0x420 && offset < 0x440;
+}
+
 /* RP2350 has four DMA IRQs, so its global registers after INTS1 sit 0x20
  * higher (TIMER0 0x440, MULTI_CHAN_TRIGGER 0x450, ..., CHAN_ABORT 0x464,
  * N_CHANNELS 0x468; RP2350 datasheet 12.6.10). Map them onto the RP2040
- * offsets; INTR2/3, INTE2/3, INTF2/3, INTS2/3 (0x420-0x43c) are not
- * modelled (-1). */
+ * offsets. */
 static int global_offset(uint32_t offset) {
     if (!membus_rp2350_mode || offset < 0x420) return (int)offset;
-    if (offset < 0x440) return -1;
     return (int)offset - 0x20;
 }
 
@@ -430,10 +568,10 @@ uint32_t dma_read32(uint32_t offset) {
     }
 
     /* Global registers */
-    int g = global_offset(offset);
-    if (g < 0) return 0;
-    switch ((uint32_t)g) {
+    if (is_irq23(offset)) return irq23_read(offset);
+    switch ((uint32_t)global_offset(offset)) {
     case DMA_INTR:  return dma_state.intr;
+    case DMA_INTR1_RP2350: return membus_rp2350_mode ? dma_state.intr : 0;
     case DMA_INTE0: return dma_state.inte0;
     case DMA_INTF0: return dma_state.intf0;
     case DMA_INTS0: return (dma_state.intr & dma_state.inte0) | dma_state.intf0;
@@ -472,8 +610,16 @@ void dma_write32(uint32_t offset, uint32_t val) {
     }
 
     /* Global registers */
-    int g = global_offset(offset);
-    switch (g < 0 ? 0xFFFFFFFFu : (uint32_t)g) {
+    if (is_irq23(offset)) {
+        irq23_write(offset, val);
+        if (paced) dma_check_irq();
+        return;
+    }
+    switch ((uint32_t)global_offset(offset)) {
+    case DMA_INTR1_RP2350:
+        if (!membus_rp2350_mode) break;
+        dma_state.intr &= ~val;
+        break;
     case DMA_INTR:
     case DMA_INTS0:
     case DMA_INTS1:
@@ -492,10 +638,15 @@ void dma_write32(uint32_t offset, uint32_t val) {
     case DMA_INTF1:
         dma_state.intf1 = val & ((1u << channel_count()) - 1);
         break;
-    case DMA_TIMER0: dma_state.timer[0] = val; break;
-    case DMA_TIMER1: dma_state.timer[1] = val; break;
-    case DMA_TIMER2: dma_state.timer[2] = val; break;
-    case DMA_TIMER3: dma_state.timer[3] = val; break;
+    case DMA_TIMER0:
+    case DMA_TIMER1:
+    case DMA_TIMER2:
+    case DMA_TIMER3: {
+        unsigned t = ((uint32_t)global_offset(offset) - DMA_TIMER0) / 4;
+        dma_state.timer[t] = val;
+        timer_phase[t] = 0;
+        break;
+    }
     case DMA_MULTI_CHAN_TRIGGER:
         /* Trigger all channels indicated by set bits */
         for (int i = 0; i < channel_count(); i++) {

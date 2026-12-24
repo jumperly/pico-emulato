@@ -167,6 +167,8 @@
 #define RP2350_IRQ_I2C0_IRQ         36
 #define RP2350_IRQ_I2C1_IRQ         37
 #define RP2350_IRQ_TRNG_IRQ         39
+#define RP2350_IRQ_POWMAN_IRQ_POW   44
+#define RP2350_IRQ_POWMAN_IRQ_TIMER 45
 #define RP2350_IRQ_COUNT            52
 
 #define NUM_EXTERNAL_IRQS           32     /* 26 wired on RP2040 + user IRQs 26-31

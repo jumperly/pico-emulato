@@ -26,6 +26,10 @@
 #define RTC_CTRL_ACTIVE     (1u << 1)
 #define RTC_CTRL_LOAD       (1u << 4)
 
+/* IRQ_SETUP_0 bits */
+#define RTC_MATCH_ENA       (1u << 28)
+#define RTC_MATCH_ACTIVE    (1u << 29)
+
 /* RTC state */
 typedef struct {
     uint32_t clkdiv_m1;
@@ -34,6 +38,7 @@ typedef struct {
     uint32_t ctrl;
     uint32_t irq_setup_0;
     uint32_t irq_setup_1;
+    uint32_t intr;
     uint32_t inte;
     uint32_t intf;
 
@@ -56,6 +61,9 @@ void     rtc_init(void);
 int      rtc_match(uint32_t addr);
 uint32_t rtc_read32(uint32_t offset);
 void     rtc_write32(uint32_t offset, uint32_t val);
+
+/* Level of RTC_IRQ. */
+int      rtc_irq_line(void);
 
 /* Called from main loop to tick RTC based on elapsed microseconds */
 void     rtc_tick(uint32_t elapsed_us);

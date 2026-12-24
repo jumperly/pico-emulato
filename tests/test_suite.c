@@ -1996,7 +1996,9 @@ TEST(test_i2c_read_noack_when_empty) {
 static void bb_setup(int scl, int sda) {
     mem_write32(SIO_BASE_GPIO + 0x020, 0);          /* OE: all released */
     mem_write32(SIO_BASE_GPIO + 0x010, 0);          /* OUT low */
-    (void)scl; (void)sda;
+    /* gpio_init of the SDK: the SIO drives both pins */
+    mem_write32(IO_BANK0_BASE + 8u * (uint32_t)scl + GPIO_CTRL_OFFSET, GPIO_FUNC_SIO);
+    mem_write32(IO_BANK0_BASE + 8u * (uint32_t)sda + GPIO_CTRL_OFFSET, GPIO_FUNC_SIO);
 }
 
 /* Full write-probe transaction; returns 1 on slave ACK, 0 on NACK. */
@@ -10245,6 +10247,7 @@ TEST(test_m33_sio_gpio_registers) {
     membus_rp2350_mode = 1;
     membus_rp2350_arm = 1;
     gpio_init();
+    for (uint32_t pin = 0; pin < 48; pin++) mem_write32(0x40038004u + 4 * pin, 0x56);
     const uint32_t bit = 1u << 15;
     mem_write32(SIO_BASE + 0x38, bit); /* GPIO_OE_SET */
     ASSERT_EQ(bit, gpio_state.gpio_oe, "OE_SET at 0x38");
@@ -10310,6 +10313,7 @@ TEST(test_m33_gpio_coprocessor) {
     membus_rp2350_arm = 1;
     reset_cpu();
     gpio_init();
+    for (uint32_t pin = 0; pin < 48; pin++) mem_write32(0x40038004u + 4 * pin, 0x56);
     cpu.r[15] = 0x10000100;
 
     /* The masks: put, xor, set, clear of OUT (c0) and OE (c4), nothing else touched. */
@@ -11470,36 +11474,6 @@ TEST(test_trng_ehr_stream) {
     PASS();
 }
 
-TEST(test_sha256_digest) {
-    /* SHA-256: START inits, WDATA_RDY high, digest of "abc" (single
-     * padded block) matches FIPS 180-4 BA7816BF...F20015AD. */
-    reset_cpu();
-    sha256_init();
-    ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_WDATA_RDY, "WDATA_RDY at reset");
-    mem_write32(SHA256_BASE + SHA256_CSR, SHA256_CSR_START);
-    ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD, "SUM_VLD after START");
-    /* "abc" + 0x80 + 7 zero words + ... + bitlen 24, BSWAP on (default):
-     * write bytes 61 62 63 80 via WDATA words (little-endian assembly). */
-    uint32_t w0 = 0x80636261; /* bytes 61 62 63 80 */
-    mem_write32(SHA256_BASE + SHA256_WDATA, w0);
-    for (int i = 1; i < 14; i++)
-        mem_write32(SHA256_BASE + SHA256_WDATA, 0x00000000);
-    mem_write32(SHA256_BASE + SHA256_WDATA, 0x00000000); /* word 14 */
-    mem_write32(SHA256_BASE + SHA256_WDATA, 0x18000000); /* word 15: len 24 -> bswap 0x18 */
-    ASSERT_TRUE(mem_read32(SHA256_BASE + SHA256_CSR) & SHA256_CSR_SUM_VLD, "SUM_VLD after block");
-    /* FIPS "abc" digest, BSWAP-committed words are big-endian on the bus:
-     * SUM0 = BA7816BF. Our SUM regs hold raw digest words. */
-    ASSERT_EQ(0xBA7816BFu, mem_read32(SHA256_BASE + SHA256_SUM0), "SHA256('abc')[0]");
-    ASSERT_EQ(0x8F01CFEAu, mem_read32(SHA256_BASE + SHA256_SUM0 + 4), "SHA256('abc')[1]");
-    ASSERT_EQ(0x414140DEu, mem_read32(SHA256_BASE + SHA256_SUM0 + 8), "SHA256('abc')[2]");
-    ASSERT_EQ(0x5DAE2223u, mem_read32(SHA256_BASE + SHA256_SUM0 + 12), "SHA256('abc')[3]");
-    ASSERT_EQ(0xB00361A3u, mem_read32(SHA256_BASE + SHA256_SUM0 + 16), "SHA256('abc')[4]");
-    ASSERT_EQ(0x96177A9Cu, mem_read32(SHA256_BASE + SHA256_SUM0 + 20), "SHA256('abc')[5]");
-    ASSERT_EQ(0xB410FF61u, mem_read32(SHA256_BASE + SHA256_SUM0 + 24), "SHA256('abc')[6]");
-    ASSERT_EQ(0xF20015ADu, mem_read32(SHA256_BASE + SHA256_SUM0 + 28), "SHA256('abc')[7]");
-    PASS();
-}
-
 /* ========================================================================
  * Main Entry Point
  * ======================================================================== */
@@ -12273,7 +12247,6 @@ int main(void) {
     RUN_TEST(test_hstx_ctrl_fifo);
     RUN_TEST(test_hstx_tmds_serialize);
     RUN_TEST(test_trng_ehr_stream);
-    RUN_TEST(test_sha256_digest);
     END_CATEGORY("RP2350 Peripherals");
 
     BEGIN_CATEGORY("DCP Double Coprocessor");

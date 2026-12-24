@@ -126,6 +126,8 @@ int adc_has_work(void);
 void adc_tick(uint32_t sys_mhz);
 int adc_dreq(void);
 void adc_refresh_irq(void);
+/* Level of ADC_IRQ_FIFO (0 in the untimed native mode, which pends itself). */
+int adc_irq_line(void);
 
 extern adc_state_t adc_state;
 

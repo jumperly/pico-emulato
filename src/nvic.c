@@ -4,6 +4,16 @@
 #include "clocks.h"
 #include "rp2350_rv/rp2350_periph.h"
 #include "gpio.h"
+#include "timer.h"
+#include "pwm.h"
+#include "dma.h"
+#include "pio.h"
+#include "spi.h"
+#include "uart.h"
+#include "i2c.h"
+#include "adc.h"
+#include "usb.h"
+#include "rtc.h"
 #include "emulator.h"
 #include "corepool.h"
 #include "devtools.h"
@@ -204,10 +214,49 @@ void nvic_set_line(int core, uint32_t irq, int up) {
         nvic_signal_irq_core(core, irq);
 }
 
+/* Level of the interrupt line of a peripheral, from the state that drives it.
+ * All of them are level-sensitive. The ones that go through nvic_set_line, and
+ * IO_IRQ_BANK0 (gpio.c), have a line for each core. */
+static int peripheral_line(uint32_t irq) {
+    if (membus_rp2350_mode) {
+        switch (irq) {
+        case 0: case 1: case 2: case 3: return timer_irq_line((int)irq);
+        case 4: case 5: case 6: case 7: return rp2350_timer1_irq_line((int)irq - 4);
+        case 8: case 9: return pwm_irq_line((int)irq - 8);
+        case 10: case 11: case 12: case 13: return dma_irq_line((int)irq - 10);
+        case 14: return usb_irq_line();
+        case 15: case 16: case 17: case 18: case 19: case 20:
+            return pio_irq_line((int)(irq - 15) / 2, (int)(irq - 15) & 1);
+        case 31: case 32: return spi_irq_line((int)irq - 31);
+        case 33: case 34: return uart_irq_line((int)irq - 33);
+        case 35: return adc_irq_line();
+        case 36: case 37: return i2c_irq_line((int)irq - 36);
+        default: return 0;
+        }
+    }
+    switch (irq) {
+    case 0: case 1: case 2: case 3: return timer_irq_line((int)irq);
+    case 4: return pwm_irq_line(0);
+    case 5: return usb_irq_line();
+    case 7: case 8: case 9: case 10: return pio_irq_line((int)(irq - 7) / 2, (int)(irq - 7) & 1);
+    case 11: case 12: return dma_irq_line((int)irq - 11);
+    case 18: case 19: return spi_irq_line((int)irq - 18);
+    case 20: case 21: return uart_irq_line((int)irq - 20);
+    case 22: return adc_irq_line();
+    case 23: case 24: return i2c_irq_line((int)irq - 23);
+    case 25: return rtc_irq_line();
+    default: return 0;
+    }
+}
+
+static int nvic_line_up(int core, uint32_t irq) {
+    return nvic_bit_test(nvic_states[core].line, irq) || peripheral_line(irq) ||
+           (irq == nvic_rp2350_irq(IRQ_IO_IRQ_BANK0) && gpio_irq_line_up(core));
+}
+
 void nvic_line_exception_return(int core, uint32_t vector) {
     if (vector < 16u || vector - 16u >= NUM_EXTERNAL_IRQS_M33) return;
-    if (nvic_bit_test(nvic_states[core].line, vector - 16u))
-        nvic_signal_irq_core(core, vector - 16u);
+    if (nvic_line_up(core, vector - 16u)) nvic_signal_irq_core(core, vector - 16u);
 }
 
 /* ========================================================================
@@ -581,11 +630,11 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
     nvic_state_t *ns = nvic_cur();
     systick_state_t *st = systick_cur();
 
-    /* PPB STIR (M33 only): bits [8:0] = IRQ 0-511 to pend. M0+ has no
-     * STIR (WI). Route through nvic_signal_irq so both cores pend. */
+    /* PPB STIR (M33 only): bits [8:0] = IRQ 0-511 to pend, in the NVIC of
+     * the core that writes. M0+ has no STIR (WI). */
     if (addr == NVIC_STIR) {
         if (membus_rp2350_mode && (val & 0x1FFu) < NUM_EXTERNAL_IRQS_M33)
-            nvic_signal_irq(val & 0x1FFu);
+            nvic_bit_set(ns->pending, val & 0x1FFu);
         return;
     }
 
@@ -653,20 +702,17 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             {
                 uint32_t grp = (addr - NVIC_ICPR) / 4;
                 if (grp < 2) {
-                    /* IO_IRQ_BANK0 is a level line: clearing the pending
-                     * state of a level-sensitive interrupt whose signal is
-                     * still asserted does not change it (ST PM0223 Rev 10
-                     * 4.2.7). The Pico SDK irq_set_enabled() writes ICPR
-                     * before ISER, so a level that already holds when
-                     * gpio_set_irq_enabled_with_callback() (or Arduino-Pico
-                     * attachInterrupt(), interrupts masked) arms it stays. */
-                    uint32_t bank0 = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
-                    uint32_t bank0_bit = 1u << (bank0 % 32u);
-                    if (grp == bank0 / 32u && (val & bank0_bit) &&
-                        gpio_irq_line_up(get_active_core()))
-                        val &= ~bank0_bit;
-                    val &= ~ns->line[grp];
-                    ns->pending[grp] &= ~val;
+                    /* Clearing the pending state of a level-sensitive
+                     * interrupt whose signal is still asserted does not
+                     * change it (ST PM0223 Rev 10 4.2.7). The Pico SDK
+                     * irq_set_enabled() writes ICPR before ISER, so a level
+                     * that already holds when a GPIO interrupt is armed
+                     * stays. */
+                    for (uint32_t left = val; left; left &= left - 1) {
+                        uint32_t irq = grp * 32u + (uint32_t)__builtin_ctz(left);
+                        if (!nvic_line_up(get_active_core(), irq))
+                            nvic_bit_clear(ns->pending, irq);
+                    }
                     if (cpu.debug_enabled)
                         printf("[NVIC] Core %d: Write ICPR%u: 0x%X, pending mask now=0x%X%08X\n",
                                get_active_core(), grp, val, ns->pending[1], ns->pending[0]);
@@ -867,9 +913,11 @@ void nvic_signal_irq(uint32_t irq) {
         if (__builtin_expect(irq_latency_enabled, 0))
             irq_latency_pend(irq);
 
-        /* Set pending on BOTH cores (shared interrupt line) */
+        /* Set pending on BOTH cores (shared interrupt line). A core whose
+         * handler of it runs samples the level when the handler returns. */
         for (int c = 0; c < 2; c++) {
-            nvic_bit_set(nvic_states[c].pending, irq);
+            if (!nvic_bit_test(nvic_states[c].iabr, irq))
+                nvic_bit_set(nvic_states[c].pending, irq);
         }
         corepool_wake_cores();
     }

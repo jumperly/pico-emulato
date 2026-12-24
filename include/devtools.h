@@ -536,13 +536,20 @@ void trng_init(void);
 #define SHA256_CSR       0x00
 #define SHA256_WDATA     0x04
 #define SHA256_SUM0      0x08
-#define SHA256_CSR_WDATA_RDY (1u << 0)
-#define SHA256_CSR_SUM_VLD   (1u << 1)
+/* RP2350 datasheet 12.13.5, CSR */
+#define SHA256_CSR_START             (1u << 0)
+#define SHA256_CSR_WDATA_RDY         (1u << 1)
+#define SHA256_CSR_SUM_VLD           (1u << 2)
 #define SHA256_CSR_ERR_WDATA_NOT_RDY (1u << 4)
-#define SHA256_CSR_START     (1u << 31)
+#define SHA256_CSR_DMA_SIZE          (3u << 8)
+#define SHA256_CSR_BSWAP             (1u << 12)
 int  sha256_match(uint32_t addr);
 uint32_t sha256_read(uint32_t offset);
+/* `offset` keeps the bits of the atomic alias (13:12). */
 void sha256_write(uint32_t offset, uint32_t val);
+/* A byte or halfword write to WDATA. */
+void sha256_write_narrow(uint32_t val, unsigned bytes);
+int  sha256_dreq(void);
 void sha256_init(void);
 
 /* OTP (One-Time Programmable) — stub returning blank state */

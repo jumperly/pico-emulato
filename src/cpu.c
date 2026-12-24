@@ -1452,7 +1452,7 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
             /* RP2350 TIMER1 also advances with shared time (it has no
              * other per-step driver on the native ARM path). */
             if (membus_rp2350_mode && membus_rp2350_periph) {
-                rp2350_timer1_tick((rp2350_periph_state_t *)membus_rp2350_periph, us);
+                rp2350_periph_tick((rp2350_periph_state_t *)membus_rp2350_periph, us);
             }
         } else {
             timing_config.cycle_accumulator = acc;
@@ -2058,7 +2058,7 @@ void dual_core_step(void) {
                 /* Tick RP2350 TIMER1 if active */
                 if (membus_rp2350_mode && membus_rp2350_periph) {
                     rp2350_periph_state_t *ps = (rp2350_periph_state_t *)membus_rp2350_periph;
-                    rp2350_timer1_tick(ps, chunk_us);
+                    rp2350_periph_tick(ps, chunk_us);
                 }
                 /* Service host I/O while the guest sleeps: without this,
                  * the main loop's step-count polls starve across multi-ms

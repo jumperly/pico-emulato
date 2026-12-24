@@ -89,9 +89,10 @@ void uart_advance(uint32_t cycles) {
 void uart_tick(void) { uart_advance(1); }
 
 /* Signal NVIC if any masked interrupt is active */
+int uart_irq_line(int uart_num) { return (uart_state[uart_num].ris & uart_state[uart_num].imsc) != 0; }
+
 static void uart_check_irq(int uart_num) {
-    uart_state_t *u = &uart_state[uart_num];
-    if (u->ris & u->imsc) {
+    if (uart_irq_line(uart_num)) {
         nvic_signal_rp2350_irq(uart_num == 0 ? IRQ_UART0_IRQ : IRQ_UART1_IRQ);
     }
 }

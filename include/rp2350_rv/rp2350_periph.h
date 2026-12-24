@@ -45,16 +45,14 @@ typedef struct {
  * ======================================================================== */
 
 typedef struct {
-    uint32_t vreg_ctrl;        /* VREG control */
-    uint32_t bod_ctrl;         /* Brown-out detector */
-    uint32_t state;            /* Current power state */
-    uint32_t timer;            /* AON timer (64-bit, low word) */
-    uint32_t timer_hi;         /* AON timer high word */
-    uint32_t inte;             /* Interrupt enable */
-    uint32_t intf;             /* Interrupt force */
-    uint32_t ints;             /* Interrupt status */
-    uint32_t regs[32];         /* General register storage */
+    uint32_t regs[64];         /* by offset / 4 */
+    uint64_t time_ms;          /* always-on timer */
+    uint64_t phase;            /* towards its next millisecond */
+    uint32_t xosc;             /* tick source: the crystal, else the LPOSC */
 } rp2350_powman_state_t;
+
+#define POWMAN_CHIP_RESET            0x2C
+#define POWMAN_HAD_WATCHDOG_RESET    (1u << 28)
 
 /* ========================================================================
  * QMI (0x400D0000)
@@ -80,10 +78,11 @@ typedef struct {
 
 /* ========================================================================
  * OTP (0x40120000 control, 0x40130000 data)
- * One-Time Programmable memory — 8192 rows of 16-bit data.
+ * One-Time Programmable memory, 4096 rows: 16 bits of data and 8 of ECC each.
  * ======================================================================== */
 
-#define OTP_NUM_ROWS  8192
+#define OTP_NUM_ROWS  4096
+#define OTP_DATA_SIZE 0x10000   /* two rows a word, one raw row a word, both again guarded */
 
 typedef struct {
     uint16_t data[OTP_NUM_ROWS];  /* OTP data (16-bit per row) */
@@ -151,8 +150,14 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
 uint8_t rp2350_periph_read8(rp2350_periph_state_t *state, uint32_t addr);
 void rp2350_periph_write8(rp2350_periph_state_t *state, uint32_t addr, uint8_t val);
 
+/* `us` microseconds went by: TIMER1 and the always-on timer of POWMAN. */
+void rp2350_periph_tick(rp2350_periph_state_t *state, uint32_t us);
+
 /* Timer1 tick (called from CLINT tick) */
 void rp2350_timer1_tick(rp2350_periph_state_t *state, uint32_t us);
+
+/* Level of TIMER1_IRQ_i. */
+int rp2350_timer1_irq_line(int i);
 
 /* Time until the next armed TIMER1 alarm fires, in microseconds.
  * Same contract as timer_next_wakeup_us (1 when already due, 1000 when

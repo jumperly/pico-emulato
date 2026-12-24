@@ -6,6 +6,7 @@
 #include "storage.h"
 #include "fuse_mount.h"
 #include "devtools.h"
+#include "clocks.h"
 
 /* ROM image buffer */
 uint8_t rom_image[ROM_SIZE];
@@ -595,9 +596,21 @@ int rom_intercept(uint32_t pc) {
         return 1;
     }
 
-    /* RP2350 reboot ('RB') stub at 0x07CA (new) / 0x0752 (legacy) */
+    /* RP2350 reboot ('RB') stub at 0x07CA (new) / 0x0752 (legacy): r0 the
+     * flags with the type in bits 3:0, r1 the delay in milliseconds
+     * (datasheet 5.4.8.24, picoboot_constants.h). */
     if (membus_rp2350_mode && (pc == 0x07CA || pc == 0x0752)) {
-        /* Reboot not implemented; trigger semihosting exit */
+        uint32_t type = cpu.r[0] & 0xFu;
+        if (type == 0u || type == 4u) {  /* the image in flash, after an update or not */
+            uint32_t ms = cpu.r[1] < 16777u ? cpu.r[1] : 16777u;
+            int no_return = (cpu.r[0] & 0x100u) != 0;
+            watchdog_reboot_in(ms * 1000u);
+            cpu.r[0] = 0;
+            cpu.r[15] = no_return ? 0x07CEu : cpu.r[14] & ~1u;
+            cpu.step_count++;
+            return 1;
+        }
+        /* BOOTSEL and a program in RAM: the running one ends here. */
         semihost_exit_requested = 1;
         semihost_exit_code = 0;
         cpu.r[15] = 0xFFFFFFFF;
@@ -701,6 +714,7 @@ void rom_patch_rp2350_arm(void) {
     rom_write16(0x07C8, 0x4770);  /* bx lr - get_sys_info */
     rom_write16(0x07CA, 0x4770);  /* bx lr - reboot */
     rom_write16(0x07CC, 0x4770);  /* bx lr - bootrom_state_reset (no-op: no secure state) */
+    rom_write16(0x07CE, 0xE7FE);  /* b . - reboot waits for the watchdog */
 }
 
 /* Read from ROM */

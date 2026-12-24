@@ -1415,19 +1415,26 @@ void trng_write(uint32_t offset, uint32_t val) {
 static uint32_t sha256_h[8];
 static uint32_t sha256_w[16];
 static int sha256_nw = 0;
-static uint32_t sha256_csr = SHA256_CSR_WDATA_RDY;
-static int sha256_bswap = 1;
+static uint32_t sha256_csr;
+/* Narrow writes to WDATA gather in a word before the core takes them. */
+static uint32_t sha256_gather;
+static unsigned sha256_gathered;
 
-void sha256_init(void) {
+static void sha256_start(void) {
     /* Initial hash values (fractional parts of square roots of primes) */
     sha256_h[0] = 0x6a09e667; sha256_h[1] = 0xbb67ae85;
     sha256_h[2] = 0x3c6ef372; sha256_h[3] = 0xa54ff53a;
     sha256_h[4] = 0x510e527f; sha256_h[5] = 0x9b05688c;
     sha256_h[6] = 0x1f83d9ab; sha256_h[7] = 0x5be0cd19;
     sha256_nw = 0;
+    sha256_gather = sha256_gathered = 0;
     /* START forces WDATA_RDY and SUM_VLD high (silicon behavior). */
-    sha256_csr = SHA256_CSR_WDATA_RDY | SHA256_CSR_SUM_VLD;
-    sha256_bswap = 1;
+    sha256_csr |= SHA256_CSR_WDATA_RDY | SHA256_CSR_SUM_VLD;
+}
+
+void sha256_init(void) {
+    sha256_csr = SHA256_CSR_BSWAP | (2u << 8);  /* reset value 0x1206 */
+    sha256_start();
 }
 
 static uint32_t sha256_rotr(uint32_t x, int n) {
@@ -1482,13 +1489,29 @@ uint32_t sha256_read(uint32_t offset) {
     return 0;
 }
 
+/* The digest of a block takes 57 cycles in the chip and none here, so the core
+ * is always ready for data. */
+int sha256_dreq(void) { return (sha256_csr & SHA256_CSR_WDATA_RDY) != 0; }
+
+void sha256_write_narrow(uint32_t val, unsigned bytes) {
+    sha256_gather |= val << (8u * sha256_gathered);
+    sha256_gathered += bytes;
+    if (sha256_gathered < 4u) return;
+    uint32_t word = sha256_gather;
+    sha256_gather = sha256_gathered = 0;
+    sha256_write(SHA256_WDATA, word);
+}
+
 void sha256_write(uint32_t offset, uint32_t val) {
+    uint32_t alias = offset & 0x3000u;
     offset &= 0xFFF;
     if (offset == SHA256_CSR) {
-        if (val & SHA256_CSR_START) sha256_init();
-        /* BSWAP/DMA_SIZE accepted; ERR bit is W1C */
-        if (val & SHA256_CSR_ERR_WDATA_NOT_RDY)
-            sha256_csr &= ~SHA256_CSR_ERR_WDATA_NOT_RDY;
+        const uint32_t rw = SHA256_CSR_BSWAP | SHA256_CSR_DMA_SIZE;
+        uint32_t next = alias == 0x1000u ? sha256_csr ^ val : alias == 0x2000u ? sha256_csr | val
+                      : alias == 0x3000u ? sha256_csr & ~val : val;
+        sha256_csr = (sha256_csr & ~rw) | (next & rw);
+        if (val & SHA256_CSR_ERR_WDATA_NOT_RDY) sha256_csr &= ~SHA256_CSR_ERR_WDATA_NOT_RDY;
+        if ((val & SHA256_CSR_START) && alias != 0x3000u) sha256_start();
         return;
     }
     if (offset == SHA256_WDATA) {
@@ -1497,7 +1520,7 @@ void sha256_write(uint32_t offset, uint32_t val) {
             return;
         }
         uint32_t w = val;
-        if (sha256_bswap)
+        if (sha256_csr & SHA256_CSR_BSWAP)
             w = ((w >> 24) & 0xFF) | ((w >> 8) & 0xFF00) |
                 ((w << 8) & 0xFF0000) | ((w << 24) & 0xFF000000);
         if (sha256_nw == 0) sha256_csr &= ~SHA256_CSR_SUM_VLD;

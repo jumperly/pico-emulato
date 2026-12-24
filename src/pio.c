@@ -67,6 +67,12 @@ static int pio_reg_offset(uint32_t offset) {
 }
 
 /* Check PIO interrupt conditions and signal NVIC */
+int pio_irq_line(int pio_num, int n) {
+    pio_block_t *p = &pio_state[pio_num];
+    uint32_t intr = pio_compute_intr(p);
+    return (n ? (intr & p->irq1_inte) | p->irq1_intf : (intr & p->irq0_inte) | p->irq0_intf) != 0;
+}
+
 static void pio_check_irq(int pio_num) {
     pio_block_t *p = &pio_state[pio_num];
     uint32_t intr = pio_compute_intr(p);

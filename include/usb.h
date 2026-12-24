@@ -180,6 +180,7 @@ void     usb_init(void);
 int      usb_match(uint32_t addr);  /* Returns 1 if addr in USB range */
 uint32_t usb_read32(uint32_t addr);
 void     usb_write32(uint32_t addr, uint32_t val);
+int      usb_irq_line(void);           /* level of USBCTRL_IRQ */
 
 /* Called from main loop to advance USB host simulation */
 void     usb_step(void);

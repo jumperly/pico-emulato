@@ -8,7 +8,8 @@
  * - INCR_READ / INCR_WRITE address increment
  * - DATA_SIZE: byte / halfword / word
  * - CHAIN_TO for channel chaining
- * - Global interrupt registers (INTR, INTE0/1, INTF0/1, INTS0/1)
+ * - Global interrupt registers (INTR, INTE0/1, INTF0/1, INTS0/1; RP2350 has
+ *   four sets)
  * - Atomic register aliases (SET/CLR/XOR)
  */
 
@@ -108,7 +109,7 @@
 #define DMA_INTE0               0x404
 #define DMA_INTF0               0x408
 #define DMA_INTS0               0x40C
-/* 0x410 reserved */
+#define DMA_INTR1_RP2350        0x410   /* reserved on RP2040 */
 #define DMA_INTE1               0x414
 #define DMA_INTF1               0x418
 #define DMA_INTS1               0x41C
@@ -148,6 +149,8 @@ typedef struct {
     uint32_t intf0;         /* Interrupt force for IRQ 0 */
     uint32_t inte1;         /* Interrupt enable for IRQ 1 */
     uint32_t intf1;         /* Interrupt force for IRQ 1 */
+    uint32_t inte23[2];     /* The same for IRQ 2 and 3 of the RP2350 */
+    uint32_t intf23[2];
 
     /* Misc */
     uint32_t timer[4];      /* Pacing timers */
@@ -165,9 +168,15 @@ void     dma_init(void);
 void     dma_set_paced(int enabled);
 /* Shared-clock mode: 1 when the request of a busy channel is up. */
 int      dma_has_work(void);
-/* System cycles until the wire of a paced SPI or UART raises the request of
- * a busy channel, UINT32_MAX when none is due. */
+/* System cycles until the wire of a SPI, UART or I2C, a PWM wrap or a pacing
+ * timer raises the request of a busy channel, UINT32_MAX when none is due. */
 uint32_t dma_wait_cycles(void);
+/* The pacing timers count system cycles. */
+void     dma_pace(uint64_t cycles);
+/* PWM slice `slice` has wrapped `n` times. */
+void     dma_pwm_wraps(unsigned slice, uint64_t n);
+/* Level of DMA_IRQ_n. */
+int      dma_irq_line(int n);
 /* 1 while the frames DMA has given to SPI `n` are still on the wire. */
 int      dma_spi_busy(int n);
 void     dma_tick(void);

@@ -392,7 +392,7 @@ static void *core_thread_fn(void *arg) {
                         timer_tick(tick_us);
                         rtc_tick(tick_us);
                         if (membus_rp2350_mode && membus_rp2350_periph) {
-                            rp2350_timer1_tick((rp2350_periph_state_t *)membus_rp2350_periph,
+                            rp2350_periph_tick((rp2350_periph_state_t *)membus_rp2350_periph,
                                                tick_us);
                         }
                     }

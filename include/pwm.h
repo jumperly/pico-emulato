@@ -70,6 +70,13 @@ void pwm_init(void);
 uint32_t pwm_read32(uint32_t offset);
 void pwm_write32(uint32_t offset, uint32_t val);
 void pwm_tick(uint32_t cycles);
+/* System cycles to the next wrap of a slice that counts the system clock,
+ * UINT32_MAX for one that stands or counts an input. */
+uint32_t pwm_wrap_cycles(int slice);
+/* The input level of `pin` may have changed: it can be the B of a slice. */
+void pwm_input_changed(uint8_t pin);
+/* Level of PWM_IRQ_WRAP_n (RP2040 has only 0). */
+int pwm_irq_line(int n);
 int pwm_match(uint32_t addr);
 
 /* JS tap: frequency/duty readback for servo/LED/buzzer cells.

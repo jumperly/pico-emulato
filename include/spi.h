@@ -95,6 +95,8 @@ extern spi_state_t spi_state[2];
 void spi_init(void);
 uint32_t spi_read32(int spi_num, uint32_t offset);
 void spi_write32(int spi_num, uint32_t offset, uint32_t val);
+/* Level of the controller's interrupt. */
+int spi_irq_line(int spi_num);
 int spi_match(uint32_t addr);
 
 /* Attach an external device to an SPI bus */

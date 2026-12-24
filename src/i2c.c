@@ -117,9 +117,13 @@ static void i2c_update_irq(int i2c_num) {
         c->raw_intr_stat &= ~I2C_INT_RX_FULL;
     }
 
-    if (c->raw_intr_stat & c->intr_mask) {
+    if (i2c_irq_line(i2c_num)) {
         nvic_signal_rp2350_irq(i2c_num == 0 ? IRQ_I2C0_IRQ : IRQ_I2C1_IRQ);
     }
+}
+
+int i2c_irq_line(int i2c_num) {
+    return (i2c_state[i2c_num].raw_intr_stat & i2c_state[i2c_num].intr_mask) != 0;
 }
 
 /* ========================================================================
@@ -213,6 +217,12 @@ void i2c_write32(int i2c_num, uint32_t offset, uint32_t val) {
     case I2C_DATA_CMD: {
 #ifdef __EMSCRIPTEN__
         if (picoemu_bridge_bus_defer(0, i2c_num, offset, val)) return;
+#endif
+        /* An abort holds the transmit FIFO flushed until IC_CLR_TX_ABRT is
+         * read: what is written until then is lost (RP2040 datasheet 4.3.17,
+         * IC_RAW_INTR_STAT.TX_ABRT). */
+        if (c->raw_intr_stat & I2C_INT_TX_ABRT) break;
+#ifdef __EMSCRIPTEN__
         if (picoemu_bridge_dynamic_i2c()) {
             /* A disabled controller holds its FIFOs empty. Do not send a
              * transaction merely because firmware writes DATA_CMD. */

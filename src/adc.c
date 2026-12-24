@@ -31,11 +31,14 @@ int adc_dreq(void) {
         (ADC_FCS_EN | ADC_FCS_DREQ_EN) && adc_state.fifo_count >= fifo_threshold();
 }
 
-void adc_refresh_irq(void) {
-    if (!timed) return;
+int adc_irq_line(void) {
+    if (!timed) return 0;
     adc_state.intr = adc_state.fifo_count >= fifo_threshold();
-    if ((adc_state.intr & adc_state.inte) | adc_state.intf)
-        nvic_signal_rp2350_irq(IRQ_ADC_IRQ_FIFO);
+    return ((adc_state.intr & adc_state.inte) | adc_state.intf) != 0;
+}
+
+void adc_refresh_irq(void) {
+    if (adc_irq_line()) nvic_signal_rp2350_irq(IRQ_ADC_IRQ_FIFO);
 }
 
 static void adc_begin(void) {
