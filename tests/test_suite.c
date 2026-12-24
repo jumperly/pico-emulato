@@ -3208,6 +3208,43 @@ TEST(test_timer_alarm_fire_and_disarm) {
     PASS();
 }
 
+TEST(test_timer_alarm_fires_on_match_only) {
+    /* "Once armed, the alarm fires when TIMER_ALARM0 == TIMELR": a target the
+     * counter has passed waits for the low word to come round again. embassy-time
+     * parks an empty queue on ALARM0 = 0xFFFFFFFF and re-arms it from the handler,
+     * so firing past targets at once never let the firmware out of the interrupt. */
+    reset_cpu();
+    timer_reset();
+    timer_write32(TIMER_INTE, 0xF);
+    timer_state.time_us = 0x100000000ULL + 1000;
+    timer_write32(TIMER_ALARM0, 0xFFFFFFFFu);
+    timer_write32(TIMER_ALARM1, 999);
+    timer_tick(1);
+    timer_tick(5000);
+    ASSERT_EQ(0, timer_state.intr, "passed targets do not fire");
+    ASSERT_EQ(0x3, timer_state.armed, "they stay armed");
+    ASSERT_TRUE(timer_next_wakeup_us() > 5000, "and do not hold the sleep at 1 us");
+    /* Armed with the value the counter holds: equal, so it fires. */
+    timer_write32(TIMER_ALARM2, (uint32_t)timer_state.time_us);
+    ASSERT_EQ(1, timer_next_wakeup_us(), "a target equal to the counter is due");
+    timer_tick(1);
+    ASSERT_EQ(0x4, timer_state.intr, "target equal to the counter");
+    /* A step of several microseconds crosses its target. */
+    timer_write32(TIMER_ALARM3, (uint32_t)timer_state.time_us + 3);
+    timer_tick(10);
+    ASSERT_EQ(0xC, timer_state.intr, "target crossed within a step");
+    /* The low word wraps: alarm 0 at 0xFFFFFFFF, alarm 1 at 999 of the next turn. */
+    timer_state.time_us = 0x1FFFFFFFEULL;
+    timer_tick(1);
+    ASSERT_EQ(0xD, timer_state.intr, "0xFFFFFFFF is reached at the end of the turn");
+    timer_tick(999);
+    ASSERT_EQ(0xD, timer_state.intr, "998 of the next turn");
+    timer_tick(1);
+    ASSERT_EQ(0xF, timer_state.intr, "999 of the next turn");
+    ASSERT_EQ(0, timer_state.armed, "fired alarms disarm");
+    PASS();
+}
+
 TEST(test_timer_64bit_latch_read) {
     reset_cpu();
     timer_reset();
@@ -3768,6 +3805,47 @@ TEST(test_cpu_step_delivers_pending_external_irq) {
     PASS();
 }
 
+TEST(test_wfe_event_register) {
+    /* Each core has an Event Register (ARMv6-M, B1.5.18): SEV of any core, an
+     * exception entry and an exception return set it, and a WFE that finds it set
+     * clears it and goes on. An executor polls its tasks and then runs WFE: an
+     * interrupt between the two must not be slept through. */
+    reset_cpu();
+    instr_sev(0xBF40);
+    instr_wfe(0xBF20);
+    ASSERT_EQ(0, cores[0].is_wfi, "an event before WFE: no sleep");
+    instr_wfe(0xBF20);
+    ASSERT_TRUE(cores[0].is_wfi, "the event was used up: sleep");
+    set_active_core(CORE1);
+    instr_sev(0xBF40);
+    ASSERT_EQ(0, cores[0].is_wfi, "SEV of the other core wakes");
+    instr_wfe(0xBF20);
+    ASSERT_EQ(0, cores[1].is_wfi, "SEV sets the register of its own core too");
+    set_active_core(CORE0);
+    instr_wfe(0xBF20);
+    ASSERT_TRUE(cores[0].is_wfi, "the wake-up used the event up");
+    cores[0].is_wfi = 0;
+
+    instr_wfi(0xBF30);
+    instr_sev(0xBF40);
+    ASSERT_TRUE(cores[0].is_wfi, "SEV does not end WFI");
+    cores[0].is_wfi = 0;
+    instr_wfe(0xBF20);
+    ASSERT_EQ(0, cores[0].is_wfi, "but it is remembered");
+
+    install_vector_handler(16, FLASH_BASE + 0x260);
+    cpu_exception_entry(16);
+    instr_wfe(0xBF20);
+    ASSERT_EQ(0, cores[0].is_wfi, "exception entry is an event");
+    cpu_exception_return(0xFFFFFFF9);
+    instr_wfe(0xBF20);
+    ASSERT_EQ(0, cores[0].is_wfi, "exception return is an event");
+    instr_wfe(0xBF20);
+    ASSERT_TRUE(cores[0].is_wfi, "nothing happened since: sleep");
+    cores[0].is_wfi = 0;
+    PASS();
+}
+
 TEST(test_exception_nesting_restores_previous_exception) {
     reset_cpu();
 
@@ -4142,6 +4220,152 @@ TEST(test_usb_multipacket_in_keeps_per_packet_len) {
         ASSERT_EQ(0, (int)(bc & USB_BUF_CTRL_AVAILABLE), "AVAILABLE must be clear");
         ASSERT_EQ(0, (int)(bc & USB_BUF_CTRL_FULL), "FULL must be clear (HW clears both on TX completion; sync asserts !FULL)");
     }
+    PASS();
+}
+
+static uint32_t usb_setup_word(int n) {
+    return mem_read32(USBCTRL_DPRAM_BASE + USB_DPRAM_SETUP + 4 * n);
+}
+
+TEST(test_usb_stall_ends_control_transfer) {
+    /* A device refuses a request (a string it does not have, a class request it
+     * does not know) with STALL: the bit in the EP0 buffer control together with
+     * the EP_STALL_ARM bit of the direction. The host drops the transfer and goes
+     * on with the next request; its SETUP disarms the STALL. */
+    usb_init();
+    mem_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, 1);
+    usb_state.enum_state = USB_ENUM_GET_STRING_SN;
+    usb_state.ctrl_state = USB_CTRL_WAIT_DATA_IN;
+    usb_state.in_expected_len = 64;
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL, USB_BUF_CTRL_STALL);
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL + 4, USB_BUF_CTRL_STALL);
+    usb_step();
+    ASSERT_EQ(USB_CTRL_WAIT_DATA_IN, usb_state.ctrl_state, "EP0 stalls only when armed");
+    mem_write32(USBCTRL_REGS_BASE + USB_EP_STALL_ARM, 3);
+    usb_step();
+    ASSERT_EQ(USB_ENUM_SET_CONFIG, usb_state.enum_state, "the host goes on");
+    ASSERT_EQ(0x00010900, usb_setup_word(0), "with SET_CONFIGURATION 1");
+    ASSERT_EQ(0, mem_read32(USBCTRL_REGS_BASE + USB_EP_STALL_ARM), "SETUP disarms the STALL");
+    ASSERT_EQ(0, usb_state.buff_status, "a STALL completes no buffer");
+    /* The STALL bit left in the buffer control does not refuse the new request. */
+    usb_step();
+    usb_step();
+    ASSERT_EQ(USB_CTRL_WAIT_STATUS_IN, usb_state.ctrl_state, "the status stage is awaited");
+    /* A request without a data stage is refused in its status stage. */
+    mem_write32(USBCTRL_REGS_BASE + USB_EP_STALL_ARM, 1);
+    usb_step();
+    ASSERT_EQ(USB_ENUM_SET_INTERFACE, usb_state.enum_state, "SET_CONFIGURATION is over");
+    /* OUT data: the direction of the STALL is EP0 OUT. */
+    usb_state.enum_state = USB_ENUM_CDC_SET_LINE_CODING;
+    usb_state.ctrl_state = USB_CTRL_WAIT_DATA_OUT;
+    mem_write32(USBCTRL_REGS_BASE + USB_EP_STALL_ARM, 2);
+    usb_step();
+    ASSERT_EQ(USB_ENUM_CDC_SET_CTRL_LINE, usb_state.enum_state, "SET_LINE_CODING is over");
+    PASS();
+}
+
+/* Answers the pending IN request of the emulated host with data. */
+static void usb_answer_in(const uint8_t *data, int len) {
+    usb_step();  /* SETUP_SENT -> WAIT_DATA_IN */
+    for (int i = 0; i < len; i++)
+        mem_write8(USBCTRL_DPRAM_BASE + USB_DPRAM_EP0_BUF + i, data[i]);
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL,
+                USB_BUF_CTRL_AVAILABLE | USB_BUF_CTRL_FULL | (uint32_t)len);
+    usb_step();  /* data */
+    mem_write32(USBCTRL_DPRAM_BASE + USB_DPRAM_BUF_CTRL + 4, USB_BUF_CTRL_AVAILABLE | 64);
+    usb_step();  /* status, then the next request */
+}
+
+TEST(test_usb_host_asks_for_listed_strings_only) {
+    /* iManufacturer, iProduct and iSerialNumber of the device descriptor are the
+     * string indexes; 0 says there is no string and a host never asks for it. */
+    static const struct { uint8_t index[3]; uint32_t request[5]; } cases[] = {
+        {{1, 2, 3}, {0x03010680, 0x03020680, 0x03030680, 0x00010900}},
+        {{1, 2, 0}, {0x03010680, 0x03020680, 0x00010900}},
+        {{0, 5, 0}, {0x03050680, 0x00010900}},
+        {{0, 0, 0}, {0x00010900}},
+    };
+    static const uint8_t lang[4] = {4, 3, 9, 4};
+    static const uint8_t text[4] = {4, 3, 'x', 0};
+    for (unsigned n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+        uint8_t device[18] = {18, 1, 0, 2, 0xEF, 2, 1, 64, 0xFE, 0xCA, 0x0A, 0, 0, 1};
+        uint8_t config[9] = {9, 2, 9, 0, 1, 1, 0, 0x80, 50};
+        device[14] = cases[n].index[0];
+        device[15] = cases[n].index[1];
+        device[16] = cases[n].index[2];
+        device[17] = 1;
+        usb_init();
+        mem_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, 1);
+        usb_state.enum_state = USB_ENUM_GET_DESC_FULL;
+        usb_state.ctrl_state = USB_CTRL_DONE;
+        usb_step();
+        ASSERT_EQ(0x01000680, usb_setup_word(0), "device descriptor");
+        usb_answer_in(device, 18);
+        usb_answer_in(config, 9);
+        usb_answer_in(config, 9);
+        ASSERT_EQ(0x03000680, usb_setup_word(0), "languages");
+        usb_answer_in(lang, 4);
+        for (int i = 0; cases[n].request[i]; i++) {
+            ASSERT_EQ(cases[n].request[i], usb_setup_word(0), "next request");
+            if (cases[n].request[i] != 0x00010900) usb_answer_in(text, 4);
+        }
+        ASSERT_EQ(USB_ENUM_SET_CONFIG, usb_state.enum_state, "configuration comes last");
+    }
+    PASS();
+}
+
+static void usb_poll_host(int polls) {
+    for (int i = 0; i < polls; i++) usb_step();
+}
+
+TEST(test_usb_host_gives_time_after_bus_reset) {
+    /* A host holds the reset for 10 ms and then waits 10 ms more before the first
+     * request (USB 2.0, 7.1.7.5). Firmware that is busy when the reset comes may
+     * clear SETUP_REC together with BUS_RESET (embassy-rp does): no SETUP may be
+     * there before it has seen the reset. */
+    uint64_t saved = global_cycle_count;
+    int saved_clock = (int)timing_config.cycles_per_us;
+    timing_config.cycles_per_us = 150;
+    usb_init();
+    mem_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, 1);
+    mem_write32(USBCTRL_REGS_BASE + USB_SIE_CTRL, USB_SIE_CTRL_PULLUP_EN);
+    usb_poll_host(2000);
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_BUS_RESET, "the bus was reset");
+    ASSERT_EQ(0, usb_state.sie_status & USB_SIE_SETUP_REC, "no request before the firmware saw it");
+    global_cycle_count += 15000ull * 150;
+    usb_poll_host(2000);
+    ASSERT_EQ(0, usb_state.sie_status & USB_SIE_SETUP_REC, "nor after 15 ms");
+    mem_write32(USBCTRL_REGS_BASE + USB_SIE_STATUS, USB_SIE_BUS_RESET | USB_SIE_SETUP_REC);
+    usb_poll_host(2000);
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_SETUP_REC, "the request follows the acknowledgement");
+    ASSERT_EQ(0x01000680, usb_setup_word(0), "device descriptor");
+
+    /* The host does not wait for a device that never answers the reset. */
+    usb_init();
+    mem_write32(USBCTRL_REGS_BASE + USB_MAIN_CTRL, 1);
+    mem_write32(USBCTRL_REGS_BASE + USB_SIE_CTRL, USB_SIE_CTRL_PULLUP_EN);
+    usb_poll_host(2000);
+    ASSERT_EQ(0, usb_state.sie_status & USB_SIE_SETUP_REC, "waiting");
+    global_cycle_count += 20000ull * 150;
+    usb_poll_host(2000);
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_SETUP_REC, "20 ms after the reset");
+
+    /* "USB sets an upper limit of 5 seconds ... for any command to be processed"
+     * (9.2.6.1). Then the host resets the port and starts again. */
+    mem_write32(USBCTRL_REGS_BASE + USB_SIE_STATUS, USB_SIE_BUS_RESET | USB_SIE_SETUP_REC);
+    global_cycle_count += 4900000ull * 150;
+    usb_poll_host(2000);
+    ASSERT_EQ(0, usb_state.sie_status & USB_SIE_BUS_RESET, "4.9 s: still waiting");
+    global_cycle_count += 100000ull * 150;
+    usb_poll_host(2000);
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_BUS_RESET, "5 s: the port is reset");
+    mem_write32(USBCTRL_REGS_BASE + USB_SIE_STATUS, USB_SIE_BUS_RESET | USB_SIE_SETUP_REC);
+    usb_poll_host(2000);
+    ASSERT_TRUE(usb_state.sie_status & USB_SIE_SETUP_REC, "and the first request comes again");
+    ASSERT_EQ(0x01000680, usb_setup_word(0), "device descriptor again");
+    usb_init();
+    global_cycle_count = saved;
+    timing_config.cycles_per_us = (uint32_t)saved_clock;
     PASS();
 }
 
@@ -6679,6 +6903,280 @@ TEST(test_vnet_peer_backlog_cap) {
     vnet_cleanup();
     PASS();
 }
+
+/* ========================================================================
+ * CYW43 gSPI at the PIO registers, as its two drivers use it: pico-sdk
+ * (cyw43_bus_pio_spi.c, also Arduino-Pico and MicroPython) and Embassy
+ * (cyw43 0.7.0 over cyw43-pio 0.10.0).
+ * ======================================================================== */
+
+/* cyw43-pio for 75 MHz: the pico-sdk program (the first six instructions,
+ * spi_gap01_sample0) and a wake-up on the interrupt line of the chip. */
+static const uint16_t gspi_program[8] = {
+    0x6001, /* 0: out pins, 1     side 0 */
+    0x1040, /* 1: jmp x--, 0      side 1 */
+    0xE080, /* 2: set pindirs, 0  side 0 */
+    0xB042, /* 3: nop             side 1 */
+    0x4001, /* 4: in pins, 1      side 0 */
+    0x1084, /* 5: jmp y--, 4      side 1 */
+    0x20A0, /* 6: wait 1 pin, 0   side 0 */
+    0xC000, /* 7: irq 0           side 0 */
+};
+
+static void gspi_exec(uint16_t instr) {
+    pio_write32(0, PIO_SM0_INSTR, instr);
+    pio_forced_step();
+}
+
+static void gspi_begin(uint32_t wrap_top) {
+    reset_cpu();
+    gpio_init();
+    pio_init();
+    cyw43_init();
+    cyw43.enabled = 1;
+    for (uint32_t i = 0; i < 8; i++)
+        pio_write32(0, PIO_INSTR_MEM0 + 4 * i, gspi_program[i]);
+    pio_write32(0, PIO_SM0_EXECCTRL, wrap_top << 12);
+    pio_write32(0, PIO_SM0_SHIFTCTRL, 3u << 16);  /* autopull, autopush, shift left */
+    pio_write32(0, PIO_SM0_PINCTRL, (1u << 29) | (1u << 26) | (1u << 20) |
+                (24u << 15) | (29u << 10) | (24u << 5) | 24u);
+    gspi_exec(0x0000);  /* both set-ups end with a jump to the program */
+}
+
+/* 1: the words travel by DMA, one beat per cycle on the DREQ of the FIFO, and
+ * the state machine runs in between, as in the product bridge. */
+static int gspi_by_dma = 0;
+
+static void gspi_cycles(int n) {
+    while (n--) { dma_tick(); pio_step(); }
+}
+
+static void gspi_dma_start(unsigned ch, uint32_t from, uint32_t to, int words, uint32_t incr, uint32_t treq) {
+    uint32_t base = DMA_BASE + ch * DMA_CH_STRIDE;
+    mem_write32(base + DMA_CH_READ_ADDR, from);
+    mem_write32(base + DMA_CH_WRITE_ADDR, to);
+    mem_write32(base + DMA_CH_TRANS_COUNT, (uint32_t)words);
+    mem_write32(base + DMA_CH_CTRL_TRIG, DMA_CTRL_EN | (2u << DMA_CTRL_DATA_SIZE_SHIFT) | incr |
+                (ch << DMA_CTRL_CHAIN_TO_SHIFT) | (treq << DMA_CTRL_TREQ_SEL_SHIFT));
+    gspi_cycles(1);
+}
+
+static int gspi_dma_busy(unsigned ch) {
+    return (mem_read32(DMA_BASE + ch * DMA_CH_STRIDE + DMA_CH_CTRL_TRIG) & DMA_CTRL_BUSY) != 0;
+}
+
+static void gspi_dma_wait(unsigned ch, int cycles) {
+    while (gspi_dma_busy(ch) && cycles--) gspi_cycles(1);
+}
+
+static int gspi_dma_words(int sdk, const uint32_t *tx, int ntx, uint32_t *rx, int nrx) {
+    uint32_t src = RAM_BASE + 0x1000, dst = RAM_BASE + 0x3000;
+    int cycles = 4 * (ntx + nrx) + 16;
+    for (int i = 0; i < ntx; i++) mem_write32(src + 4 * (uint32_t)i, tx[i]);
+    if (sdk) {
+        /* Both channels are armed before the start. Without an answer the driver
+         * waits for TXSTALL and stops the state machine. */
+        gspi_dma_start(0, src, PIO0_BASE + PIO_TXF0, ntx, DMA_CTRL_INCR_READ, 0);
+        if (nrx) gspi_dma_start(1, PIO0_BASE + PIO_RXF0, dst, nrx, DMA_CTRL_INCR_WRITE, 4);
+        pio_write32(0, PIO_FDEBUG, 1u << 24);
+        pio_write32(0, PIO_CTRL, 1);
+        if (nrx) {
+            gspi_dma_wait(0, cycles);
+            gspi_dma_wait(1, cycles);
+        } else {
+            while (!(pio_read32(0, PIO_FDEBUG) & (1u << 24)) && cycles--) gspi_cycles(1);
+            pio_write32(0, PIO_CTRL, 0);
+        }
+    } else {
+        pio_write32(0, PIO_CTRL, 1);
+        gspi_dma_start(0, src, PIO0_BASE + PIO_TXF0, ntx, DMA_CTRL_INCR_READ, 0);
+        gspi_dma_wait(0, cycles);
+        gspi_dma_start(0, PIO0_BASE + PIO_RXF0, dst, nrx, DMA_CTRL_INCR_WRITE, 4);
+        gspi_dma_wait(0, cycles);
+    }
+    if (gspi_dma_busy(0) || gspi_dma_busy(1)) return 0;
+    for (int i = 0; i < nrx; i++) rx[i] = mem_read32(dst + 4 * (uint32_t)i);
+    return !pio_dreq(4);
+}
+
+/* Bit counts, start and words of one transfer; 0 when a word does not come. */
+static int gspi_transfer(int sdk, const uint32_t *tx, int ntx, uint32_t *rx, int nrx) {
+    pio_write32(0, PIO_CTRL, 0);
+    if (sdk) {
+        pio_write32(0, PIO_CTRL, 1u << 4);  /* pio_sm_restart */
+        pio_write32(0, PIO_CTRL, 1u << 8);  /* pio_sm_clkdiv_restart */
+    }
+    pio_write32(0, PIO_TXF0, (uint32_t)ntx * 32 - 1);
+    gspi_exec(0x6020);                      /* out x, 32 */
+    pio_write32(0, PIO_TXF0, nrx ? (uint32_t)nrx * 32 - 1 : 0);
+    gspi_exec(0x6040);                      /* out y, 32 */
+    if (!sdk) gspi_exec(0xE081);            /* set pindirs, 1 */
+    gspi_exec(0x0000);                      /* jmp 0 */
+    if (gspi_by_dma) return gspi_dma_words(sdk, tx, ntx, rx, nrx);
+    pio_write32(0, PIO_CTRL, 1);
+    for (int i = 0; i < ntx; i++) pio_write32(0, PIO_TXF0, tx[i]);
+    for (int i = 0; i < nrx; i++) {
+        if (!pio_dreq(4) || (pio_read32(0, PIO_FSTAT) & (1u << 8))) return 0;
+        rx[i] = pio_read32(0, PIO_RXF0);
+    }
+    return !pio_dreq(4);
+}
+
+static uint32_t gspi_cmd(int write, uint32_t func, uint32_t addr, uint32_t size) {
+    return ((uint32_t)write << 31) | (1u << 30) | (func << 28) | (addr << 11) | size;
+}
+static uint32_t gspi_swap16(uint32_t v) { return (v << 16) | (v >> 16); }
+static uint32_t gspi_swap32(uint32_t v) {
+    return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
+}
+
+static void gspi_run_pico_sdk(void) {
+    gspi_begin(5);
+    uint32_t tx[260], rx[8];
+    /* 16-bit words until SPI_BUS_CONTROL says otherwise: low half first. */
+    tx[0] = gspi_swap16(gspi_cmd(0, 0, 0x14, 4));
+    ASSERT_TRUE(gspi_transfer(1, tx, 1, rx, 1), "read of the test register");
+    ASSERT_EQ(0xFEEDBEAD, gspi_swap16(rx[0]), "FEEDBEAD");
+    ASSERT_TRUE(gspi_transfer(1, tx, 1, rx, 1), "a second poll is still 16-bit");
+    ASSERT_EQ(0xFEEDBEAD, gspi_swap16(rx[0]), "FEEDBEAD again");
+    /* 32-bit big-endian words, no status word. A write reads nothing back. */
+    tx[0] = gspi_swap16(gspi_cmd(1, 0, 0x00, 4));
+    tx[1] = gspi_swap16(0x000204B3);
+    ASSERT_TRUE(gspi_transfer(1, tx, 2, rx, 0), "write of SPI_BUS_CONTROL");
+    ASSERT_TRUE(pio_read32(0, PIO_FDEBUG) & (1u << 24), "TXSTALL ends the write");
+    tx[0] = gspi_swap32(gspi_cmd(0, 0, 0x14, 4));
+    ASSERT_TRUE(gspi_transfer(1, tx, 1, rx, 1), "read in 32-bit words");
+    ASSERT_EQ(0xFEEDBEAD, gspi_swap32(rx[0]), "FEEDBEAD in 32-bit words");
+    /* 16 bytes of response delay on the backplane, then the register. */
+    tx[0] = gspi_swap32(gspi_cmd(1, 0, 0x1D, 1));
+    tx[1] = gspi_swap32(16);
+    ASSERT_TRUE(gspi_transfer(1, tx, 2, rx, 0), "write of the F1 response delay");
+    tx[0] = gspi_swap32(gspi_cmd(0, 1, 0x1000E, 1));
+    ASSERT_TRUE(gspi_transfer(1, tx, 1, rx, 5), "backplane read");
+    ASSERT_EQ(0xC0, gspi_swap32(rx[4]) & 0xC0, "HT and ALP clocks after four words");
+    /* The program wraps after its read loop: nothing runs between transfers. */
+    ASSERT_EQ(0, pio_has_work(), "idle between transfers");
+    for (int i = 0; i < 8; i++) pio_step();
+    ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "no PIO interrupt");
+    /* A long frame of the WLAN function arrives whole and gets its answer. */
+    static const uint8_t head[28] = {
+        0x0C, 4, 0xF3, 0xFB, 0, 0, 0, 12, 0, 0, 0, 0,    /* SDPCM: 1036 bytes */
+        7, 1, 0, 0, 0xF0, 3, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, /* CDC: WLC_SET_VAR, id 1 */
+    };
+    memset(tx, 0, sizeof(tx));
+    tx[0] = gspi_cmd(1, 2, 0, 1036);
+    memcpy(&tx[1], head, sizeof(head));
+    memcpy(&tx[8], "clmload", 8);
+    for (int i = 0; i < 260; i++) tx[i] = gspi_swap32(tx[i]);
+    ASSERT_TRUE(gspi_transfer(1, tx, 260, rx, 0), "F2 write of 1036 bytes");
+    tx[0] = gspi_swap32(gspi_cmd(0, 0, 0x08, 4));
+    ASSERT_TRUE(gspi_transfer(1, tx, 1, rx, 1), "read of the status");
+    ASSERT_EQ(0x120, gspi_swap32(rx[0]) & 0x1FF, "status: a packet is there");
+    PASS();
+}
+
+static void gspi_run_embassy(void) {
+    gspi_begin(7);
+    uint32_t tx[32], rx[64];
+    tx[0] = gspi_swap16(gspi_cmd(0, 0, 0x14, 4));
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 2), "the word and the status slot");
+    ASSERT_EQ(0xFEEDBEAD, gspi_swap16(rx[0]), "FEEDBEAD");
+    tx[0] = gspi_swap16(gspi_cmd(1, 0, 0x18, 4));
+    tx[1] = gspi_swap16(0x12345678);
+    ASSERT_TRUE(gspi_transfer(0, tx, 2, rx, 1), "a write reads the status slot");
+    tx[0] = gspi_swap16(gspi_cmd(0, 0, 0x18, 4));
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 2), "read back");
+    ASSERT_EQ(0x12345678, gspi_swap16(rx[0]), "the test pattern");
+    /* 32-bit little-endian words with the status word after each transfer. */
+    tx[0] = gspi_swap16(gspi_cmd(1, 0, 0x00, 4));
+    tx[1] = gspi_swap16(0x000304B1);
+    ASSERT_TRUE(gspi_transfer(0, tx, 2, rx, 1), "write of SPI_BUS_CONTROL");
+    tx[0] = gspi_cmd(0, 0, 0x14, 4);
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 2), "read in 32-bit words");
+    ASSERT_EQ(0xFEEDBEAD, rx[0], "FEEDBEAD as it is");
+    ASSERT_EQ(0x20, rx[1], "status: F2 ready, no packet");
+    /* A byte of SPI_BUS_CONTROL leaves the others alone. */
+    tx[0] = gspi_cmd(1, 0, 0x01, 1);
+    tx[1] = 8;
+    ASSERT_TRUE(gspi_transfer(0, tx, 2, rx, 1), "write of one byte");
+    tx[0] = gspi_cmd(0, 0, 0x00, 4);
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 2), "read of SPI_BUS_CONTROL");
+    ASSERT_EQ(0x000308B1, rx[0], "one byte changed");
+    /* One word of response delay (4 bytes, the reset value). */
+    tx[0] = gspi_cmd(0, 1, 0x1000E, 1);
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 3), "backplane read");
+    ASSERT_EQ(0xC0, rx[1] & 0xC0, "HT and ALP clocks after one word");
+    ASSERT_EQ(0x20, rx[2], "status after a backplane read");
+    /* The program waits for the interrupt line of the chip and holds nothing. */
+    ASSERT_EQ(6, pio_read32(0, PIO_SM0_ADDR), "waiting at 'wait 1 pin, 0'");
+    ASSERT_EQ(0, pio_has_work(), "idle while the line is low");
+    for (int i = 0; i < 8; i++) pio_step();
+    ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "no PIO interrupt yet");
+    /* "gpioout" (mask 1, value 1): the WL_GPIO0 LED. The answer raises the line,
+     * the status word names the packet, and the program sets its IRQ flag. */
+    static const uint8_t ioctl[44] = {
+        44, 0, 0xD3, 0xFF, 0, 0, 0, 12, 0, 0, 0, 0,    /* SDPCM */
+        7, 1, 0, 0, 16, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, /* CDC: WLC_SET_VAR, id 1 */
+        'g', 'p', 'i', 'o', 'o', 'u', 't', 0, 1, 0, 0, 0, 1, 0, 0, 0,
+    };
+    tx[0] = gspi_cmd(1, 2, 0, 44);
+    memcpy(&tx[1], ioctl, 44);
+    ASSERT_TRUE(gspi_transfer(0, tx, 12, rx, 1), "F2 write");
+    ASSERT_EQ(1, cyw43_host_gpio_state() & 1, "WL_GPIO0 is high");
+    ASSERT_EQ(0x120, rx[0] & 0x1FF, "status: a packet is there");
+    uint32_t len = (rx[0] >> 9) & 0x7FF;
+    ASSERT_EQ(28, len, "its length");
+    ASSERT_EQ(1, pio_has_work(), "the line is high");
+    for (int i = 0; i < 8; i++) pio_step();
+    ASSERT_EQ(1, pio_read32(0, PIO_IRQ), "PIO IRQ flag 0");
+    ASSERT_EQ(0, pio_has_work(), "back at the start of the program");
+    pio_write32(0, PIO_IRQ, 1);
+    tx[0] = gspi_cmd(0, 2, 0, len);
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 8), "F2 read");
+    ASSERT_EQ(0xFFE3001C, rx[0], "SDPCM size and its complement");
+    ASSERT_EQ(0x20, rx[7], "status: no more packets");
+    for (int i = 0; i < 8; i++) pio_step();
+    ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "the line is low again");
+    /* A frame of 43 bytes goes over the bus as 11 words, yet its length is the one
+     * of the SDPCM header: the answer has the 15 bytes the driver asked for. */
+    static const uint8_t query[44] = {
+        43, 0, 0xD4, 0xFF, 1, 0, 0, 12, 0, 0, 0, 0,    /* SDPCM */
+        6, 1, 0, 0, 15, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, /* CDC: WLC_GET_VAR, id 2 */
+        'c', 'l', 'm', 'l', 'o', 'a', 'd', '_', 's', 't', 'a', 't', 'u', 's', 0, 0,
+    };
+    tx[0] = gspi_cmd(1, 2, 0, 44);
+    memcpy(&tx[1], query, 44);
+    ASSERT_TRUE(gspi_transfer(0, tx, 12, rx, 1), "F2 write of a query");
+    ASSERT_EQ(43, (rx[0] >> 9) & 0x7FF, "the length of the answer");
+    tx[0] = gspi_cmd(0, 2, 0, 43);
+    ASSERT_TRUE(gspi_transfer(0, tx, 1, rx, 12), "F2 read of the answer");
+    ASSERT_EQ(0xFFD4002B, rx[0], "SDPCM size of the answer");
+    ASSERT_EQ(15, rx[4], "CDC length of the answer");
+    ASSERT_EQ(0, rx[7], "clmload_status is 0");
+    /* An event of the chip while the core sleeps. */
+    gpio_set_input_pin(24, 1);
+    ASSERT_EQ(1, pio_has_work(), "the chip raised its line");
+    for (int i = 0; i < 8; i++) pio_step();
+    ASSERT_EQ(1, pio_read32(0, PIO_IRQ), "and the program saw it");
+    PASS();
+}
+
+static void gspi_run(void (*body)(void), int by_dma) {
+    dma_init();
+    dma_set_paced(by_dma);
+    gspi_by_dma = by_dma;
+    body();
+    gspi_by_dma = 0;
+    dma_set_paced(0);
+    dma_init();
+    cyw43.enabled = 0;
+    cyw43_init();
+}
+
+TEST(test_cyw43_gspi_pico_sdk) { gspi_run(gspi_run_pico_sdk, 0); }
+TEST(test_cyw43_gspi_embassy) { gspi_run(gspi_run_embassy, 0); }
+TEST(test_cyw43_gspi_pico_sdk_dma) { gspi_run(gspi_run_pico_sdk, 1); }
+TEST(test_cyw43_gspi_embassy_dma) { gspi_run(gspi_run_embassy, 1); }
 
 /* ========================================================================
  * Internal GATT responder tests (no guest needed: drive the ATT handler
@@ -9353,13 +9851,13 @@ TEST(test_m33_thumb2_tbb_tbh) {    /* Table branches (unreachable before: bit6 r
 }
 
 TEST(test_m33_thumb2_ldrex_strex) {
-    /* Word exclusives: E853 2000 = ldrex r2, [r3]; E846 5400 =
+    /* Word exclusives: E853 2F00 = ldrex r2, [r3]; E846 5400 =
      * strex r4, r5, [r6]. Single-core: plain access + success. */
     reset_cpu();
     uint32_t cell = RAM_BASE + 0x2000;
     mem_write32(cell, 0x12345678);
     cpu.r[3] = cell;
-    thumb32_step(0x10000100, 0xE853, 0x2000);
+    thumb32_step(0x10000100, 0xE853, 0x2F00);
     ASSERT_EQ(0x12345678, cpu.r[2], "LDREX loads word");
     cpu.r[6] = cell;
     cpu.r[5] = 0xAABBCCDD;
@@ -9386,6 +9884,145 @@ TEST(test_m33_thumb2_ldaex_strexb) {
     ASSERT_EQ(0, cpu.r[6], "STREXB reports success (0)");
     ASSERT_EQ(1, mem_read8(cell), "STREXB stores byte");
     ASSERT_EQ(0x10000104, cpu.r[15], "STREXB advances PC by 4");
+    PASS();
+}
+
+TEST(test_m33_thumb2_hints) {
+    /* F3AF 80xx: the number of the hint is in bits 7:0 (NOP 0, YIELD 1, WFE 2,
+     * WFI 3, SEV 4), not in bits 7:4 as in the 16-bit form. */
+    reset_cpu();
+    thumb32_step(0x10000100, 0xF3AF, 0x8003);
+    ASSERT_TRUE(cores[0].is_wfi, "WFI.W sleeps");
+    cores[0].is_wfi = 0;
+    thumb32_step(0x10000100, 0xF3AF, 0x8002);
+    ASSERT_TRUE(cores[0].is_wfi, "WFE.W sleeps");
+    set_active_core(CORE1);
+    thumb32_step(0x10000100, 0xF3AF, 0x8004);
+    set_active_core(CORE0);
+    ASSERT_EQ(0, cores[0].is_wfi, "SEV.W of the other core wakes");
+    thumb32_step(0x10000100, 0xF3AF, 0x8000);
+    thumb32_step(0x10000100, 0xF3AF, 0x8001);
+    ASSERT_EQ(0, cores[0].is_wfi, "NOP.W and YIELD.W do nothing");
+    ASSERT_EQ(0x10000104, cpu.r[15], "and move on by 4");
+    PASS();
+}
+
+TEST(test_m33_thumb2_exclusive_forms) {
+    /* Offsets of the word forms: E856 1F06 = ldrex r1, [r6, #24] and E846 0106 =
+     * strex r1, r0, [r6, #24], as LLVM emits them for embassy-executor. Taken for
+     * LDRD / STRD the load wrote r15. */
+    reset_cpu();
+    uint32_t cell = RAM_BASE + 0x2000;
+    mem_write32(cell + 24, 0x11223344);
+    cpu.r[6] = cell;
+    thumb32_step(0x10000100, 0xE856, 0x1F06);
+    ASSERT_EQ(0x11223344, cpu.r[1], "LDREX with an offset loads its word");
+    ASSERT_EQ(0x10000104, cpu.r[15], "LDREX with an offset leaves PC alone");
+    cpu.r[0] = 0x101;
+    thumb32_step(0x10000100, 0xE846, 0x0106);
+    ASSERT_EQ(0, cpu.r[1], "STREX with an offset succeeds");
+    ASSERT_EQ(0x101, mem_read32(cell + 24), "STREX with an offset stores its word");
+    ASSERT_EQ(0, mem_read32(cell), "the base word is untouched");
+
+    /* E8D4 6F4F = ldrexb r6, [r4]; E8C4 0FC6 = stlexb r6, r0, [r4]; E8D4 6F5F = ldrexh;
+     * E8C4 0FD6 = stlexh; E8D4 6FEF = ldaex; E8C4 0FE6 = stlex. */
+    uint32_t b = RAM_BASE + 0x2100;
+    mem_write32(b, 0xCAFEBABE);
+    cpu.r[4] = b;
+    cpu.r[0] = 0x5A;
+    thumb32_step(0x10000100, 0xE8D4, 0x6F4F);
+    ASSERT_EQ(0xBE, cpu.r[6], "LDREXB loads a byte");
+    thumb32_step(0x10000100, 0xE8C4, 0x0FC6);
+    ASSERT_EQ(0, cpu.r[6], "STLEXB succeeds");
+    ASSERT_EQ(0xCAFEBA5A, mem_read32(b), "STLEXB stores one byte");
+    cpu.r[0] = 0x1234;
+    thumb32_step(0x10000100, 0xE8D4, 0x6F5F);
+    ASSERT_EQ(0xBA5A, cpu.r[6], "LDREXH loads a halfword");
+    thumb32_step(0x10000100, 0xE8C4, 0x0FD6);
+    ASSERT_EQ(0, cpu.r[6], "STLEXH succeeds");
+    ASSERT_EQ(0xCAFE1234, mem_read32(b), "STLEXH stores one halfword");
+    cpu.r[0] = 0x01020304;
+    thumb32_step(0x10000100, 0xE8D4, 0x6FEF);
+    ASSERT_EQ(0xCAFE1234, cpu.r[6], "LDAEX loads a word");
+    thumb32_step(0x10000100, 0xE8C4, 0x0FE6);
+    ASSERT_EQ(0, cpu.r[6], "STLEX succeeds");
+    ASSERT_EQ(0x01020304, mem_read32(b), "STLEX stores the word");
+    thumb32_step(0x10000100, 0xE8C4, 0x0FE6);
+    ASSERT_EQ(1, cpu.r[6], "STLEX without a reservation fails");
+
+    /* CLREX (F3BF 8F2F) drops the reservation. */
+    thumb32_step(0x10000100, 0xE8D4, 0x6FEF);
+    thumb32_step(0x10000100, 0xF3BF, 0x8F2F);
+    cpu.r[0] = 7;
+    thumb32_step(0x10000100, 0xE8C4, 0x0FE6);
+    ASSERT_EQ(1, cpu.r[6], "STLEX after CLREX fails");
+    ASSERT_EQ(0x01020304, mem_read32(b), "nothing is stored after CLREX");
+
+    /* E8C4 0FAF = stl r0, [r4]; E8D4 3FAF = lda r3, [r4]: no reservation is involved. */
+    thumb32_step(0x10000100, 0xE8C4, 0x0FAF);
+    thumb32_step(0x10000100, 0xE8D4, 0x3FAF);
+    ASSERT_EQ(7, cpu.r[3], "STL then LDA");
+
+    /* TT into any register: E841 F000 = tt r0, r1. */
+    cpu.r[1] = RAM_BASE;
+    cpu.r[0] = 0xFFFFFFFF;
+    thumb32_step(0x10000100, 0xE841, 0xF000);
+    ASSERT_TRUE(cpu.r[0] != 0xFFFFFFFF, "TT answers in r0");
+    ASSERT_EQ(0x10000104, cpu.r[15], "TT advances PC by 4");
+
+    /* E8Cn with an unallocated op is refused, not run as STRD. */
+    ASSERT_EQ(0, thumb32_step(0x10000100, 0xE8C4, 0x0F66), "an unallocated op is undefined");
+
+    /* SDIV of INT32_MIN by -1 wraps (FB91 F2F3 = sdiv r2, r1, r3). */
+    cpu.r[1] = 0x80000000u;
+    cpu.r[3] = 0xFFFFFFFFu;
+    thumb32_step(0x10000100, 0xFB91, 0xF2F3);
+    ASSERT_EQ(0x80000000u, cpu.r[2], "SDIV INT32_MIN / -1");
+    PASS();
+}
+
+TEST(test_m33_sio_gpio_registers) {
+    /* RP2350 datasheet 3.1.11: the GPIO_HI registers sit between the low-bank ones. */
+    int saved_mode = membus_rp2350_mode, saved_arm = membus_rp2350_arm;
+    membus_rp2350_mode = 1;
+    membus_rp2350_arm = 1;
+    gpio_init();
+    const uint32_t bit = 1u << 15;
+    mem_write32(SIO_BASE + 0x38, bit); /* GPIO_OE_SET */
+    ASSERT_EQ(bit, gpio_state.gpio_oe, "OE_SET at 0x38");
+    mem_write32(SIO_BASE + 0x18, bit); /* GPIO_OUT_SET */
+    ASSERT_EQ(bit, gpio_state.gpio_out, "OUT_SET at 0x18");
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 0x04) & bit, "GPIO_IN follows");
+    mem_write32(SIO_BASE + 0x28, bit); /* GPIO_OUT_XOR */
+    ASSERT_EQ(0, gpio_state.gpio_out, "OUT_XOR at 0x28");
+    ASSERT_EQ(bit, gpio_state.gpio_oe, "OUT_XOR leaves OE alone");
+    mem_write32(SIO_BASE + 0x28, bit);
+    mem_write32(SIO_BASE + 0x20, bit); /* GPIO_OUT_CLR */
+    ASSERT_EQ(0, gpio_state.gpio_out, "OUT_CLR at 0x20");
+    mem_write32(SIO_BASE + 0x10, 0x00F0);
+    ASSERT_EQ(0x00F0, mem_read32(SIO_BASE + 0x10), "GPIO_OUT at 0x10");
+    mem_write32(SIO_BASE + 0x30, 0x0F0F);
+    ASSERT_EQ(0x0F0F, mem_read32(SIO_BASE + 0x30), "GPIO_OE at 0x30");
+    mem_write32(SIO_BASE + 0x40, 0x000F); /* GPIO_OE_CLR */
+    mem_write32(SIO_BASE + 0x48, 0x0001); /* GPIO_OE_XOR */
+    ASSERT_EQ(0x0F01, gpio_state.gpio_oe, "OE_CLR at 0x40, OE_XOR at 0x48");
+    mem_write32(SIO_BASE + 0x1C, 0x5); /* GPIO_HI_OUT_SET */
+    mem_write32(SIO_BASE + 0x3C, 0x4); /* GPIO_HI_OE_SET */
+    ASSERT_EQ(0x5, mem_read32(SIO_BASE + 0x14), "GPIO_HI_OUT at 0x14");
+    ASSERT_EQ(0x4, mem_read32(SIO_BASE + 0x34), "GPIO_HI_OE at 0x34");
+    ASSERT_EQ(0x00F0, gpio_state.gpio_out, "the low bank is untouched");
+    ASSERT_EQ(1u << 27, mem_read32(SIO_BASE + 0x08) & (1u << 27), "QSPI CSn (BOOTSEL) is high");
+    /* The RP2040 keeps its own order. */
+    membus_rp2350_mode = 0;
+    membus_rp2350_arm = 0;
+    gpio_init();
+    mem_write32(SIO_BASE + 0x24, bit);
+    mem_write32(SIO_BASE + 0x14, bit);
+    ASSERT_EQ(bit, gpio_state.gpio_oe, "RP2040 OE_SET at 0x24");
+    ASSERT_EQ(bit, gpio_state.gpio_out, "RP2040 OUT_SET at 0x14");
+    membus_rp2350_mode = saved_mode;
+    membus_rp2350_arm = saved_arm;
+    gpio_init();
     PASS();
 }
 
@@ -10199,6 +10836,17 @@ TEST(test_rv_periph_timer1) {
     rp2350_timer1_tick(&periph, 100);
     ASSERT_TRUE(periph.timer1.intr & 1, "Alarm 0 should fire at 100us");
     ASSERT_EQ(0, periph.timer1.armed & 1, "Alarm 0 should disarm after firing");
+    /* Equality, as on TIMER0: a passed target waits for the next turn. */
+    rp2350_periph_write32(&periph, 0x400B803C, 1);    /* clear INTR */
+    rp2350_periph_write32(&periph, 0x400B8010, 99);
+    rp2350_periph_write32(&periph, 0x400B8014, 0xFFFFFFFFu);
+    rp2350_timer1_tick(&periph, 5000);
+    ASSERT_EQ(0, periph.timer1.intr, "Passed targets do not fire");
+    ASSERT_TRUE(rp2350_timer1_next_wakeup_us(&periph) > 5000, "nor hold the sleep at 1 us");
+    rp2350_periph_write32(&periph, 0x400B8018, 5100); /* the counter holds 5100 */
+    ASSERT_EQ(1, rp2350_timer1_next_wakeup_us(&periph), "An equal target is due");
+    rp2350_timer1_tick(&periph, 1);
+    ASSERT_EQ(4, periph.timer1.intr, "An equal target fires");
     PASS();
 }
 
@@ -10523,6 +11171,7 @@ int main(void) {
 
     BEGIN_CATEGORY("Timer");
     RUN_TEST(test_timer_alarm_arm_on_write);    RUN_TEST(test_timer_alarm_fire_and_disarm);
+    RUN_TEST(test_timer_alarm_fires_on_match_only);
     RUN_TEST(test_timer_64bit_latch_read);
     RUN_TEST(test_timer_pause);
     RUN_TEST(test_timer_intr_clear);
@@ -10601,6 +11250,7 @@ int main(void) {
 
     BEGIN_CATEGORY("Exception Entry/Return");
     RUN_TEST(test_exception_entry_return);
+    RUN_TEST(test_wfe_event_register);
     RUN_TEST(test_cpu_step_delivers_pending_external_irq);
     RUN_TEST(test_exception_nesting_restores_previous_exception);
     RUN_TEST(test_cpu_step_invalid_pc_enters_hardfault);
@@ -10651,6 +11301,9 @@ int main(void) {
     RUN_TEST(test_usb_cdc_stdio_active_requires_bidirectional_console);
     RUN_TEST(test_usb_cdc_rx_push_requires_ready_console);
     RUN_TEST(test_usb_multipacket_in_keeps_per_packet_len);
+    RUN_TEST(test_usb_stall_ends_control_transfer);
+    RUN_TEST(test_usb_host_asks_for_listed_strings_only);
+    RUN_TEST(test_usb_host_gives_time_after_bus_reset);
     END_CATEGORY("USB Controller");
 
     BEGIN_CATEGORY("Flash ROM Functions");
@@ -10918,6 +11571,13 @@ int main(void) {
     RUN_TEST(test_vnet_peer_backlog_cap);
     END_CATEGORY("Virtual Network Bus");
 
+    BEGIN_CATEGORY("CYW43 gSPI");
+    RUN_TEST(test_cyw43_gspi_pico_sdk);
+    RUN_TEST(test_cyw43_gspi_embassy);
+    RUN_TEST(test_cyw43_gspi_pico_sdk_dma);
+    RUN_TEST(test_cyw43_gspi_embassy_dma);
+    END_CATEGORY("CYW43 gSPI");
+
     BEGIN_CATEGORY("BT GATT Responder");
     RUN_TEST(test_gatt_cccd_gates_notify);
     RUN_TEST(test_gatt_notify_needs_link);
@@ -11029,6 +11689,9 @@ int main(void) {
     RUN_TEST(test_rv_meicontext_reset);
     RUN_TEST(test_m33_thumb2_tbb_tbh);
     RUN_TEST(test_m33_thumb2_ldrex_strex);
+    RUN_TEST(test_m33_thumb2_exclusive_forms);
+    RUN_TEST(test_m33_thumb2_hints);
+    RUN_TEST(test_m33_sio_gpio_registers);
     RUN_TEST(test_m33_thumb2_vfp_nop);
     RUN_TEST(test_m33_thumb2_pushw_popw);
     RUN_TEST(test_m33_thumb2_ldrw_pcrel_veneer);
