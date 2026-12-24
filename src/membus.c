@@ -183,6 +183,8 @@ static void busctrl_write(uint32_t offset, uint32_t val) {
 
 /* Store CTRL registers for 6 QSPI GPIOs + interrupt registers */
 static uint32_t io_qspi_ctrl[6];     /* CTRL for SCLK, SS, SD0-SD3 */
+static void xip_ssi_run(void);
+static void nor_chip_select(void);      /* the CSn of the flash is pin 1 */
 static uint32_t io_qspi_inte;
 static uint32_t io_qspi_intf;
 
@@ -247,7 +249,9 @@ void io_qspi_write(uint32_t offset, uint32_t val) {
         uint32_t pin = offset / 8;
         uint32_t reg = offset % 8;
         if (pin < 6 && reg == 4) {
+            xip_ssi_run();
             io_qspi_ctrl[pin] = val;
+            nor_chip_select();
         }
         return;
     }
@@ -335,11 +339,14 @@ void pads_qspi_write(uint32_t offset, uint32_t val) {
 }
 
 /* ========================================================================
- * XIP SSI State (0x18000000)
+ * XIP SSI (0x18000000)
  *
- * This is a minimal emulation of the RP2040 flash serial interface. It only
- * models the register and FIFO behavior needed by Pico SDK flash_do_cmd()
- * and by boot2's XIP re-entry sequence.
+ * The flash interface of the RP2040 (datasheet 4.10), used by commands:
+ * flash_do_cmd() of the Pico SDK, the unique and the JEDEC ID of embassy-rp,
+ * the way of boot2 back to XIP. Reads through the XIP window do not pass here.
+ * A frame takes its time on the bus, so a command of several frames is one
+ * transfer when the program keeps the FIFO filled. Interrupts and requests to
+ * the DMA are not modelled.
  * ======================================================================== */
 
 #define XIP_SSI_FIFO_DEPTH           16
@@ -362,12 +369,20 @@ void pads_qspi_write(uint32_t offset, uint32_t val) {
 #define XIP_SSI_SR_TFNF              (1u << 1)
 #define XIP_SSI_SR_BUSY              (1u << 0)
 
+/* CTRLR0: the size of a frame less one bit, and TMOD */
+#define XIP_SSI_FRAME(bits)          (((bits) - 1u) << 16)
+#define XIP_SSI_TX_AND_RX            0u
+#define XIP_SSI_RX_ONLY              2u
+#define XIP_SSI_EEPROM_READ          3u
+
+#define FLASH_CMD_WRITE_STATUS       0x01
+#define FLASH_CMD_READ_DATA          0x03
+#define FLASH_CMD_WRITE_DISABLE      0x04
 #define FLASH_CMD_READ_STATUS1       0x05
 #define FLASH_CMD_WRITE_ENABLE       0x06
-#define FLASH_CMD_WRITE_STATUS       0x01
 #define FLASH_CMD_READ_STATUS2       0x35
 #define FLASH_CMD_READ_UNIQUE_ID     0x4B
-#define FLASH_CMD_FAST_READ_QUAD_IO  0xEB
+#define FLASH_CMD_READ_JEDEC_ID      0x9F
 
 typedef struct {
     uint32_t ctrlr0;
@@ -377,209 +392,241 @@ typedef struct {
     uint32_t baudr;
     uint32_t rx_sample_dly;
     uint32_t spi_ctrlr0;
+    uint32_t tx_fifo[XIP_SSI_FIFO_DEPTH];
     uint32_t rx_fifo[XIP_SSI_FIFO_DEPTH];
-    uint8_t rx_head;
-    uint8_t rx_tail;
-    uint8_t rx_count;
-    uint8_t command;
-    uint8_t phase;
-    uint8_t status_reg1;
-    uint8_t status_reg2;
-    bool write_enable_latched;
-    bool transaction_active;
+    uint8_t tx_head, tx_count;
+    uint8_t rx_head, rx_count;
+    bool busy;           /* a transfer is under way ... */
+    bool receiving;      /* ... and sends nothing any more */
+    uint32_t shift;      /* the frame it sends */
+    uint32_t left;       /* the frames it still receives */
+    uint64_t frame_end;  /* global_cycle_count at the end of the present frame */
 } xip_ssi_state_t;
 
-static xip_ssi_state_t xip_ssi = {
-    .ssienr = 1,
-    .ser = 1,
-    .baudr = 2,
-    .status_reg2 = 0x02, /* Report QE already set so boot2 skips SR programming */
-};
+static xip_ssi_state_t xip_ssi;
 
-static const uint8_t xip_ssi_unique_id[8] = {
-    0x50, 0x45, 0x4D, 0x55, 0x30, 0x31, 0x00, 0x01
-};
+/* The W25Q16JV of the Pico, as far as commands reach it here: programming and
+ * erasing go through the functions of the boot ROM (rom.c). */
+#define NOR_WEL                      0x02u   /* status register 1 */
+#define NOR_QE                       0x02u   /* status register 2; boot2 sets it once */
 
-static void xip_ssi_reset_transaction(void) {
-    xip_ssi.transaction_active = false;
-    xip_ssi.command = 0;
-    xip_ssi.phase = 0;
-}
+static struct {
+    uint8_t command;
+    uint8_t status[2];
+    uint32_t bytes;      /* since CSn went low */
+    uint32_t address;
+} nor = { .status = { 0, NOR_QE } };
 
-static void xip_ssi_clear_rx_fifo(void) {
-    xip_ssi.rx_head = 0;
-    xip_ssi.rx_tail = 0;
-    xip_ssi.rx_count = 0;
-}
-
-static void xip_ssi_enqueue_rx(uint32_t val) {
-    if (xip_ssi.rx_count >= XIP_SSI_FIFO_DEPTH) {
-        return;
+/* CSn is low during a transfer unless OUTOVER of its pin says otherwise. */
+static bool nor_selected(void) {
+    switch (io_qspi_ctrl[1] >> 8 & 3u) {
+    case 0: return xip_ssi.busy;
+    case 1: return !xip_ssi.busy;
+    default: return (io_qspi_ctrl[1] >> 8 & 3u) == 2u;
     }
-    xip_ssi.rx_fifo[xip_ssi.rx_tail] = val;
-    xip_ssi.rx_tail = (uint8_t)((xip_ssi.rx_tail + 1) % XIP_SSI_FIFO_DEPTH);
-    xip_ssi.rx_count++;
 }
 
-static uint32_t xip_ssi_dequeue_rx(void) {
-    uint32_t val;
+/* A command lasts until CSn goes high. */
+static void nor_chip_select(void) {
+    if (!nor.bytes || nor_selected()) return;
+    if (nor.command == FLASH_CMD_WRITE_STATUS) nor.status[0] &= (uint8_t)~NOR_WEL;
+    nor.bytes = 0;
+}
 
-    if (!xip_ssi.rx_count) {
+/* A byte each way */
+static uint8_t nor_exchange(uint8_t in) {
+    static const uint8_t jedec_id[3] = { 0xEF, 0x40, 0x15 };
+    static const uint8_t unique_id[8] = { 0x50, 0x45, 0x4D, 0x55, 0x30, 0x31, 0x00, 0x01 };
+
+    if (!nor_selected()) return 0;
+    uint32_t n = nor.bytes++;
+    if (n == 0) {
+        nor.command = in;
+        nor.address = 0;
+        if (in == FLASH_CMD_WRITE_ENABLE) nor.status[0] |= NOR_WEL;
+        if (in == FLASH_CMD_WRITE_DISABLE) nor.status[0] &= (uint8_t)~NOR_WEL;
         return 0;
     }
-
-    val = xip_ssi.rx_fifo[xip_ssi.rx_head];
-    xip_ssi.rx_head = (uint8_t)((xip_ssi.rx_head + 1) % XIP_SSI_FIFO_DEPTH);
-    xip_ssi.rx_count--;
-    return val;
-}
-
-static uint8_t xip_ssi_expected_writes(uint8_t command) {
-    switch (command) {
-    case FLASH_CMD_READ_STATUS1:
-    case FLASH_CMD_READ_STATUS2:
-        return 2;
-    case FLASH_CMD_WRITE_ENABLE:
-        return 1;
+    switch (nor.command) {
+    case FLASH_CMD_READ_DATA:
+        if (n > 3) return cpu.flash[nor.address++ % FLASH_SIZE_2MB];
+        nor.address = nor.address << 8 | in;
+        return 0;
+    case FLASH_CMD_READ_STATUS1: return nor.status[0];
+    case FLASH_CMD_READ_STATUS2: return nor.status[1];
     case FLASH_CMD_WRITE_STATUS:
-        return 3;
-    case FLASH_CMD_READ_UNIQUE_ID:
-        return 13; /* cmd + 4 dummy + 8 data clocks */
-    case FLASH_CMD_FAST_READ_QUAD_IO:
-        return 2;  /* boot2 issues command + address/mode word */
-    default:
-        return 1;
+        if (n > 2 || !(nor.status[0] & NOR_WEL)) return 0;
+        nor.status[n - 1] = n == 1 ? (uint8_t)((in & 0xFCu) | NOR_WEL) : in;
+        return 0;
+    case FLASH_CMD_READ_UNIQUE_ID: return n >= 5 ? unique_id[(n - 5) % 8] : 0;  /* four dummy bytes first */
+    case FLASH_CMD_READ_JEDEC_ID: return n <= 3 ? jedec_id[n - 1] : 0;
+    default: return 0;
     }
 }
 
-static uint32_t xip_ssi_exchange_byte(uint8_t tx) {
-    uint8_t command;
-    uint8_t phase;
-    uint32_t rx = 0;
+/* A bit takes BAUDR cycles of clk_sys; two or four of them go at once in the
+ * dual and the quad format. */
+static uint32_t xip_ssi_frame_cycles(void) {
+    uint32_t bits = (xip_ssi.ctrlr0 >> 16 & 0x1Fu) + 1u;
+    return (bits >> (xip_ssi.ctrlr0 >> 21 & 3u)) * xip_ssi.baudr;
+}
 
-    if (!xip_ssi.transaction_active) {
-        xip_ssi.transaction_active = true;
-        xip_ssi.command = tx;
-        xip_ssi.phase = 0;
+/* A frame each way, the first bit first. In the dual and the quad format there
+ * is only boot2, which prepares XIP: nothing to answer. */
+static uint32_t xip_ssi_exchange(uint32_t out) {
+    uint32_t in = 0;
+    if (xip_ssi.ctrlr0 >> 21 & 3u) return 0;
+    for (int left = (int)(xip_ssi.ctrlr0 >> 16 & 0x1Fu) + 1; left >= 8; left -= 8)
+        in = in << 8 | nor_exchange((uint8_t)(out >> (left - 8)));
+    return in;
+}
+
+/* The next frame of the transfer (4.10.8), false when there is none: "transmit
+ * and receive" and "transmit only" last as long as there is something to send,
+ * "receive only" takes one word as its start and receives NDF + 1 frames, an
+ * "EEPROM read" does so after all it had to send. */
+static bool xip_ssi_next_frame(void) {
+    const uint32_t mode = xip_ssi.ctrlr0 >> 8 & 3u;
+    if (xip_ssi.receiving) return --xip_ssi.left != 0;
+    if (xip_ssi.tx_count) {
+        xip_ssi.shift = xip_ssi.tx_fifo[xip_ssi.tx_head];
+        xip_ssi.tx_head = (uint8_t)((xip_ssi.tx_head + 1) % XIP_SSI_FIFO_DEPTH);
+        xip_ssi.tx_count--;
+        if (mode != XIP_SSI_RX_ONLY) return true;
+    } else if (!xip_ssi.busy || mode != XIP_SSI_EEPROM_READ) {
+        return false;
     }
+    xip_ssi.receiving = true;
+    xip_ssi.left = (xip_ssi.ctrlr1 & 0xFFFFu) + 1u;
+    return true;
+}
 
-    command = xip_ssi.command;
-    phase = xip_ssi.phase;
+/* A transfer starts with a word to send, a selected slave and a clock. */
+static void xip_ssi_start(void) {
+    if (xip_ssi.busy || !xip_ssi.ssienr || !xip_ssi.ser || !xip_ssi.baudr || !xip_ssi_next_frame()) return;
+    xip_ssi.busy = true;
+    xip_ssi.frame_end = global_cycle_count + xip_ssi_frame_cycles();
+}
 
-    switch (command) {
-    case FLASH_CMD_READ_STATUS1:
-        rx = (phase == 1) ? xip_ssi.status_reg1 : 0;
-        break;
-    case FLASH_CMD_READ_STATUS2:
-        rx = (phase == 1) ? xip_ssi.status_reg2 : 0;
-        break;
-    case FLASH_CMD_WRITE_ENABLE:
-        xip_ssi.write_enable_latched = true;
-        rx = 0;
-        break;
-    case FLASH_CMD_WRITE_STATUS:
-        if (phase == 1 && xip_ssi.write_enable_latched) {
-            xip_ssi.status_reg1 = tx;
-        } else if (phase == 2 && xip_ssi.write_enable_latched) {
-            xip_ssi.status_reg2 = tx;
-            xip_ssi.write_enable_latched = false;
+static void xip_ssi_stop(void) {
+    xip_ssi.busy = false;
+    xip_ssi.receiving = false;
+    nor_chip_select();
+}
+
+/* Bring the bus up to the present cycle. */
+static void xip_ssi_run(void) {
+    while (xip_ssi.busy && xip_ssi.frame_end <= global_cycle_count) {
+        uint32_t in = xip_ssi_exchange(xip_ssi.receiving ? 0 : xip_ssi.shift);
+        if ((xip_ssi.receiving || (xip_ssi.ctrlr0 >> 8 & 3u) == XIP_SSI_TX_AND_RX) &&
+            xip_ssi.rx_count < XIP_SSI_FIFO_DEPTH) {
+            xip_ssi.rx_fifo[(xip_ssi.rx_head + xip_ssi.rx_count++) % XIP_SSI_FIFO_DEPTH] = in;
         }
-        rx = 0;
-        break;
-    case FLASH_CMD_READ_UNIQUE_ID:
-        if (phase >= 5 && phase < 13) {
-            rx = xip_ssi_unique_id[phase - 5];
+        if (xip_ssi_next_frame()) {
+            xip_ssi.frame_end += xip_ssi_frame_cycles();
+        } else {
+            xip_ssi_stop();
+            xip_ssi_start();
         }
-        break;
-    case FLASH_CMD_FAST_READ_QUAD_IO:
-        rx = 0;
-        break;
-    default:
-        rx = 0;
-        break;
     }
-
-    xip_ssi.phase++;
-    if (xip_ssi.phase >= xip_ssi_expected_writes(command)) {
-        xip_ssi_reset_transaction();
-    }
-
-    return rx;
 }
 
 static uint32_t xip_ssi_read(uint32_t offset) {
-    uint32_t status = XIP_SSI_SR_TFE | XIP_SSI_SR_TFNF;
-
+    xip_ssi_run();
+    if (offset >= XIP_SSI_DR0_OFFSET && offset < XIP_SSI_RX_SAMPLE_DLY_OFFSET) {
+        if (!xip_ssi.rx_count) return 0;
+        uint32_t val = xip_ssi.rx_fifo[xip_ssi.rx_head];
+        xip_ssi.rx_head = (uint8_t)((xip_ssi.rx_head + 1) % XIP_SSI_FIFO_DEPTH);
+        xip_ssi.rx_count--;
+        return val;
+    }
     switch (offset) {
-    case XIP_SSI_CTRLR0_OFFSET:
-        return xip_ssi.ctrlr0;
-    case XIP_SSI_CTRLR1_OFFSET:
-        return xip_ssi.ctrlr1;
-    case XIP_SSI_SSIENR_OFFSET:
-        return xip_ssi.ssienr;
-    case XIP_SSI_SER_OFFSET:
-        return xip_ssi.ser;
-    case XIP_SSI_BAUDR_OFFSET:
-        return xip_ssi.baudr;
-    case XIP_SSI_TXFLR_OFFSET:
-        return 0;
-    case XIP_SSI_RXFLR_OFFSET:
-        return xip_ssi.rx_count;
+    case XIP_SSI_CTRLR0_OFFSET: return xip_ssi.ctrlr0;
+    case XIP_SSI_CTRLR1_OFFSET: return xip_ssi.ctrlr1;
+    case XIP_SSI_SSIENR_OFFSET: return xip_ssi.ssienr;
+    case XIP_SSI_SER_OFFSET: return xip_ssi.ser;
+    case XIP_SSI_BAUDR_OFFSET: return xip_ssi.baudr;
+    case XIP_SSI_TXFLR_OFFSET: return xip_ssi.tx_count;
+    case XIP_SSI_RXFLR_OFFSET: return xip_ssi.rx_count;
     case XIP_SSI_SR_OFFSET:
-        if (xip_ssi.rx_count) {
-            status |= XIP_SSI_SR_RFNE;
-        }
-        if (xip_ssi.rx_count >= XIP_SSI_FIFO_DEPTH) {
-            status |= XIP_SSI_SR_RFF;
-        }
-        return status;
-    case XIP_SSI_DR0_OFFSET:
-        return xip_ssi_dequeue_rx();
-    case XIP_SSI_RX_SAMPLE_DLY_OFFSET:
-        return xip_ssi.rx_sample_dly;
-    case XIP_SSI_SPI_CTRLR0_OFFSET:
-        return xip_ssi.spi_ctrlr0;
-    default:
-        return 0;
+        return (xip_ssi.busy ? XIP_SSI_SR_BUSY : 0u) |
+               (xip_ssi.tx_count < XIP_SSI_FIFO_DEPTH ? XIP_SSI_SR_TFNF : 0u) |
+               (xip_ssi.tx_count ? 0u : XIP_SSI_SR_TFE) |
+               (xip_ssi.rx_count ? XIP_SSI_SR_RFNE : 0u) |
+               (xip_ssi.rx_count < XIP_SSI_FIFO_DEPTH ? 0u : XIP_SSI_SR_RFF);
+    case XIP_SSI_RX_SAMPLE_DLY_OFFSET: return xip_ssi.rx_sample_dly;
+    case XIP_SSI_SPI_CTRLR0_OFFSET: return xip_ssi.spi_ctrlr0;
+    default: return 0;
     }
 }
 
 static void xip_ssi_write(uint32_t offset, uint32_t val) {
+    xip_ssi_run();
+    if (offset >= XIP_SSI_DR0_OFFSET && offset < XIP_SSI_RX_SAMPLE_DLY_OFFSET) {
+        if (!xip_ssi.ssienr || xip_ssi.tx_count >= XIP_SSI_FIFO_DEPTH) return;
+        xip_ssi.tx_fifo[(xip_ssi.tx_head + xip_ssi.tx_count++) % XIP_SSI_FIFO_DEPTH] = val;
+        xip_ssi_start();
+        return;
+    }
     switch (offset) {
-    case XIP_SSI_CTRLR0_OFFSET:
-        xip_ssi.ctrlr0 = val;
-        xip_ssi_reset_transaction();
-        break;
-    case XIP_SSI_CTRLR1_OFFSET:
-        xip_ssi.ctrlr1 = val;
-        break;
+    case XIP_SSI_CTRLR0_OFFSET: xip_ssi.ctrlr0 = val; break;
+    case XIP_SSI_CTRLR1_OFFSET: xip_ssi.ctrlr1 = val; break;
     case XIP_SSI_SSIENR_OFFSET:
         xip_ssi.ssienr = val & 1u;
-        if (!xip_ssi.ssienr) {
-            xip_ssi_clear_rx_fifo();
-            xip_ssi_reset_transaction();
-        }
+        if (xip_ssi.ssienr) break;
+        /* Off: the transfer ends and the FIFOs are empty. */
+        xip_ssi.tx_count = xip_ssi.rx_count = 0;
+        xip_ssi_stop();
         break;
     case XIP_SSI_SER_OFFSET:
         xip_ssi.ser = val & 1u;
+        xip_ssi_start();
         break;
-    case XIP_SSI_BAUDR_OFFSET:
-        xip_ssi.baudr = val & 0xFFFFu;
-        break;
-    case XIP_SSI_DR0_OFFSET:
-        if (xip_ssi.ssienr) {
-            xip_ssi_enqueue_rx(xip_ssi_exchange_byte((uint8_t)val));
-        }
-        break;
-    case XIP_SSI_RX_SAMPLE_DLY_OFFSET:
-        xip_ssi.rx_sample_dly = val;
-        break;
-    case XIP_SSI_SPI_CTRLR0_OFFSET:
-        xip_ssi.spi_ctrlr0 = val;
-        break;
-    default:
-        break;
+    case XIP_SSI_BAUDR_OFFSET: xip_ssi.baudr = val & 0xFFFFu; break;
+    case XIP_SSI_RX_SAMPLE_DLY_OFFSET: xip_ssi.rx_sample_dly = val; break;
+    case XIP_SSI_SPI_CTRLR0_OFFSET: xip_ssi.spi_ctrlr0 = val; break;
+    default: break;
     }
+}
+
+static void xip_ssi_setup(uint32_t baudr, uint32_t ctrlr0, uint32_t spi_ctrlr0) {
+    xip_ssi_write(XIP_SSI_SSIENR_OFFSET, 0);
+    xip_ssi.baudr = baudr;
+    xip_ssi.ctrlr0 = ctrlr0;
+    xip_ssi.spi_ctrlr0 = spi_ctrlr0;
+    xip_ssi.ser = 1;
+    xip_ssi.ssienr = 1;
+}
+
+/* CSn back to the SSI */
+void xip_ssi_release_chip_select(void) {
+    xip_ssi_run();
+    io_qspi_ctrl[1] = 0;
+    nor_chip_select();
+}
+
+/* flash_exit_xip of the boot ROM: a byte back for every byte sent */
+void xip_ssi_serial_mode(void) {
+    xip_ssi_setup(6, XIP_SSI_FRAME(8u) | XIP_SSI_TX_AND_RX << 8, xip_ssi.spi_ctrlr0);
+    xip_ssi_release_chip_select();
+}
+
+/* flash_enter_cmd_xip: every XIP access is a serial read command (03h) */
+void xip_ssi_command_xip(void) {
+    xip_ssi_setup(xip_ssi.baudr, XIP_SSI_FRAME(32u) | XIP_SSI_EEPROM_READ << 8,
+                  (uint32_t)FLASH_CMD_READ_DATA << 24 | 2u << 8 | 24u / 4u << 2);
+}
+
+/* As boot2 of the Pico leaves it before it starts the program: quad reads
+ * without a command, a clock of clk_sys / 2 */
+static void xip_ssi_reset(void) {
+    memset(&xip_ssi, 0, sizeof(xip_ssi));
+    memset(io_qspi_ctrl, 0, sizeof(io_qspi_ctrl));
+    nor.bytes = 0;
+    nor.status[0] = 0;
+    xip_ssi.rx_sample_dly = 1;
+    xip_ssi_setup(2, 2u << 21 | XIP_SSI_FRAME(32u) | XIP_SSI_EEPROM_READ << 8,
+                  0xA0u << 24 | 4u << 11 | 32u / 4u << 2 | 2u);
 }
 
 /* A stream: STREAM_CTR words of flash from STREAM_ADDR on go through a FIFO
@@ -606,6 +653,7 @@ static uint32_t xip_stream_pop(void) {
 int xip_stream_dreq(void) { return xip_stream_level != 0; }
 
 void xip_reset(void) {
+    xip_ssi_reset();
     xip_ctrl_reg = membus_rp2350_mode ? 0x83u : 0x03u;
     xip_ctr_hit = xip_ctr_acc = 0;
     xip_stream_addr = xip_stream_ctr = 0;

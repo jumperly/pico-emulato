@@ -498,6 +498,10 @@ int fifo_try_push(int core_id, uint32_t val);     /* Non-blocking write */
 void sio_update_fifo_irq(int core);               /* The line of `core`'s FIFO interrupt */
 void sio_reset(void);                             /* FIFO flags, doorbells, interpolators, dividers */
 void xip_reset(void);                             /* cache controls and the flash stream */
+/* The flash interface of the RP2040, as functions of the boot ROM leave it */
+void xip_ssi_serial_mode(void);
+void xip_ssi_command_xip(void);
+void xip_ssi_release_chip_select(void);
 int xip_stream_dreq(void);                        /* the stream FIFO holds a word */
 
 /* ========================================================================

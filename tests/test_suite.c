@@ -13071,6 +13071,134 @@ CHIP_TEST(test_rom_bit_functions, ON_RP2040) {
     PASS();
 }
 
+/* The flash interface of the RP2040 (datasheet 4.10) with the W25Q16JV behind it */
+#define SSI_REG(offset) (XIP_SSI_BASE + (offset))
+#define QSPI_SS_CTRL    0x4001800Cu
+#define SSI_IDLE        0x06u  /* SR: nothing to send, room for more, not busy, nothing received */
+
+static void rom_call(char a, char b) {
+    rom_run(rom_find(mem_read16(0x18), mem_read16(0x14), (uint32_t)a | (uint32_t)b << 8));
+}
+
+/* flash_do_cmd() of the Pico SDK: CSn by OUTOVER, a byte back for every byte sent */
+static int ssi_command(const uint8_t *tx, uint8_t *rx, int count) {
+    int sent = 0, got = 0;
+    rom_call('E', 'X');
+    mem_write32(QSPI_SS_CTRL, 2u << 8);
+    for (int i = 0; i < 10000 && got < count; i++) {
+        uint32_t status = mem_read32(SSI_REG(0x28));
+        if ((status & 0x02u) && sent < count && sent - got < 14) mem_write32(SSI_REG(0x60), tx[sent++]);
+        if (status & 0x08u) rx[got++] = (uint8_t)mem_read32(SSI_REG(0x60));
+        global_cycle_count += 10;
+    }
+    mem_write32(QSPI_SS_CTRL, 3u << 8);
+    rom_call('F', 'C');
+    return got == count;
+}
+
+CHIP_TEST(test_ssi_flash_commands, ON_RP2040) {
+    uint8_t got[16];
+    ASSERT_TRUE(ssi_command((const uint8_t[]){ 0x9F, 0, 0, 0 }, got, 4), "the JEDEC ID comes");
+    ASSERT_TRUE(got[1] == 0xEF && got[2] == 0x40 && got[3] == 0x15, "W25Q16JV");
+    ASSERT_TRUE(ssi_command((const uint8_t[13]){ 0x4B }, got, 13), "the unique ID comes");
+    ASSERT_TRUE(!memcmp(got + 5, "PEMU01\0\1", 8), "after four dummy bytes");
+    for (int i = 0; i < 8; i++) cpu.flash[0x12345u + i] = (uint8_t)(0xA0 + i);
+    ASSERT_TRUE(ssi_command((const uint8_t[12]){ 0x03, 0x01, 0x23, 0x45 }, got, 12), "data comes");
+    ASSERT_TRUE(got[4] == 0xA0 && got[11] == 0xA7, "from its address");
+
+    ssi_command((const uint8_t[]){ 0x05, 0 }, got, 2);
+    ASSERT_EQ(0, got[1], "status 1");
+    ssi_command((const uint8_t[]){ 0x01, 0x1C, 0x00 }, got, 3);
+    ssi_command((const uint8_t[]){ 0x05, 0 }, got, 2);
+    ASSERT_EQ(0, got[1], "not written without write enable");
+    ssi_command((const uint8_t[]){ 0x06 }, got, 1);
+    ssi_command((const uint8_t[]){ 0x05, 0 }, got, 2);
+    ASSERT_EQ(0x02, got[1], "WEL");
+    ssi_command((const uint8_t[]){ 0x01, 0x1C, 0x02 }, got, 3);
+    ssi_command((const uint8_t[]){ 0x05, 0 }, got, 2);
+    ASSERT_EQ(0x1C, got[1], "written, and WEL is off again");
+    ssi_command((const uint8_t[]){ 0x35, 0 }, got, 2);
+    ASSERT_EQ(0x02, got[1], "status 2");
+    PASS();
+}
+
+/* flash_unique_id() of embassy-rp: an "EEPROM read" of NDF + 1 frames, CSn by the SSI itself */
+CHIP_TEST(test_ssi_eeprom_read, ON_RP2040) {
+    static const uint8_t commands[2][4] = { { 0x4B }, { 0x03, 0x01, 0x23, 0x45 } };
+    static const int lengths[2] = { 1, 4 };
+    for (int i = 0; i < 12; i++) cpu.flash[0x12345u + i] = (uint8_t)(0xB0 + i);
+    for (int c = 0; c < 2; c++) {
+        rom_call('E', 'X');
+        mem_write32(SSI_REG(0x08), 0);
+        mem_write32(SSI_REG(0x00), mem_read32(SSI_REG(0x00)) | 0x300u);
+        mem_write32(SSI_REG(0x04), 12 - 1);
+        mem_write32(SSI_REG(0x08), 1);
+        ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)), "nothing happens before the command");
+        for (int i = 0; i < lengths[c]; i++) mem_write8(SSI_REG(0x60), commands[c][i]);
+        ASSERT_EQ(1, mem_read32(SSI_REG(0x28)) & 1u, "BUSY");
+        global_cycle_count += (uint32_t)(lengths[c] + 1) * 48u - 1u;
+        ASSERT_EQ(0, mem_read32(SSI_REG(0x24)), "a byte takes 48 cycles");
+        global_cycle_count += 1;
+        ASSERT_EQ(1, mem_read32(SSI_REG(0x24)), "the first one is there");
+        global_cycle_count += 11 * 48;
+        ASSERT_EQ(12, mem_read32(SSI_REG(0x24)), "all twelve");
+        ASSERT_EQ(SSI_IDLE | 8u, mem_read32(SSI_REG(0x28)), "and no more");
+        for (int i = 0; i < 12; i++) {
+            uint8_t want = c ? (uint8_t)(0xB0 + i) : i < 4 ? 0 : (uint8_t)"PEMU01\0\1"[i - 4];
+            ASSERT_EQ(want, mem_read8(SSI_REG(0x60)), "a byte of the answer");
+        }
+        ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)), "empty");
+        rom_call('C', 'X');
+    }
+    PASS();
+}
+
+/* A command ends with the transfer when OUTOVER leaves CSn to the SSI. */
+CHIP_TEST(test_ssi_transfers_are_commands, ON_RP2040) {
+    static const uint8_t sent[4] = { 0x9F, 0, 0, 0 };
+    rom_call('E', 'X');
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 4; i++) mem_write32(SSI_REG(0x60), sent[i]);
+        ASSERT_EQ(3, mem_read32(SSI_REG(0x20)), "one is on the bus, three wait");
+        global_cycle_count += 4 * 48;
+        ASSERT_EQ(4, mem_read32(SSI_REG(0x24)), "four came back");
+        (void)mem_read32(SSI_REG(0x60));
+        ASSERT_EQ(0xEF, mem_read32(SSI_REG(0x60)), "the manufacturer, also the second time");
+        (void)mem_read32(SSI_REG(0x60));
+        ASSERT_EQ(0x15, mem_read32(SSI_REG(0x60)), "the size");
+    }
+    /* "Transmit only" stores nothing, "receive only" takes a word as its start. */
+    mem_write32(SSI_REG(0x00), 7u << 16 | 1u << 8);
+    mem_write32(SSI_REG(0x60), 0x05);
+    global_cycle_count += 48;
+    ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)), "transmit only");
+    mem_write32(SSI_REG(0x00), 7u << 16 | 2u << 8);
+    mem_write32(SSI_REG(0x04), 2);
+    mem_write32(SSI_REG(0x60), 0);
+    global_cycle_count += 1000;
+    ASSERT_EQ(3, mem_read32(SSI_REG(0x24)), "receive only");
+    PASS();
+}
+
+/* The end of boot2: the first quad read in "EEPROM read" mode, then the wait for its end */
+CHIP_TEST(test_ssi_back_to_xip, ON_RP2040) {
+    rom_call('E', 'X');
+    mem_write32(SSI_REG(0x08), 0);
+    mem_write32(SSI_REG(0x14), 2);
+    mem_write32(SSI_REG(0x00), 0x005F0300);
+    mem_write32(SSI_REG(0x04), 0);
+    mem_write32(SSI_REG(0xF4), 0x00002221);
+    mem_write32(SSI_REG(0x08), 1);
+    mem_write32(SSI_REG(0x60), 0xEB);
+    mem_write32(SSI_REG(0x60), 0xA0);
+    ASSERT_EQ(1, mem_read32(SSI_REG(0x28)) & 1u, "BUSY");
+    global_cycle_count += 100;
+    ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)) & ~8u, "ready");
+    mem_write32(SSI_REG(0x08), 0);
+    ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)), "nothing is left in the FIFO");
+    PASS();
+}
+
 /* A program that waits awake comes to the end of its wait at the same cycle and
  * with the same registers whether every iteration runs or cpu_step_live() takes
  * them at once. */
@@ -14405,6 +14533,10 @@ int main(void) {
     RUN_TEST(test_rom_float_cycles);
     RUN_TEST(test_rom_float_interrupted);
     RUN_TEST(test_rom_bit_functions);
+    RUN_TEST(test_ssi_flash_commands);
+    RUN_TEST(test_ssi_eeprom_read);
+    RUN_TEST(test_ssi_transfers_are_commands);
+    RUN_TEST(test_ssi_back_to_xip);
     RUN_TEST(test_even_address_rp2040);
     RUN_TEST(test_even_address_rp2350);
     RUN_TEST(test_rom_reboot);

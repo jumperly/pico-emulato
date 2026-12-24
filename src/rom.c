@@ -148,7 +148,8 @@ static void rom_place_bit_functions(void) {
 }
 
 /* Flash function stubs: 'bx lr'. rom_intercept() erases and programs
- * cpu.flash[]; the others have nothing to do. */
+ * cpu.flash[] and leaves the flash interface as the functions of the chip do;
+ * connect_internal_flash has nothing to do. */
 static void rom_place_flash_stubs(void) {
     for (uint32_t addr = 0x03B0; addr <= 0x03C4; addr += 4) {
         rom_write16(addr, 0x4770);  /* bx lr */
@@ -449,6 +450,11 @@ int rom_intercept(uint32_t pc) {
     if (pc == ROM_FLASH_RANGE_ERASE_ADDR || pc == ROM_FLASH_RANGE_PROGRAM_ADDR) {
         rom_intercept_flash(pc);
         return 0;
+    }
+    if (!membus_rp2350_mode) {
+        if (pc == ROM_FLASH_EXIT_XIP_ADDR) xip_ssi_serial_mode();
+        if (pc == ROM_FLASH_FLUSH_CACHE_ADDR) xip_ssi_release_chip_select();
+        if (pc == ROM_FLASH_ENTER_CMD_XIP_ADDR) xip_ssi_command_xip();
     }
 
     /* RP2350 get_sys_info ('GS') stub at 0x07C8 (new) / 0x0750 (legacy) */

@@ -85,8 +85,11 @@ enum {
 #define ROM_CORE1_HANG               0x0232
 
 /* ROM flash function stub addresses */
+#define ROM_FLASH_EXIT_XIP_ADDR      0x03B4
 #define ROM_FLASH_RANGE_ERASE_ADDR   0x03B8
 #define ROM_FLASH_RANGE_PROGRAM_ADDR 0x03BC
+#define ROM_FLASH_FLUSH_CACHE_ADDR   0x03C0
+#define ROM_FLASH_ENTER_CMD_XIP_ADDR 0x03C4
 
 /* ROM image buffer */
 extern uint8_t rom_image[ROM_SIZE];
