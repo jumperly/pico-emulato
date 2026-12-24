@@ -1756,6 +1756,25 @@ void mem_write32(uint32_t addr, uint32_t val) {
         fprintf(stderr, "[MEM] unmapped write32: 0x%08X = 0x%08X\n", addr, val);
 }
 
+/* Byte and halfword writes to memory-mapped IO. A register takes all 32 bits
+ * of the bus, and the processors and the DMA replicate narrow data across it
+ * (RP2040 datasheet 2.1.4, RP2350 2.1.5). The DPRAM of the USB block is a
+ * memory with byte lanes, and the SHA-256 block gathers narrow data itself
+ * (RP2350 12.13.3). */
+static void io_write_narrow(uint32_t addr, uint32_t val, unsigned bytes) {
+    if (usb_match(addr) && (addr & ~0x3000u) < USBCTRL_DPRAM_BASE + USBCTRL_DPRAM_SIZE) {
+        uint32_t shift = (addr & 3u) * 8u;
+        uint32_t mask = (bytes == 1 ? 0xFFu : 0xFFFFu) << shift;
+        usb_write32(addr & ~3u, (usb_read32(addr & ~3u) & ~mask) | (val << shift & mask));
+        return;
+    }
+    if (sha256_match(addr) && (addr & 0xFFCu) == SHA256_WDATA) {
+        sha256_write_narrow(val, bytes);
+        return;
+    }
+    mem_write32(addr & ~3u, bytes == 1 ? val * 0x01010101u : val * 0x00010001u);
+}
+
 void mem_write16(uint32_t addr, uint16_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 2);
@@ -1792,109 +1811,7 @@ void mem_write16(uint32_t addr, uint16_t val) {
         return;
     }
 
-    /* USB DPRAM/registers - subword access support */
-    if (usb_match(addr)) {
-        uint32_t a32 = addr & ~0x3;
-        uint32_t cur = usb_read32(a32);
-        uint32_t bo = addr & 0x2;  /* halfword offset: 0 or 2 */
-        uint32_t mask = 0xFFFF << (bo * 8);
-        uint32_t new_val = (cur & ~mask) | ((uint32_t)val << (bo * 8));
-        usb_write32(a32, new_val);
-        return;
-    }
-
-    /* SIO byte-addressable registers; preserve all other bits in the word. */
-    if (sio_subword_match(addr)) {
-        uint32_t off = addr - SIO_BASE;
-        uint32_t base = off & ~3u;
-        uint32_t shift = (off & 2u) * 8u;
-        uint32_t mask = 0xFFFFu << shift;
-        uint32_t before = sio_read32(base);
-        sio_write32(base, (before & ~mask) | (((uint32_t)val << shift) & mask));
-        return;
-    }
-
-    /* GPIO (H7: read-modify-write for subword, don't clobber) */
-    if (gpio_bus_match(addr)) {
-        uint32_t a32 = addr & ~0x3u;
-        uint32_t cur = gpio_read32(a32);
-        uint32_t bo = addr & 0x2u;  /* 0 or 2 */
-        uint32_t mask = 0xFFFFu << (bo * 8u);
-        uint32_t new_val = (cur & ~mask) | ((uint32_t)val << (bo * 8u));
-        gpio_write32(a32, new_val);
-        return;
-    }
-
-    /* UART registers: DR writes push TX (low byte only, no RMW read that
-     * would pop RX); other registers RMW like GPIO. */
-    {
-        int uart_num = uart_match(addr);
-        if (uart_num >= 0) {
-            uint32_t off = addr & 0xFFFu;
-            uint32_t bo = addr & 0x2u;
-            if (off < 4u) {
-                uart_write32(uart_num, 0u, (uint32_t)val & 0xFFu);
-            } else {
-                uint32_t cur = uart_read32(uart_num, off);
-                uint32_t mask = 0xFFFFu << (bo * 8u);
-                uart_write32(uart_num, off, (cur & ~mask) | ((uint32_t)val << (bo * 8u)));
-            }
-            return;
-        }
-    }
-
-    /* SPI registers: DR writes push one frame (width follows CR0.DSS
-     * in spi_write32 — pass the full 16-bit halfword through; the old
-     * low-byte-only split desyncs 16-bit guests, pico-eth VERSIONR
-     * reads 0xFF... on M0+/M33 and eth.begin fails). Other registers
-     * RMW like GPIO. */
-    {
-        int spi_num = spi_match(addr);
-        if (spi_num >= 0) {
-            uint32_t off = addr & 0xFFFu;
-            uint32_t bo = addr & 0x2u;
-            if (off == SPI_SSPDR) {
-                spi_write32(spi_num, off, bo ? ((uint32_t)val & 0xFFFF0000u) >> 16
-                                             : (uint32_t)val & 0xFFFFu);
-            } else {
-                uint32_t cur = spi_read32(spi_num, off);
-                uint32_t mask = 0xFFFFu << (bo * 8u);
-                spi_write32(spi_num, off, (cur & ~mask) | ((uint32_t)val << (bo * 8u)));
-            }
-            return;
-        }
-    }
-
-    /* DMA controller (byte/halfword path — the W6300 Arduino driver does
-     * 8-bit DMA into PIO TXF; without this the QSPI command stream never
-     * lands and the driver wedges). */
-    if (dma_match(addr)) {
-        uint32_t a32 = addr & ~0x3u;
-        uint32_t cur = dma_read32(a32 & 0xFFFu);
-        uint32_t bo = addr & 0x3u;
-        uint32_t mask8 = 0xFFu << (bo * 8u);
-        dma_write32(a32 & 0xFFFu, (cur & ~mask8) | ((uint32_t)val << (bo * 8u)));
-        return;
-    }
-
-    /* PIO (byte path — DMA-fed TXF command/data bytes for the W6300
-     * PIO-QSPI program). */
-    {
-        int pio_num = pio_match(addr);
-        if (pio_num >= 0) {
-            uint32_t a32 = addr & ~0x3u;
-            uint32_t off = a32 & 0xFFFu;
-            uint32_t cur = pio_read32(pio_num, off);
-            uint32_t bo = addr & 0x3u;
-            uint32_t mask8 = 0xFFu << (bo * 8u);
-            pio_write32(pio_num, off, (cur & ~mask8) | ((uint32_t)val << (bo * 8u)));
-            return;
-        }
-    }
-
-    /* Stub out peripheral writes for now. */
-    if (addr >= 0x40000000 && addr < 0x50000000) return;   /* APB/AHB peripherals */
-    if (addr >= SIO_BASE     && addr < SIO_BASE + 0x1000) return;
+    io_write_narrow(addr, val, 2);
 }
 
 void mem_write8(uint32_t addr, uint8_t val) {
@@ -1920,17 +1837,6 @@ void mem_write8(uint32_t addr, uint8_t val) {
         return;
     }
 
-    /* USB DPRAM/registers - subword access support */
-    if (usb_match(addr)) {
-        uint32_t a32 = addr & ~0x3;
-        uint32_t cur = usb_read32(a32);
-        uint32_t bo = addr & 0x3;
-        uint32_t mask8 = 0xFF << (bo * 8);
-        uint32_t new_val = (cur & ~mask8) | ((uint32_t)val << (bo * 8));
-        usb_write32(a32, new_val);
-        return;
-    }
-
     /* NVIC registers - align to 32-bit boundary for byte access */
     if (addr >= NVIC_BASE && addr < NVIC_BASE + 0x1000) {
         uint32_t addr32 = addr & ~0x3;
@@ -1942,86 +1848,7 @@ void mem_write8(uint32_t addr, uint8_t val) {
         return;
     }
 
-    /* SIO byte-addressable registers, before gpio_bus_match. */
-    if (sio_subword_match(addr)) {
-        uint32_t off = addr - SIO_BASE;
-        uint32_t base = off & ~3u;
-        uint32_t shift = (off & 3u) * 8u;
-        uint32_t mask = 0xFFu << shift;
-        uint32_t before = sio_read32(base);
-        sio_write32(base, (before & ~mask) | (((uint32_t)val << shift) & mask));
-        return;
-    }
-
-    /* GPIO (H7: read-modify-write for byte) */
-    if (gpio_bus_match(addr)) {
-        uint32_t a32 = addr & ~0x3u;
-        uint32_t cur = gpio_read32(a32);
-        uint32_t bo = addr & 0x3u;
-        uint32_t mask8 = 0xFFu << (bo * 8u);
-        uint32_t new_val = (cur & ~mask8) | ((uint32_t)val << (bo * 8u));
-        gpio_write32(a32, new_val);
-        return;
-    }
-
-    /* UART registers: DR writes push TX (same no-RMW rule as halfword). */
-    {
-        int uart_num = uart_match(addr);
-        if (uart_num >= 0) {
-            uint32_t off = addr & 0xFFFu;
-            uint32_t bo = addr & 0x3u;
-            if (off < 4u) {
-                uart_write32(uart_num, 0u, (uint32_t)val & 0xFFu);
-            } else {
-                uint32_t a32 = off & ~0x3u;
-                uint32_t cur = uart_read32(uart_num, a32);
-                uint32_t mask8 = 0xFFu << (bo * 8u);
-                uart_write32(uart_num, a32, (cur & ~mask8) | ((uint32_t)val << (bo * 8u)));
-            }
-            return;
-        }
-    }
-
-    /* PIO (byte path — DMA-fed TXF command/data bytes for the W6300
-     * PIO-QSPI program). mem_write16 already routes the paired
-     * halfword lane; mem_write8 must hit the same byte lane here —
-     * the DMA engine's size-8 path calls mem_write8 for every QSPI
-     * stream byte. */
-    {
-        int pio_num = pio_match(addr);
-        if (pio_num >= 0) {
-            uint32_t a32 = addr & ~0x3u;
-            uint32_t off = a32 & 0xFFFu;
-            uint32_t cur = pio_read32(pio_num, off);
-            uint32_t bo = addr & 0x3u;
-            uint32_t mask8 = 0xFFu << (bo * 8u);
-            pio_write32(pio_num, off, (cur & ~mask8) | ((uint32_t)val << (bo * 8u)));
-            return;
-        }
-    }
-
-    /* SPI registers: DR writes push one frame (mirror the mem_write16
-     * rule — width follows CR0.DSS inside spi_write32). */
-    {
-        int spi_num = spi_match(addr);
-        if (spi_num >= 0) {
-            uint32_t off = addr & 0xFFFu;
-            if (off == SPI_SSPDR) {
-                spi_write32(spi_num, off, (uint32_t)val & 0xFFu);
-            } else {
-                uint32_t a32 = off & ~0x3u;
-                uint32_t cur = spi_read32(spi_num, a32);
-                uint32_t bo = addr & 0x3u;
-                uint32_t mask8 = 0xFFu << (bo * 8u);
-                spi_write32(spi_num, a32, (cur & ~mask8) | ((uint32_t)val << (bo * 8u)));
-            }
-            return;
-        }
-    }
-
-    /* Stub out peripheral writes for now. */
-    if (addr >= 0x40000000 && addr < 0x50000000) return;   /* APB/AHB peripherals */
-    if (addr >= SIO_BASE     && addr < SIO_BASE + 0x1000) return;
+    io_write_narrow(addr, val, 1);
 }
 
 uint32_t mem_read32(uint32_t addr) {
