@@ -3,7 +3,7 @@
  *
  * The legacy native path runs synchronous transfers. The product bridge
  * (RP2040 and RP2350) opts into shared-clock DMA beats paced by the PIO
- * FIFO and ADC DREQs.
+ * FIFO, ADC, SPI and UART DREQs.
  *
  * Supports:
  * - READ_ADDR / WRITE_ADDR with optional increment
@@ -23,6 +23,9 @@
 #include "nvic.h"
 #include "pio.h"
 #include "adc.h"
+#include "spi.h"
+#include "uart.h"
+#include "devtools.h"
 
 dma_state_t dma_state;
 static int paced;
@@ -30,16 +33,16 @@ static unsigned next_channel;
 static uint32_t busy_channels;
 static unsigned channel_count(void) { return membus_rp2350_mode ? 16 : 12; }
 void dma_set_paced(int enabled) { paced = enabled; }
-int dma_has_work(void) { return busy_channels != 0; }
 
 /* ========================================================================
  * CTRL layout and DREQ numbering per chip
  *
  * RP2350 moved several CTRL fields (BSWAP 22->24, IRQ_QUIET 21->23,
  * INCR_WRITE 5->6, CHAIN_TO 14:11->16:13, ...) and added INCR_READ_REV (5)
- * and INCR_WRITE_REV (7); its DREQs number PIO0..PIO2 0-23 and the ADC 48
- * (RP2350 datasheet 12.6.10, CH0_CTRL_TRIG; RP2040: PIO0, PIO1 0-15, ADC
- * 36). DREQ 63 is the permanent request on both.
+ * and INCR_WRITE_REV (7); its DREQs number PIO0..PIO2 0-23, SPI and UART
+ * 24-31 and the ADC 48 (RP2350 datasheet 12.6.10, CH0_CTRL_TRIG; RP2040:
+ * PIO0, PIO1 0-15, SPI and UART 16-23, ADC 36). DREQ 63 is the permanent
+ * request on both.
  * ======================================================================== */
 
 typedef struct {
@@ -109,11 +112,95 @@ static void dma_beat(dma_channel_t *c, const dma_layout_t *l) {
                               ring_write ? mask : 0xFFFFFFFFu);
 }
 
+/* ========================================================================
+ * SPI and UART requests
+ *
+ * Eight DREQs after those of the PIO, in the same order on both chips: SPI0
+ * TX, SPI0 RX, SPI1 TX, SPI1 RX, UART0 TX, UART0 RX, UART1 TX, UART1 RX. The
+ * TXDMAE and RXDMAE bits of the block's DMACR enable them. A frame written to
+ * the data register leaves at once in these models, so for DMA the wire sets
+ * the pace: the next frame is asked for when the previous one, at the bit
+ * rate of the block, has gone.
+ * ======================================================================== */
+
+#define SERIAL_DREQS  8u
+#define DMACR_RXDMAE  1u
+#define DMACR_TXDMAE  2u
+
+static uint64_t wire_free[SERIAL_DREQS / 2];  /* SPI0, SPI1, UART0, UART1 */
+
+/* System cycles of one frame (clk_peri = clk_sys). */
+static uint32_t frame_cycles(unsigned port) {
+    if (port < 2) {
+        const spi_state_t *s = &spi_state[port];
+        uint32_t prescale = s->cpsr & 0xFEu;
+        uint32_t bit = (prescale ? prescale : 2u) * (((s->cr0 >> 8) & 0xFFu) + 1u);
+        return ((s->cr0 & 0xFu) + 1u) * bit;
+    }
+    const uart_state_t *u = &uart_state[port - 2];
+    uint32_t lcr = u->lcr_h;
+    uint32_t bits = 1u + 5u + ((lcr >> 5) & 3u) + ((lcr >> 1) & 1u) + 1u + ((lcr >> 3) & 1u);
+    uint32_t cycles = bits * ((u->ibrd << 6) + u->fbrd) / 4u;  /* 16 clocks a bit, divisor x 64 */
+    return cycles ? cycles : 1u;
+}
+
+/* A frame starts now. A request answered a cycle late moves no later frame. */
+static void wire_take(unsigned port) {
+    uint32_t frame = frame_cycles(port);
+    if (global_cycle_count > wire_free[port] + frame) wire_free[port] = global_cycle_count;
+    wire_free[port] += frame;
+}
+
+int dma_spi_busy(int n) { return global_cycle_count < wire_free[n & 1]; }
+
+static uint32_t serial_dmacr(unsigned port) {
+    return port < 2 ? spi_state[port].dmacr : uart_state[port - 2].dmacr;
+}
+
+static int serial_dreq(unsigned req) {
+    unsigned port = req / 2;
+    uint32_t dmacr = serial_dmacr(port);
+    if (!(req & 1)) return (dmacr & DMACR_TXDMAE) && global_cycle_count >= wire_free[port];
+    int count = port < 2 ? spi_state[port].rx_count : (int)uart_state[port - 2].rx_count;
+    return (dmacr & DMACR_RXDMAE) && count > 0;
+}
+
 static int dreq_ready(unsigned req, const dma_layout_t *l) {
     if (req == 63) return 1;
     if (req < l->dreq_pio_end) return pio_dreq(req);
+    if (req < l->dreq_pio_end + SERIAL_DREQS) return serial_dreq(req - l->dreq_pio_end);
     if (req == l->dreq_adc) return adc_dreq();
-    return 0; /* UART, SPI, I2C, PWM and pacing-timer DREQs stall */
+    return 0; /* I2C, PWM and pacing-timer DREQs stall */
+}
+
+static unsigned channel_treq(const dma_channel_t *c, const dma_layout_t *l) {
+    return (c->ctrl >> l->treq_shift) & 63u;
+}
+
+int dma_has_work(void) {
+    if (!busy_channels) return 0;
+    const dma_layout_t *l = layout();
+    for (uint32_t left = busy_channels; left; left &= left - 1) {
+        const dma_channel_t *c = &dma_state.ch[__builtin_ctz(left)];
+        if ((c->ctrl & DMA_CTRL_EN) && dreq_ready(channel_treq(c, l), l)) return 1;
+    }
+    return 0;
+}
+
+uint32_t dma_wait_cycles(void) {
+    uint32_t wait = UINT32_MAX;
+    if (!busy_channels) return wait;
+    const dma_layout_t *l = layout();
+    for (uint32_t left = busy_channels; left; left &= left - 1) {
+        const dma_channel_t *c = &dma_state.ch[__builtin_ctz(left)];
+        unsigned req = channel_treq(c, l) - l->dreq_pio_end;
+        if (!(c->ctrl & DMA_CTRL_EN) || req >= SERIAL_DREQS || (req & 1)) continue;
+        if (!(serial_dmacr(req / 2) & DMACR_TXDMAE)) continue;
+        uint64_t free = wire_free[req / 2];
+        uint64_t due = free > global_cycle_count ? free - global_cycle_count : 0;
+        if (due < wait) wait = (uint32_t)due;
+    }
+    return wait;
 }
 
 /* ========================================================================
@@ -122,6 +209,7 @@ static int dreq_ready(unsigned req, const dma_layout_t *l) {
 
 void dma_init(void) {
     memset(&dma_state, 0, sizeof(dma_state));
+    memset(wire_free, 0, sizeof(wire_free));
     busy_channels = next_channel = 0;
     /* Default CHAIN_TO = self (no chaining) for each channel */
     int rp2350 = membus_rp2350_mode;
@@ -214,7 +302,8 @@ static void dma_do_transfer(int ch_idx) {
 
 /* Product bridge: one granted bus beat per system tick. FIFO DREQ is a
  * level request, not permission to drain the whole block synchronously.
- * Other peripheral DREQs remain stalled until their models expose them.
+ * The DREQs of I2C, PWM and the pacing timers remain stalled until their
+ * models expose them.
  * RP2350 TRANS_COUNT.MODE: TRIGGER_SELF re-triggers the channel after the
  * CHAIN_TO trigger, ENDLESS never decrements (datasheet 12.6.2.2.1). */
 void dma_tick(void) {
@@ -224,7 +313,9 @@ void dma_tick(void) {
         unsigned ch = (next_channel + i) % l->channels;
         dma_channel_t *c = &dma_state.ch[ch];
         if (!(busy_channels & (1u << ch)) || !(c->ctrl & DMA_CTRL_EN)) continue;
-        if (!dreq_ready((c->ctrl >> l->treq_shift) & 63, l)) continue;
+        unsigned treq = channel_treq(c, l), serial = treq - l->dreq_pio_end;
+        if (!dreq_ready(treq, l)) continue;
+        if (serial < SERIAL_DREQS && !(serial & 1)) wire_take(serial / 2);
         dma_beat(c, l);
         unsigned mode = count_mode(c);
         if (mode != DMA_MODE_ENDLESS) c->trans_count--;

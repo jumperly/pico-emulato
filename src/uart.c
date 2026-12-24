@@ -62,21 +62,31 @@ static uint32_t rx_trigger_level(uart_state_t *u) {
     }
 }
 
-/* RX-timeout: ~32 bit-periods at 115200 baud @125MHz (M26). Reloaded on
- * every RX push; fires when it reaches 0 with data still in the FIFO. */
-#define UART_RT_TIMEOUT_STEPS 32768
+/* RX-timeout (M26): 32 bit periods without a new character while the FIFO
+ * holds data (RP2040 datasheet 4.2.6.4, UARTRTINTR). Reloaded on every RX
+ * push. A bit is 16 clocks times the baud divisor; without one, 115200 baud
+ * at 125 MHz. */
+#define UART_RT_TIMEOUT_DEFAULT 32768u
 
-/* Per-step maintenance: RX-timeout countdown for both UARTs. */
-void uart_tick(void) {
+static uint32_t uart_rt_timeout(const uart_state_t *u) {
+    return u->ibrd ? 32u * 16u * ((u->ibrd << 6) + u->fbrd) / 64u : UART_RT_TIMEOUT_DEFAULT;
+}
+
+/* RX-timeout countdown for both UARTs. */
+void uart_advance(uint32_t cycles) {
     for (int i = 0; i < 2; i++) {
         uart_state_t *u = &uart_state[i];
-        if (u->rx_rt_ctr > 0 && --u->rx_rt_ctr == 0 && u->rx_count > 0 &&
-            !(u->ris & UART_INT_RT)) {
+        if (u->rx_rt_ctr == 0) continue;
+        u->rx_rt_ctr = u->rx_rt_ctr > cycles ? u->rx_rt_ctr - cycles : 0;
+        if (u->rx_rt_ctr == 0 && u->rx_count > 0 && !(u->ris & UART_INT_RT)) {
             u->ris |= UART_INT_RT;
             uart_check_irq(i);
         }
     }
 }
+
+/* Per-step maintenance of the loops that run one cycle a step. */
+void uart_tick(void) { uart_advance(1); }
 
 /* Signal NVIC if any masked interrupt is active */
 static void uart_check_irq(int uart_num) {
@@ -104,7 +114,7 @@ int uart_rx_push(int uart_num, uint8_t data) {
     u->rx_head = (u->rx_head + 1) % UART_RX_FIFO_SIZE;
     u->rx_count++;
 
-    u->rx_rt_ctr = UART_RT_TIMEOUT_STEPS;  /* M26: re-arm RX timeout */
+    u->rx_rt_ctr = uart_rt_timeout(u);  /* M26: re-arm RX timeout */
     uart_rx_update_irq(u);
     uart_check_irq(uart_num);
     return 1;

@@ -163,7 +163,13 @@ extern dma_state_t dma_state;
 
 void     dma_init(void);
 void     dma_set_paced(int enabled);
+/* Shared-clock mode: 1 when the request of a busy channel is up. */
 int      dma_has_work(void);
+/* System cycles until the wire of a paced SPI or UART raises the request of
+ * a busy channel, UINT32_MAX when none is due. */
+uint32_t dma_wait_cycles(void);
+/* 1 while the frames DMA has given to SPI `n` are still on the wire. */
+int      dma_spi_busy(int n);
 void     dma_tick(void);
 void     dma_refresh_irq(void);
 int      dma_match(uint32_t addr);   /* Returns 1 if addr is in DMA range */

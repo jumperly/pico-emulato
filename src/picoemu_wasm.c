@@ -958,7 +958,13 @@ int picoemu_step(int n_instructions) {
                 uint32_t sleep_cycles = chunk_us * cpus;
                 /* Do not fast-forward past a PIO edge or a DMA completion
                  * while both cores sleep. The same shared clock is used. */
-                if (host_buses && (pio_has_work() || dma_has_work() || adc_has_work())) sleep_cycles = 1;
+                if (host_buses) {
+                    if (pio_has_work() || dma_has_work() || adc_has_work()) sleep_cycles = 1;
+                    else {
+                        uint32_t due = dma_wait_cycles();
+                        if (due < sleep_cycles) sleep_cycles = due ? due : 1;
+                    }
+                }
                 systick_tick_for_core(0, sleep_cycles);
                 if (ncores > 1) systick_tick_for_core(1, sleep_cycles);
                 uint32_t acc = timing_config.cycle_accumulator + sleep_cycles;
@@ -1031,7 +1037,7 @@ int picoemu_step(int n_instructions) {
                         dma_tick();
                     }
                     host_peripheral_tick = 0;
-                }
+                } else pio_rest(cycles);
                 dma_refresh_irq();
                 adc_refresh_irq();
                 /* Peripheral interrupts can become pending during a WFI
@@ -1043,9 +1049,12 @@ int picoemu_step(int n_instructions) {
                     if (nvic_get_pending_irq() != 0xffffffffu) cores[c].is_wfi = 0;
                     set_active_core(saved);
                 }
-            } else pio_step();
+                uart_advance((uint32_t)cycles);
+            } else {
+                pio_step();
+                uart_tick();
+            }
             usb_step();
-            uart_tick();
             if ((total & 0x3FF) == 0) {
                 feed_uart_rx();
                 net_bridge_poll();

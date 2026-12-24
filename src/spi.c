@@ -13,6 +13,7 @@
 #include "spi.h"
 #include "nvic.h"
 #include "emulator.h"
+#include "dma.h"
 
 spi_state_t spi_state[2];
 
@@ -181,8 +182,9 @@ uint32_t spi_read32(int spi_num, uint32_t offset) {
         if (s->tx_count < SPI_FIFO_SIZE)  sr |= SPI_SSPSR_TNF;
         if (s->rx_count > 0)              sr |= SPI_SSPSR_RNE;
         if (s->rx_count >= SPI_FIFO_SIZE) sr |= SPI_SSPSR_RFF;
-        /* BSY: set when TX FIFO is not empty (transfer in progress) */
-        if (s->tx_count > 0)              sr |= SPI_SSPSR_BSY;
+        /* BSY: set when TX FIFO is not empty (transfer in progress), and
+         * while the frames of a DMA transfer are on the wire */
+        if (s->tx_count > 0 || dma_spi_busy(spi_num)) sr |= SPI_SSPSR_BSY;
         return sr;
     }
 
