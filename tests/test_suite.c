@@ -6410,202 +6410,263 @@ TEST(test_vfp_push_pop) {
 }
 
 /* ========================================================================
- * DCP double-coprocessor Tests (RP2350)
- * Encodings verified against arm-none-eabi-as via SDK dcp_instr.inc.S.
- * Doubles in GP regs are AAPCS (r_lo, r_hi).
+ * The Double-Precision Coprocessor (RP2350)
+ *
+ * The sequences of dcp_canned.inc.S of pico-sdk (encodings checked with
+ * arm-none-eabi-as); what the CPU does between their instructions is in C.
  * ======================================================================== */
 
-static void dcp_write_words(uint32_t pc, const uint16_t *words, int n) {
-    for (int i = 0; i < n; i++) mem_write16(pc + 2 * i, words[i]);
+static void (*dcp_before)(void); /* runs before every instruction */
+static int dcp_unknown;
+
+static void dcp(uint32_t upper, uint32_t lower) {
+    if (dcp_before) dcp_before();
+    if (!thumb32_step(RAM_BASE + 0x1000, (uint16_t)upper, (uint16_t)lower)) dcp_unknown++;
+}
+static void dcp_put(uint32_t op, uint32_t crm, uint64_t v) {
+    cpu.r[0] = (uint32_t)v;
+    cpu.r[1] = (uint32_t)(v >> 32);
+    dcp(0xEC41, 0x0400 | op << 4 | crm);
+}
+static uint64_t dcp_get(uint32_t op, uint32_t crm) {
+    dcp(0xEC51, 0x0400 | op << 4 | crm);
+    return (uint64_t)cpu.r[1] << 32 | cpu.r[0];
+}
+static uint32_t dcp_get_one(uint32_t crm, uint32_t op2) {
+    dcp(0xEE10, 0x0410 | op2 << 5 | crm);
+    return cpu.r[0];
+}
+static void dcp_do(uint32_t op, uint32_t crm, uint32_t op2) { dcp(0xEE00 | op << 4, 0x0400 | op2 << 5 | crm); }
+
+/* a op b, op one of + - * / and s for the root of a; `f` with floats. */
+static uint64_t dcp_calculate(int op, uint64_t a, uint64_t b, int f) {
+    static const char ops[] = "+-*/s";
+    uint32_t n = (uint32_t)(strchr(ops, op) - ops);
+    if (f) {
+        dcp_put(1, 2, a | b << 32);                     /* WXYU */
+    } else {
+        dcp_put(1, 0, a);                               /* WXUP */
+        if (op != 's') dcp_put(1, 1, b);                /* WYUP */
+    }
+    switch (op) {
+    case '*':
+        if (f) {
+            uint64_t both = dcp_get(1, 1);              /* RXYH */
+            dcp_put(10, 0, (both >> 32) * (uint32_t)both); /* WXFM */
+        } else {
+            uint64_t x = dcp_get(0, 4), y = dcp_get(0, 5); /* RXMS, RYMS */
+            __extension__ unsigned __int128 p = (unsigned __int128)x * y;
+            dcp_put(2, 0, (uint64_t)p);                 /* WXMS */
+            dcp_put(3, 0, (uint64_t)(p >> 64));         /* WXMO */
+        }
+        break;
+    case '/':
+        dcp_get(2, 1);                                  /* RYMR */
+        dcp_put(f ? 11 : 4, 0, 0);                      /* WXFD, WXDD */
+        break;
+    case 's':
+        dcp_do(2, 1, 0);                                /* SQR0 */
+        dcp_get(4, 1);                                  /* RXMQ */
+        dcp_put(f ? 12 : 5, 0, 0);                      /* WXFQ, WXDQ */
+        break;
+    default:
+        dcp_do(0, 1, 0);                                /* ADD0 */
+        dcp_do(1, 1, op == '-');                        /* ADD1, SUB1 */
+    }
+    dcp_do(8, f ? 2 : 0, 1);                            /* NRDF, NRDD */
+    return f ? dcp_get_one(2, n) : dcp_get(2 * n + 1, 0);
 }
 
-static void dcp_set_d01(double a, double b) {
-    uint64_t ua, ub;
-    memcpy(&ua, &a, 8);
-    memcpy(&ub, &b, 8);
-    cpu.r[0] = (uint32_t)ua;
-    cpu.r[1] = (uint32_t)(ua >> 32);
-    cpu.r[2] = (uint32_t)ub;
-    cpu.r[3] = (uint32_t)(ub >> 32);
+static uint64_t dcp_seed;
+static uint64_t dcp_random(void) {
+    dcp_seed = dcp_seed * 6364136223846793005ull + 1442695040888963407ull;
+    uint64_t x = dcp_seed ^ dcp_seed >> 29;
+    return x * 0x9E3779B97F4A7C15ull ^ x >> 31;
+}
+/* A denormal is zero for the coprocessor; there is one NaN. */
+static uint64_t dcp_plain(uint64_t u, int f) {
+    uint64_t sign = f ? 1ull << 31 : 1ull << 63, inf = f ? 0x7F800000ull : 0x7FFull << 52, least = f ? 1ull << 23 : 1ull << 52;
+    uint64_t size = u & (sign - 1);
+    return size > inf ? inf | least >> 1 : size < least ? u & sign : u;
+}
+static uint64_t dcp_operand(int f) {
+    static const uint64_t special[] = { 0, 1ull << 63, 0x7FFull << 52, 0xFFFull << 52, 0x7FF8ull << 48, 1ull << 52, 0x7FEFFFFFFFFFFFFFull, 0x3FF0ull << 48 };
+    static const uint32_t special_f[] = { 0, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0x00800000u, 0x7F7FFFFFu, 0x3F800000u };
+    uint64_t u = dcp_random(), kind = dcp_random() >> 40 & 15;
+    if (kind < 2) return f ? special_f[u >> 20 & 7] : special[u >> 20 & 7];
+    if (kind < 8) { /* near 1, often with a short fraction: ties and cancellation */
+        if (f) u = (u & 0x807FFFFFu) | (uint64_t)(127 - 13 + (u >> 40) % 27) << 23;
+        else u = (u & ~(0x7FFull << 52)) | (1023 - 30 + (u >> 20) % 61) << 52;
+        if (kind < 5) u &= f ? 0xFFFFF000ull : 0xFFFFFFFF00000000ull;
+    }
+    return dcp_plain(f ? (uint32_t)u : u, f);
+}
+static double dcp_d(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+static float dcp_f(uint64_t u) { uint32_t w = (uint32_t)u; float x; memcpy(&x, &w, 4); return x; }
+static uint64_t dcp_bits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static uint64_t dcp_bits_f(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }
+
+static uint64_t dcp_expected(int op, uint64_t a, uint64_t b, int f) {
+    volatile double x = dcp_d(a), y = dcp_d(b);
+    volatile float s = dcp_f(a), t = dcp_f(b);
+    switch (op) {
+    case '+': return dcp_plain(f ? dcp_bits_f(s + t) : dcp_bits(x + y), f);
+    case '-': return dcp_plain(f ? dcp_bits_f(s - t) : dcp_bits(x - y), f);
+    case '*': return dcp_plain(f ? dcp_bits_f(s * t) : dcp_bits(x * y), f);
+    case '/': return dcp_plain(f ? dcp_bits_f(s / t) : dcp_bits(x / y), f);
+    default: return dcp_plain(f ? dcp_bits_f(sqrtf(s)) : dcp_bits(sqrt(x)), f);
+    }
 }
 
-static uint64_t dcp_get_d01(void) {
-    return (uint64_t)cpu.r[0] | ((uint64_t)cpu.r[1] << 32);
+/* Rows that differ from IEEE 754, of `rounds` for each operation. */
+static int dcp_arithmetic(int rounds) {
+    int wrong = 0;
+    dcp_seed = 1;
+    dcp_unknown = 0;
+    for (const char *op = "+-*/s"; *op; op++) {
+        for (int f = 0; f < 2; f++) {
+            for (int i = 0; i < rounds; i++) {
+                uint64_t a = dcp_operand(f), b = dcp_operand(f), want = dcp_expected(*op, a, b, f);
+                uint64_t got = dcp_calculate(*op, a, b, f);
+                if (got == want) continue;
+                if (!wrong++) printf("    %c %016llx %016llx: %016llx, expected %016llx\n", *op, (unsigned long long)a,
+                                     (unsigned long long)b, (unsigned long long)got, (unsigned long long)want);
+            }
+        }
+    }
+    return wrong + dcp_unknown;
 }
 
-TEST(test_dcp_add_sub) {
-    /* WXUP/WYUP/ADD0/ADD1/NRDD/RDDA: 1.5+2.5=4.0 (dcp_dadd_m shape). */
+TEST(test_dcp_arithmetic) {
     reset_cpu();
-    uint32_t pc = RAM_BASE + 0x1000;
-    const uint16_t prog[] = {0xEC41,0x0410, 0xEC43,0x2411, 0xEE00,0x0401,
-                             0xEE10,0x0401, 0xEE80,0x0420, 0xEC51,0x0410};
-    dcp_write_words(pc, prog, 12);
-    dcp_set_d01(1.5, 2.5);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 6; i++) cpu_step();
-    uint64_t r = dcp_get_d01();
-    double d;
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == 4.0, "1.5+2.5=4.0 via DCP");
-    /* SUB1 variant: 5.5-2.5=3.0 (dcp_dsub_m shape). */
-    dcp_set_d01(5.5, 2.5);
-    const uint16_t prog2[] = {0xEC41,0x0410, 0xEC43,0x2411, 0xEE00,0x0401,
-                              0xEE10,0x0421, 0xEE80,0x0420, 0xEC51,0x0430};
-    dcp_write_words(pc, prog2, 12);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 6; i++) cpu_step();
-    r = dcp_get_d01();
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == 3.0, "5.5-2.5=3.0 via DCP");
+    ASSERT_EQ(0, dcp_arithmetic(20000), "rows that differ from IEEE 754");
     PASS();
 }
 
-TEST(test_dcp_mul_div_sqrt) {
-    /* Full canned sequences incl. ignored integer-assist reads/writes:
-     * dmul with RXMS/RYMS/WXMS/WXMO, div with WXDD, sqrt with WXDQ. */
+TEST(test_dcp_comparisons) {
     reset_cpu();
-    uint32_t pc = RAM_BASE + 0x1000;
-    /* dmul: 1.5*2.0=3.0 */
-    const uint16_t mul[] = {0xEC41,0x0410, 0xEC43,0x2411,
-                            0xEC51,0x0404, 0xEC53,0x2405,
-                            0xEC41,0x0420, 0xEC41,0x0430,
-                            0xEE80,0x0420, 0xEC51,0x0450};
-    dcp_write_words(pc, mul, 16);
-    dcp_set_d01(1.5, 2.0);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 8; i++) cpu_step();
-    uint64_t r = dcp_get_d01();
-    double d;
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == 3.0, "1.5*2.0=3.0 via DCP (intermediates ignored)");
-    /* div: 7.0/2.0=3.5 (WXDD intermediate ignored, originals used) */
-    const uint16_t div[] = {0xEC41,0x0410, 0xEC43,0x2411,
-                            0xEC41,0x0440, 0xEE80,0x0420, 0xEC51,0x0470};
-    dcp_write_words(pc, div, 10);
-    dcp_set_d01(7.0, 2.0);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 5; i++) cpu_step();
-    r = dcp_get_d01();
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == 3.5, "7.0/2.0=3.5 via DCP");
-    /* sqrt(2.0) via WXUP/SQR0/WXDQ/NRDD/RDDQ */
-    const uint16_t sq[] = {0xEC41,0x0410, 0xEE20,0x0401,
-                           0xEC41,0x0450, 0xEE80,0x0420, 0xEC51,0x0490};
-    dcp_write_words(pc, sq, 10);
-    dcp_set_d01(2.0, 0.0);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 5; i++) cpu_step();
-    r = dcp_get_d01();
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == sqrt(2.0), "sqrt(2.0) via DCP");
+    dcp_seed = 2;
+    for (int i = 0; i < 40000; i++) {
+        int f = i & 1;
+        uint64_t a = dcp_operand(f), b = i & 6 ? dcp_operand(f) : a;
+        double x = f ? dcp_f(a) : dcp_d(a), y = f ? dcp_f(b) : dcp_d(b);
+        if (f) dcp_put(1, 2, a | b << 32);
+        else { dcp_put(1, 0, a); dcp_put(1, 1, b); }
+        dcp_do(0, 1, 0);
+        uint32_t want = isnan(x) || isnan(y) ? 0x10000000u : x == y ? 0x60000000u : x > y ? 0x20000000u : 0;
+        ASSERT_EQ(want | 0x80000000u, dcp_get_one(0, 1), "RCMP: engaged, equal, not less, not ordered");
+        cpu.xpsr |= 0xF0000000u;
+        dcp(0xFE10, 0xF430);
+        ASSERT_EQ(want, cpu.xpsr & 0xF0000000u, "PCMP of APSR_nzcv, the sequence is over");
+    }
+    static const struct { uint64_t v; uint32_t flags; } kind[] = {
+        { 0x3FF8ull << 48, 0 }, { 0xBFF8ull << 48, 8 }, { 0, 4 }, { 1ull << 63, 12 }, { 0x7FFull << 52, 2 }, { 0xFFFull << 52, 10 }, { 0x7FF8ull << 48, 1 }, { 1, 4 },
+    };
+    for (uint32_t i = 0; i < sizeof(kind) / sizeof(kind[0]); i++) {
+        dcp_put(1, 0, kind[i].v);
+        ASSERT_EQ(kind[i].flags << 28, dcp_get_one(0, 0) & 0xF0000000u, "RXVD: sign, zero, infinity, NaN");
+        dcp_put(1, 0, kind[i].v);
+        dcp(0xFC51, 0x040A);
+        ASSERT_EQ(kind[i].flags << 28, cpu.r[0] & 0xF0000000u, "PEFD: the same at the same place");
+        dcp_get(5, 0);
+    }
     PASS();
 }
 
-TEST(test_dcp_cmp) {
-    /* dcp_dcmp_m shapes: RCMP to reg (Z bit) and to PC (HI，因此). */
+TEST(test_dcp_conversions) {
     reset_cpu();
-    uint32_t pc = RAM_BASE + 0x1000;
-    /* RCMP r4 (EE10 4430) after WXUP/WYUP/ADD0, then ubfx #30. Use raw: */
-    const uint16_t cmp[] = {0xEC41,0x0410, 0xEC43,0x2411,
-                            0xEE00,0x0401, 0xEE10,0x4430};
-    dcp_write_words(pc, cmp, 8);
-    dcp_set_d01(1.0, 2.0);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 4; i++) cpu_step();
-    /* LT: N=1,Z=0,C=0,V=0 -> word 0x80000000, Z bit clear */
-    ASSERT_EQ(0x80000000u, cpu.r[4], "1.0<2.0 flags word has N");
-    ASSERT_TRUE(((cpu.r[4] >> 30) & 1u) == 0, "LT clears Z bit");
-    /* RCMP pc (EE10 F430): flags into APSR; EQ -> Z=1,C=1 */
-    const uint16_t cmp2[] = {0xEC41,0x0410, 0xEC43,0x2411,
-                             0xEE00,0x0401, 0xEE10,0xF430};
-    dcp_write_words(pc, cmp2, 8);
-    dcp_set_d01(2.0, 2.0);
-    cpu.xpsr &= ~0xF0000000u;
-    cpu.r[15] = pc;
-    for (int i = 0; i < 4; i++) cpu_step();
-    ASSERT_TRUE((cpu.xpsr & 0x40000000u) != 0, "EQ sets Z via RCMP pc");
-    ASSERT_TRUE((cpu.xpsr & 0x20000000u) != 0, "EQ sets C via RCMP pc");
-    /* NaN -> V=1 (unordered), Z=0,C=0 */
-    uint64_t nanbits = 0x7FF8000000000000ULL;
-    cpu.r[0] = (uint32_t)nanbits;
-    cpu.r[1] = (uint32_t)(nanbits >> 32);
-    cpu.r[2] = 0; cpu.r[3] = 0;
-    cpu.xpsr &= ~0xF0000000u;
-    cpu.r[15] = pc;
-    for (int i = 0; i < 4; i++) cpu_step();
-    ASSERT_EQ(0x10000000u, cpu.xpsr & 0xF0000000u, "NaN sets V only");
+    dcp_seed = 3;
+    for (int i = 0; i < 40000; i++) {
+        uint32_t n = (uint32_t)dcp_random() >> (dcp_random() & 31);
+        if (i & 1) n = -n;
+        uint64_t both = (uint64_t)n << 32 | n;
+        for (int f = 0; f < 2; f++) {
+            for (int is_signed = 0; is_signed < 2; is_signed++) {
+                dcp_put(6 + is_signed, 0, both);        /* WXUC, WXIC */
+                dcp_do(0, 1, 0);
+                dcp_do(1, 1, 1);
+                dcp_do(8, f ? 2 : 0, 1);
+                uint64_t got = f ? dcp_get_one(2, 1) : dcp_get(3, 0);
+                uint64_t want = f ? dcp_bits_f(is_signed ? (float)(int32_t)n : (float)n) : dcp_bits(is_signed ? (double)(int32_t)n : (double)n);
+                ASSERT_TRUE(want == got, "a number from an integer");
+            }
+        }
+        /* To an integer: towards zero (NTDC) and to nearest (NRDC). */
+        int f = i & 1;
+        uint64_t u = dcp_random();
+        if (f) u = (u & 0x807FFFFFu) | (uint64_t)(127 - 3 + (u >> 40) % 40) << 23;
+        else u = (u & ~(0x7FFull << 52)) | (1023 - 3 + (u >> 20) % 40) << 52;
+        if (!(i & 14)) u = dcp_operand(f);
+        if (!(i & 48)) u &= f ? 0xFFF80000ull : 0xFFFF000000000000ull;
+        double x = f ? dcp_f(u) : dcp_d(u);
+        for (int nearest = 0; nearest < 2; nearest++) {
+            double whole = nearest ? nearbyint(x) : trunc(x);
+            for (int is_unsigned = 0; is_unsigned < 2; is_unsigned++) {
+                double least = is_unsigned ? 0 : -2147483648.0, most = is_unsigned ? 4294967295.0 : 2147483647.0;
+                double want = isnan(whole) ? 0 : whole < least ? least : whole > most ? most : whole;
+                dcp_put(8 + f, f ? 2 : 0, u);           /* WXDC, WXFC */
+                dcp_do(0, 1, 0);
+                dcp_do(1, 1, 0);
+                dcp_do(8, 0, 2 + nearest);
+                uint32_t got = dcp_get_one(3, is_unsigned);
+                ASSERT_EQ((uint32_t)(int64_t)want, got, "an integer from a number");
+            }
+        }
+        /* Between float and double. */
+        uint64_t d = dcp_operand(0), s = dcp_operand(1);
+        dcp_put(1, 0, d);
+        dcp_do(8, 2, 1);
+        ASSERT_EQ((uint32_t)dcp_plain(dcp_bits_f((float)dcp_d(d)), 1), dcp_get_one(2, 5), "a float from a double");
+        dcp_put(1, 2, s | s << 32);
+        dcp_do(8, 0, 1);
+        ASSERT_TRUE(dcp_plain(dcp_bits(dcp_f(s)), 0) == dcp_get(11, 0), "a double from a float");
+    }
+    ASSERT_EQ(0, dcp_unknown, "every instruction is known");
     PASS();
 }
 
-TEST(test_dcp_convert) {
-    /* int2double (WXIC/ADD0/SUB1/NRDD/RDDS returns X, not X-Y). */
-    reset_cpu();
-    uint32_t pc = RAM_BASE + 0x1000;
-    const uint16_t i2d[] = {0xEC44,0x4470, 0xEE00,0x0401, 0xEE10,0x0421,
-                            0xEE80,0x0420, 0xEC51,0x0430};
-    dcp_write_words(pc, i2d, 10);
-    cpu.r[4] = (uint32_t)-123456;
-    cpu.r[15] = pc;
-    for (int i = 0; i < 5; i++) cpu_step();
-    uint64_t r = dcp_get_d01();
-    double d;
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == -123456.0, "int2double(-123456) via DCP");
-    /* double2int (WXDC/ADD0/ADD1/NTDC/RDIC): truncates + saturates. */
-    const uint16_t d2i[] = {0xEC41,0x0480, 0xEE00,0x0401, 0xEE10,0x0401,
-                            0xEE80,0x0440, 0xEE10,0x0413};
-    dcp_write_words(pc, d2i, 10);
-    dcp_set_d01(27.9, 0.0);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 5; i++) cpu_step();
-    ASSERT_EQ(27u, cpu.r[0], "27.9 truncates to 27 via DCP");
-    /* f2d (WXYU/NRDD/RDDG): float bits -> double. */
-    const uint16_t f2d[] = {0xEC4A,0xA412, 0xEE80,0x0420, 0xEC51,0x04B0};
-    dcp_write_words(pc, f2d, 6);
-    cpu.r[10] = 0x3F000000u; /* 0.5f */
-    cpu.r[15] = pc;
-    for (int i = 0; i < 3; i++) cpu_step();
-    r = dcp_get_d01();
-    memcpy(&d, &r, 8);
-    ASSERT_TRUE(d == 0.5, "f2d(0.5f) via DCP");
-    /* d2f (WXUP/NRDF/RDFG). */
-    const uint16_t d2f[] = {0xEC41,0x0410, 0xEE80,0x0422, 0xEE10,0x24B2};
-    dcp_write_words(pc, d2f, 6);
-    dcp_set_d01(0.25, 0.0);
-    cpu.r[15] = pc;
-    for (int i = 0; i < 3; i++) cpu_step();
-    ASSERT_EQ(0x3E800000u, cpu.r[2], "d2f(0.25) via DCP");
-    PASS();
+/* What a handler with its own arithmetic does (the engaged_state functions of
+ * pico-sdk): PCMP, then PXMD, PYMD, REFD ... WXMD, WYMD, WEFD around it. */
+static int dcp_handled, dcp_wrong_in_handler;
+static void dcp_handler(void) {
+    uint32_t r0 = cpu.r[0], r1 = cpu.r[1], xpsr = cpu.xpsr;
+    dcp_before = NULL;
+    dcp(0xFE10, 0xF430);
+    int engaged = cpu.xpsr >> 31;
+    uint64_t state[3];
+    if (engaged) {
+        for (uint32_t i = 0; i < 3; i++) {
+            dcp(i < 2 ? 0xFC51 : 0xEC51, 0x0408 + i);
+            state[i] = (uint64_t)cpu.r[1] << 32 | cpu.r[0];
+        }
+        dcp_handled++;
+    }
+    int op = "+-*/s"[dcp_handled % 5];
+    uint64_t a = dcp_bits(1.7 + dcp_handled), b = dcp_bits(-0.3 * dcp_handled);
+    if (dcp_calculate(op, a, b, 0) != dcp_expected(op, a, b, 0)) dcp_wrong_in_handler++;
+    if (engaged) for (uint32_t i = 0; i < 3; i++) dcp_put(0, i, state[i]);
+    cpu.r[0] = r0;
+    cpu.r[1] = r1;
+    cpu.xpsr = xpsr;
+    dcp_before = dcp_handler;
 }
 
-TEST(test_dcp_engage_save) {
-    /* PCMP pc clears N (never engaged); save/restore round-trips X/Y/EF. */
+TEST(test_dcp_in_a_handler) {
     reset_cpu();
-    uint32_t pc = RAM_BASE + 0x1000;
-    mem_write16(pc + 0, 0xFE10);
-    mem_write16(pc + 2, 0xF430); /* PCMP pc */
-    cpu.xpsr |= 0xF0000000u;
-    cpu.r[15] = pc;
-    cpu_step();
-    ASSERT_TRUE((cpu.xpsr & 0x80000000u) == 0, "PCMP clears N (idle engine)");
-    /* PXMD/PYMD/REFD read back what WXMD/WYMD/WEFD wrote. */
-    const uint16_t sr[] = {0xEC47,0x6400, 0xEC49,0x8401, 0xEC4B,0xA402,
-                           0xFC51,0x0408, 0xFC53,0x2409, 0xFC55,0x440A};
-    dcp_write_words(pc, sr, 12);
-    cpu.r[6] = 0x11111111u; cpu.r[7] = 0x22222222u;
-    cpu.r[8] = 0x33333333u; cpu.r[9] = 0x44444444u;
-    cpu.r[10] = 0x55555555u; cpu.r[11] = 0x66666666u;
-    cpu.r[15] = pc;
-    for (int i = 0; i < 3; i++) cpu_step();
-    cpu.r[0] = 0; cpu.r[1] = 0; cpu.r[2] = 0;
-    cpu.r[3] = 0; cpu.r[4] = 0; cpu.r[5] = 0;
-    for (int i = 0; i < 3; i++) cpu_step();
-    ASSERT_EQ(0x11111111u, cpu.r[0], "PXMD lo roundtrip");
-    ASSERT_EQ(0x22222222u, cpu.r[1], "PXMD hi roundtrip");
-    ASSERT_EQ(0x33333333u, cpu.r[2], "PYMD lo roundtrip");
-    ASSERT_EQ(0x44444444u, cpu.r[3], "PYMD hi roundtrip");
-    ASSERT_EQ(0x55555555u, cpu.r[4], "PEFD lo roundtrip");
-    ASSERT_EQ(0x66666666u, cpu.r[5], "PEFD hi roundtrip");
+    dcp_handled = dcp_wrong_in_handler = 0;
+    dcp_before = dcp_handler;
+    int wrong = dcp_arithmetic(300);
+    dcp_before = NULL;
+    ASSERT_EQ(0, wrong, "the interrupted arithmetic");
+    ASSERT_EQ(0, dcp_wrong_in_handler, "the arithmetic of the handler");
+    ASSERT_TRUE(dcp_handled > 10000, "it came in the middle of the sequences");
+    dcp(0xFE10, 0x0430);
+    ASSERT_EQ(0, cpu.r[0] >> 31, "not engaged between them");
+    dcp_put(1, 0, 0);
+    dcp(0xFE10, 0x0430);
+    ASSERT_EQ(1, cpu.r[0] >> 31, "engaged from the first operand");
+    dcp_do(0, 0, 0);
+    ASSERT_EQ(0, dcp_get(0, 10) >> 1, "INIT clears it all");
     PASS();
 }
 
@@ -13740,11 +13801,6 @@ int main(void) {
     RUN_TEST(test_vfp_vsel);
     RUN_TEST(test_vfp_firmware_percent);
     RUN_TEST(test_vfp_push_pop);
-    RUN_TEST(test_dcp_add_sub);
-    RUN_TEST(test_dcp_mul_div_sqrt);
-    RUN_TEST(test_dcp_cmp);
-    RUN_TEST(test_dcp_convert);
-    RUN_TEST(test_dcp_engage_save);
     RUN_TEST(test_vfp_push_pop);
     END_CATEGORY("Core Pool / Threading");
 
@@ -13964,11 +14020,10 @@ int main(void) {
     END_CATEGORY("RP2350 Peripherals");
 
     BEGIN_CATEGORY("DCP Double Coprocessor");
-    RUN_TEST(test_dcp_add_sub);
-    RUN_TEST(test_dcp_mul_div_sqrt);
-    RUN_TEST(test_dcp_cmp);
-    RUN_TEST(test_dcp_convert);
-    RUN_TEST(test_dcp_engage_save);
+    RUN_TEST(test_dcp_arithmetic);
+    RUN_TEST(test_dcp_comparisons);
+    RUN_TEST(test_dcp_conversions);
+    RUN_TEST(test_dcp_in_a_handler);
     END_CATEGORY("DCP Double Coprocessor");
 
     BEGIN_CATEGORY("Blocks by the Datasheets");

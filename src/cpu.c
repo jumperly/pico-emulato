@@ -813,14 +813,12 @@ static void fp_switch_to(int core_id) {
         cores[owner].mve_vpr = cpu.mve_vpr;
         cores[owner].dcp_x = cpu.dcp_x; cores[owner].dcp_y = cpu.dcp_y;
         cores[owner].dcp_ef = cpu.dcp_ef;
-        cores[owner].dcp_from_int = cpu.dcp_from_int; cores[owner].dcp_rmode = cpu.dcp_rmode;
     }
     memcpy(cpu.vfp_s, cores[core_id].vfp_s, sizeof(cpu.vfp_s));
     cpu.vfp_fpscr = cores[core_id].vfp_fpscr;
     cpu.mve_vpr = cores[core_id].mve_vpr;
     cpu.dcp_x = cores[core_id].dcp_x; cpu.dcp_y = cores[core_id].dcp_y;
     cpu.dcp_ef = cores[core_id].dcp_ef;
-    cpu.dcp_from_int = cores[core_id].dcp_from_int; cpu.dcp_rmode = cores[core_id].dcp_rmode;
     fp_live_core = core_id;
 }
 
@@ -854,8 +852,6 @@ void cpu_init(void) {
     cpu.dcp_x = 0;
     cpu.dcp_y = 0;
     cpu.dcp_ef = 0;
-    cpu.dcp_from_int = 0;
-    cpu.dcp_rmode = 0;
     fp_live_core = -1;
     cpu.vtor = 0x10000100;
 
@@ -2447,8 +2443,6 @@ void cpu_reset_core(int core_id) {
     c->vfp_fpscr = 0;
     c->mve_vpr = 0;
     c->dcp_x = c->dcp_y = c->dcp_ef = 0;
-    c->dcp_from_int = 0;
-    c->dcp_rmode = 0;
     if (fp_live_core == core_id) fp_live_core = -1;
 
     if (core_id == CORE0) {

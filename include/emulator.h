@@ -131,9 +131,7 @@ typedef struct {
      * plus VPR (predication/mask, P0) and FPSCR.QC. Saved across
      * dual-core context switches like the VFP file. */
     uint32_t mve_vpr;               /* VPR: MASK01-23 + P0 NZCV ( Helium ) */
-    uint64_t dcp_x, dcp_y, dcp_ef;  /* DCP double-coprocessor operand state */
-    uint8_t dcp_from_int;           /* last int write was WXUC/WXIC (RDDS=Id) */
-    uint8_t dcp_rmode;              /* 0=truncate (NTDC), 1=round (NRDC) */
+    uint64_t dcp_x, dcp_y, dcp_ef;  /* the double-precision coprocessor (src/dcp.c) */
 
 } cpu_state_t;
 
@@ -222,8 +220,6 @@ typedef struct {
     uint32_t vfp_fpscr;
     uint32_t mve_vpr;
     uint64_t dcp_x, dcp_y, dcp_ef;
-    uint8_t dcp_from_int;
-    uint8_t dcp_rmode;
 
 } cpu_state_dual_t;
 
@@ -409,8 +405,6 @@ typedef struct {
     uint32_t vfp_fpscr;
     uint32_t mve_vpr;
     uint64_t dcp_x, dcp_y, dcp_ef;
-    uint8_t dcp_from_int;
-    uint8_t dcp_rmode;
 } cpu_bind_context_t;
 
 /* Initialization */
