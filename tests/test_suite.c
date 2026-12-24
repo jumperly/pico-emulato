@@ -11530,6 +11530,776 @@ TEST(test_trng_ehr_stream) {
 }
 
 /* ========================================================================
+ * The blocks as the datasheets describe them
+ *
+ * Each test runs on one chip fresh from its reset, with the DMA paced by its
+ * requests, and the former chip comes back whatever the outcome.
+ * ======================================================================== */
+
+enum { ON_RP2040, ON_RP2350 };
+static rp2350_periph_state_t chip_periph;
+
+static void chip_begin(int rp2350) {
+    membus_rp2350_mode = membus_rp2350_arm = rp2350;
+    membus_rp2350_periph = rp2350 ? &chip_periph : NULL;
+    rp2350_periph_init(&chip_periph, 1);
+    reset_cpu();
+    if (rp2350) rom_patch_rp2350_arm();
+    clocks_init();
+    rtc_init();
+    dma_set_paced(1);
+}
+
+static void chip_end(void) {
+    dma_set_paced(0);
+    membus_rp2350_mode = membus_rp2350_arm = 0;
+    membus_rp2350_periph = NULL;
+    reset_cpu();
+    clocks_init();
+}
+
+#define CHIP_TEST(name, chip) \
+    static void name##_body(void); \
+    TEST(name) { chip_begin(chip); name##_body(); chip_end(); } \
+    static void name##_body(void)
+
+static uint32_t by_chip(uint32_t rp2040, uint32_t rp2350) {
+    return membus_rp2350_mode ? rp2350 : rp2040;
+}
+
+static int pends(int core, uint32_t irq) { return nvic_bit_test(nvic_states[core].pending, irq); }
+
+/* What the NVIC of the active core sees of a handler: its entry, its return */
+static void handler_entered(uint32_t irq) {
+    nvic_state_t *nvic = &nvic_states[get_active_core()];
+    nvic_bit_clear(nvic->pending, irq);
+    nvic_bit_set(nvic->iabr, irq);
+}
+static void handler_returned(uint32_t irq) {
+    nvic_bit_clear(nvic_states[get_active_core()].iabr, irq);
+    nvic_line_exception_return(get_active_core(), 16 + irq);
+}
+
+static void reset_values(void) {
+    uint32_t pads = by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE);
+    uint32_t io = by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE);
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE);
+    uint32_t one = by_chip(1u << 8, 1u << 16);
+    ASSERT_EQ(by_chip(0x56, 0x116), mem_read32(pads + 4), "pad of GPIO0");
+    ASSERT_EQ(by_chip(0x16, 0x116), mem_read32(pads + 4 + 4 * 26), "pad of GPIO26, an ADC input");
+    ASSERT_EQ(GPIO_FUNC_NULL, mem_read32(io + 4), "GPIO0 has no function");
+    ASSERT_EQ(one, mem_read32(clocks + 0x04), "CLK_GPOUT0_DIV is 1");
+    ASSERT_EQ(one, mem_read32(clocks + 0x40), "CLK_SYS_DIV is 1");
+    if (membus_rp2350_mode) ASSERT_EQ(one, mem_read32(clocks + 0x4C), "CLK_PERI_DIV is 1");
+    ASSERT_EQ(by_chip(0x03, 0x83), mem_read32(by_chip(XIP_CTRL_BASE, RP2350_XIP_CTRL_BASE)), "XIP CTRL");
+    PASS();
+}
+CHIP_TEST(test_reset_values_rp2040, ON_RP2040) { reset_values(); }
+CHIP_TEST(test_reset_values_rp2350, ON_RP2350) { reset_values(); }
+
+/* RP2350 datasheet 8.3.7: RANDOM at 0x0C moves what follows by a word. */
+static void rosc_registers(void) {
+    uint32_t rosc = by_chip(ROSC_BASE, RP2350_ROSC_BASE);
+    int ones = 0;
+    for (int i = 0; i < 256; i++) ones += mem_read32(rosc + by_chip(0x1C, 0x20)) & 1u;
+    ASSERT_TRUE(ones > 64 && ones < 192, "RANDOMBIT takes both values");
+    ASSERT_TRUE(mem_read32(rosc + by_chip(0x18, 0x1C)) & (1u << 31), "STATUS.STABLE");
+    if (membus_rp2350_mode) {
+        ASSERT_EQ(0x3F04B16Du, mem_read32(rosc + 0x0C), "RANDOM after reset");
+        mem_write32(rosc + 0x0C, 0x12345678);
+        ASSERT_EQ(0x12345678, mem_read32(rosc + 0x0C), "RANDOM is a register");
+    }
+    PASS();
+}
+CHIP_TEST(test_rosc_registers_rp2040, ON_RP2040) { rosc_registers(); }
+CHIP_TEST(test_rosc_registers_rp2350, ON_RP2350) { rosc_registers(); }
+
+/* ------------------------------------------------------------------------
+ * Interrupts
+ * ------------------------------------------------------------------------ */
+
+#define SPIN_AT    (RAM_BASE + 0x500)
+#define HANDLER_AT (RAM_BASE + 0x400)
+
+/* A thread that waits, and a handler of `irq` that writes r5 to [r4] and
+ * counts in r7. */
+static void irq_code(uint32_t irq) {
+    static const uint16_t handler[] = {
+        0x6025, /* str r5, [r4] */
+        0x3701, /* adds r7, #1 */
+        0x4770, /* bx lr */
+    };
+    for (uint32_t i = 0; i < 3; i++) mem_write16(HANDLER_AT + 2 * i, handler[i]);
+    mem_write16(SPIN_AT, 0xE7FE); /* b . */
+    mem_write32(RAM_BASE + 4 * (16 + irq), HANDLER_AT | 1u);
+    cpu.vtor = RAM_BASE;
+    cpu.r[15] = SPIN_AT;
+    nvic_enable_irq(irq);
+}
+
+/* Four levels in the RP2040, sixteen in the RP2350 (2.8.3, 3.7.4) */
+static void priority_levels(void) {
+    irq_code(26);
+    irq_code(27);
+    mem_write16(HANDLER_AT, 0xE7FE); /* the handlers wait too */
+    nvic_write_register(NVIC_IPR, 0xFFFFFFFFu);
+    ASSERT_EQ(by_chip(0xC0C0C0C0u, 0xF0F0F0F0u), nvic_read_register(NVIC_IPR), "bits of IPR");
+    nvic_write_register(SCB_SHPR3, 0xFFFFFFFFu);
+    ASSERT_EQ(by_chip(0xC0C00000u, 0xF0F00000u), nvic_read_register(SCB_SHPR3), "bits of SHPR3");
+    nvic_set_priority(26, 0x20);
+    nvic_set_priority(27, 0x10);
+    nvic_signal_irq(26);
+    cpu_step();
+    ASSERT_EQ(16 + 26, cpu.current_irq, "the first handler runs");
+    nvic_signal_irq(27);
+    cpu_step();
+    ASSERT_EQ(16 + by_chip(26, 27), cpu.current_irq, "0x10 comes before 0x20 where both exist");
+    PASS();
+}
+CHIP_TEST(test_priority_levels_rp2040, ON_RP2040) { priority_levels(); }
+CHIP_TEST(test_priority_levels_rp2350, ON_RP2350) { priority_levels(); }
+
+CHIP_TEST(test_basepri_of_each_core, ON_RP2350) {
+    m33_basepri[CORE0] = 0x40;
+    ASSERT_EQ(0x40, nvic_execution_priority(CORE0), "masks its own core");
+    ASSERT_EQ(0xFF, nvic_execution_priority(CORE1), "and not the other one");
+    PASS();
+}
+
+/* The slice goes on counting while the handler runs, its flag still up. */
+static void handler_runs_once(void) {
+    uint32_t pwm = by_chip(PWM_BASE, RP2350_PWM_BASE);
+    irq_code(by_chip(IRQ_PWM_IRQ_WRAP, RP2350_IRQ_PWM_IRQ_WRAP_0));
+    cpu.r[4] = pwm + by_chip(PWM_INTR, PWM_RP2350_INTR);
+    cpu.r[5] = 1;
+    mem_write32(pwm + PWM_CH_TOP, 9999);
+    mem_write32(pwm + by_chip(PWM_INTE, PWM_RP2350_IRQ0_INTE), 1);
+    mem_write32(pwm + PWM_CH_CSR, PWM_CSR_EN);
+    for (uint32_t wrap = 1; wrap <= 3; wrap++) {
+        pwm_tick(10000);
+        for (int i = 0; i < 12; i++) { cpu_step(); pwm_tick(1); }
+        ASSERT_EQ(wrap, cpu.r[7], "one call for one wrap");
+    }
+    cpu.r[5] = 0;
+    pwm_tick(10000);
+    for (int i = 0; i < 24; i++) { cpu_step(); pwm_tick(1); }
+    ASSERT_TRUE(cpu.r[7] > 5, "a flag left up calls the handler again");
+    PASS();
+}
+CHIP_TEST(test_handler_runs_once_rp2040, ON_RP2040) { handler_runs_once(); }
+CHIP_TEST(test_handler_runs_once_rp2350, ON_RP2350) { handler_runs_once(); }
+
+static void icpr_and_line(void) {
+    uint32_t irq = by_chip(IRQ_UART0_IRQ, RP2350_IRQ_UART0_IRQ);
+    uint32_t uart = by_chip(UART0_BASE, RP2350_UART0_BASE);
+    uint32_t icpr = NVIC_ICPR + 4 * (irq / 32), bit = 1u << (irq % 32);
+    mem_write32(uart + UART_IMSC, UART_INT_RX);
+    uart_rx_push(0, 'x'); /* the FIFO is off: one character is its level */
+    ASSERT_TRUE(pends(CORE0, irq), "the character interrupts");
+    nvic_write_register(icpr, bit);
+    ASSERT_TRUE(pends(CORE0, irq), "the line is up: ICPR changes nothing");
+    ASSERT_EQ('x', mem_read32(uart + UART_DR), "the character");
+    nvic_write_register(icpr, bit);
+    ASSERT_TRUE(!pends(CORE0, irq), "the line is down: cleared");
+    PASS();
+}
+CHIP_TEST(test_icpr_and_line_rp2040, ON_RP2040) { icpr_and_line(); }
+CHIP_TEST(test_icpr_and_line_rp2350, ON_RP2350) { icpr_and_line(); }
+
+CHIP_TEST(test_stir_pends_own_core, ON_RP2350) {
+    set_active_core(CORE1);
+    nvic_write_register(NVIC_STIR, 46);
+    ASSERT_TRUE(pends(CORE1, 46), "the core that writes");
+    ASSERT_TRUE(!pends(CORE0, 46), "not the other one");
+    PASS();
+}
+
+CHIP_TEST(test_dwt_cycle_counter, ON_RP2350) {
+    mem_write32(DWT_BASE + DWT_CYCCNT, 5);
+    global_cycle_count += 100;
+    ASSERT_EQ(5, mem_read32(DWT_BASE + DWT_CYCCNT), "stands without its enables");
+    mem_write32(SCB_DEMCR, DEMCR_TRCENA);
+    mem_write32(DWT_BASE + DWT_CTRL, DWT_CTRL_CYCCNTENA);
+    global_cycle_count += 100;
+    ASSERT_EQ(105, mem_read32(DWT_BASE + DWT_CYCCNT), "counts the system clock");
+    set_active_core(CORE1);
+    ASSERT_EQ(0, mem_read32(DWT_BASE + DWT_CYCCNT), "each core has its own");
+    set_active_core(CORE0);
+    mem_write32(DWT_BASE + DWT_CTRL, 0);
+    global_cycle_count += 100;
+    ASSERT_EQ(105, mem_read32(DWT_BASE + DWT_CYCCNT), "keeps the count");
+    PASS();
+}
+
+/* ------------------------------------------------------------------------
+ * Between the cores
+ * ------------------------------------------------------------------------ */
+
+#define FIFO_ST (SIO_BASE + 0x50)
+#define FIFO_WR (SIO_BASE + 0x54)
+#define FIFO_RD (SIO_BASE + 0x58)
+
+static void cores_fifo(void) {
+    uint32_t depth = by_chip(8, 4), irq = by_chip(IRQ_SIO_IRQ_PROC1, RP2350_IRQ_SIO_IRQ_FIFO);
+    sio_set_core1_reset(1);
+    for (uint32_t i = 0; i < depth; i++) {
+        ASSERT_TRUE(mem_read32(FIFO_ST) & 2u, "RDY while there is room");
+        mem_write32(FIFO_WR, 100 + i);
+    }
+    ASSERT_TRUE(pends(CORE1, irq), "the receiver is interrupted");
+    ASSERT_EQ(by_chip(1, 0), pends(CORE0, irq), "the RP2040 wires the line to both NVICs");
+    ASSERT_EQ(0, mem_read32(FIFO_ST) & 6u, "full: no RDY, no WOF yet");
+    mem_write32(FIFO_WR, 999);
+    ASSERT_EQ(4, mem_read32(FIFO_ST) & 6u, "one word too many: WOF");
+    ASSERT_TRUE(pends(CORE0, by_chip(IRQ_SIO_IRQ_PROC0, irq)), "WOF interrupts the sender");
+
+    set_active_core(CORE1);
+    handler_entered(irq);
+    ASSERT_EQ(100, mem_read32(FIFO_RD), "first in, first out");
+    ASSERT_TRUE(!pends(CORE1, irq), "quiet while the handler runs");
+    handler_returned(irq);
+    ASSERT_TRUE(pends(CORE1, irq), "words are left when it returns");
+    handler_entered(irq);
+    for (uint32_t i = 1; i < depth; i++) ASSERT_EQ(100 + i, mem_read32(FIFO_RD), "the words in turn");
+    handler_returned(irq);
+    ASSERT_TRUE(!pends(CORE1, irq), "none is left");
+
+    ASSERT_EQ(0, mem_read32(FIFO_RD), "nothing to read");
+    ASSERT_EQ(8, mem_read32(FIFO_ST) & 9u, "read when empty: ROE");
+    ASSERT_TRUE(pends(CORE1, irq), "ROE interrupts as well");
+    mem_write32(FIFO_ST, 0);
+    ASSERT_EQ(0, mem_read32(FIFO_ST) & 8u, "any write clears it");
+    PASS();
+}
+CHIP_TEST(test_cores_fifo_rp2040, ON_RP2040) { cores_fifo(); }
+CHIP_TEST(test_cores_fifo_rp2350, ON_RP2350) { cores_fifo(); }
+
+CHIP_TEST(test_doorbells, ON_RP2350) {
+    const uint32_t out_set = SIO_BASE + 0x180, in_set = SIO_BASE + 0x188, in_clr = SIO_BASE + 0x18C;
+    mem_write32(out_set, 1u << 3);
+    ASSERT_EQ(8, mem_read32(out_set), "the bell of the other core");
+    ASSERT_EQ(0, mem_read32(in_set), "not the own one");
+    ASSERT_TRUE(pends(CORE1, RP2350_IRQ_SIO_IRQ_BELL), "rings at core 1");
+    ASSERT_TRUE(!pends(CORE0, RP2350_IRQ_SIO_IRQ_BELL), "and only there");
+    set_active_core(CORE1);
+    ASSERT_EQ(8, mem_read32(in_set), "core 1 sees it");
+    handler_entered(RP2350_IRQ_SIO_IRQ_BELL);
+    mem_write32(in_clr, 0xFF);
+    handler_returned(RP2350_IRQ_SIO_IRQ_BELL);
+    ASSERT_EQ(0, mem_read32(in_set), "answered");
+    ASSERT_TRUE(!pends(CORE1, RP2350_IRQ_SIO_IRQ_BELL), "and quiet");
+    PASS();
+}
+
+#define CORE1_FUNCTION (RAM_BASE + 0x600)
+#define CORE1_STACK    (RAM_BASE + 0x2000)
+
+static void run_cores(int steps) {
+    while (steps--) dual_core_step();
+}
+
+/* Core 0 takes core 1 through its reset and the handshake of the boot ROM. */
+static void core1_start(void) {
+    const uint32_t words[6] = { 0, 0, 1, RAM_BASE, CORE1_STACK, CORE1_FUNCTION | 1u };
+    uint32_t psm = by_chip(PSM_BASE, RP2350_PSM_BASE) + PSM_FRCE_OFF_OFFSET, ready;
+    set_active_core(CORE0);
+    mem_write32(psm, by_chip(1u << 16, 1u << 24));
+    mem_write32(psm, 0);
+    while (fifo_try_pop(CORE0, &ready)) { }
+    for (int i = 0; i < 6; i++) mem_write32(FIFO_WR, words[i]);
+}
+
+/* A function that returns ends in the sleep of the boot ROM: nothing goes back
+ * to the stack. The RP2040 still takes interrupts there, the RP2350 not
+ * (_dead and varm_dead_quiet in the ROM sources). */
+static void core1_returns(void) {
+    irq_code(26);
+    cpu_reset_core(CORE0);
+    cores[CORE0].r[13] = RAM_BASE + 0x3000;
+    cores[CORE0].r[15] = SPIN_AT;
+    mem_write16(CORE1_FUNCTION, 0x3701);     /* adds r7, #1 */
+    mem_write16(CORE1_FUNCTION + 2, 0x4770); /* bx lr */
+    core1_start();
+    run_cores(40);
+    ASSERT_EQ(1, cores[CORE1].r[7], "the function has run once");
+    ASSERT_TRUE(cores[CORE1].is_wfi, "the core sleeps");
+    ASSERT_EQ(CORE1_STACK, cores[CORE1].r[13], "its stack is as it was");
+
+    cores[CORE1].r[4] = RAM_BASE + 0x3100;
+    cores[CORE1].r[5] = 0x5A;
+    mem_write32(RAM_BASE + 0x3100, 0);
+    nvic_bit_set(nvic_states[CORE1].enable, 26);
+    nvic_signal_irq_core(CORE1, 26);
+    run_cores(40);
+    ASSERT_EQ(by_chip(0x5A, 0), mem_read32(RAM_BASE + 0x3100), "interrupts in the ROM");
+
+    core1_start();
+    ASSERT_EQ(0, nvic_states[CORE1].enable[0], "the reset clears its NVIC");
+    run_cores(40);
+    ASSERT_EQ(1, cores[CORE1].r[7], "and the core starts afresh");
+    PASS();
+}
+CHIP_TEST(test_core1_returns_rp2040, ON_RP2040) { core1_returns(); }
+CHIP_TEST(test_core1_returns_rp2350, ON_RP2350) { core1_returns(); }
+
+/* ------------------------------------------------------------------------
+ * DMA requests
+ * ------------------------------------------------------------------------ */
+
+#define DMA_FROM (RAM_BASE + 0x1000)
+#define DMA_TO   (RAM_BASE + 0x1800)
+enum { INCR_FROM = 1, INCR_TO = 2 };
+
+static void dma_words(unsigned ch, uint32_t from, uint32_t to, uint32_t count, int incr, unsigned treq) {
+    uint32_t base = DMA_BASE + ch * DMA_CH_STRIDE;
+    mem_write32(base + DMA_CH_READ_ADDR, from);
+    mem_write32(base + DMA_CH_WRITE_ADDR, to);
+    mem_write32(base + DMA_CH_TRANS_COUNT, count);
+    mem_write32(base + DMA_CH_CTRL_TRIG, DMA_CTRL_EN | DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT |
+        (incr & INCR_FROM ? DMA_CTRL_INCR_READ : 0u) |
+        (incr & INCR_TO ? by_chip(DMA_CTRL_INCR_WRITE, DMA_CTRL_RP2350_INCR_WRITE) : 0u) |
+        treq << by_chip(DMA_CTRL_TREQ_SEL_SHIFT, DMA_CTRL_RP2350_TREQ_SEL_SHIFT) |
+        ch << by_chip(DMA_CTRL_CHAIN_TO_SHIFT, DMA_CTRL_RP2350_CHAIN_TO_SHIFT));
+}
+
+/* The sources of pulses run along; the system cycles it took. */
+static uint64_t dma_finish(int most) {
+    uint64_t start = global_cycle_count;
+    while (!rest_dma_done() && most--) {
+        uint32_t due = dma_has_work() ? 1 : dma_wait_cycles();
+        if (due == UINT32_MAX || !due) due = 1;
+        global_cycle_count += due;
+        pwm_tick(due);
+        dma_pace(due);
+        dma_tick();
+    }
+    dma_refresh_irq();
+    return global_cycle_count - start;
+}
+
+static void dma_by_pulses(void) {
+    uint32_t pwm = by_chip(PWM_BASE, RP2350_PWM_BASE), slice3 = pwm + 3 * 0x14;
+    for (uint32_t i = 0; i < 4; i++) mem_write32(DMA_FROM + 4 * i, 0x100 + i);
+    mem_write32(DMA_BASE + by_chip(DMA_TIMER0, 0x440), 1u << 16 | 100u);
+    dma_words(0, DMA_FROM, DMA_TO, 4, INCR_FROM | INCR_TO, 59);
+    uint64_t took = dma_finish(1000);
+    ASSERT_TRUE(rest_dma_done() && took >= 400 && took < 410, "a word for each 100 cycles of the timer");
+    ASSERT_EQ(0x103, mem_read32(DMA_TO + 12), "all four words");
+
+    mem_write32(slice3 + PWM_CH_TOP, 49);
+    mem_write32(slice3 + PWM_CH_CSR, PWM_CSR_EN);
+    dma_words(0, DMA_FROM, DMA_TO + 0x100, 4, INCR_FROM | INCR_TO, by_chip(24, 32) + 3);
+    took = dma_finish(1000);
+    ASSERT_TRUE(rest_dma_done() && took >= 200 && took < 210, "a word for each wrap of slice 3");
+
+    /* RP2350 12.6.4.2: the counter of the requests stops at 63. */
+    mem_write32(slice3 + PWM_CH_CSR, 0);
+    dma_words(0, DMA_FROM, DMA_TO, 100, 0, by_chip(24, 32) + 3);
+    dma_pwm_wraps(3, 80);
+    for (int i = 0; i < 100; i++) dma_tick();
+    ASSERT_EQ(100 - 63, mem_read32(DMA_BASE + DMA_CH_TRANS_COUNT), "63 requests at most are kept");
+    PASS();
+}
+CHIP_TEST(test_dma_by_pulses_rp2040, ON_RP2040) { dma_by_pulses(); }
+CHIP_TEST(test_dma_by_pulses_rp2350, ON_RP2350) { dma_by_pulses(); }
+
+static uint8_t eeprom_byte[16];
+static int eeprom_count;
+static int eeprom_write(void *ctx, uint8_t data) {
+    (void)ctx;
+    eeprom_byte[eeprom_count++ & 15] = data;
+    return 0;
+}
+static uint8_t eeprom_read(void *ctx) { (void)ctx; return (uint8_t)(0xA0 + eeprom_count++); }
+
+static void dma_i2c(void) {
+    uint32_t i2c = by_chip(I2C0_BASE, RP2350_I2C0_BASE), treq = by_chip(32, 44);
+    eeprom_count = 0;
+    i2c_attach_device(0, 0x51, eeprom_write, eeprom_read, NULL, NULL, NULL);
+    mem_write32(i2c + I2C_TAR, 0x51);
+    mem_write32(i2c + I2C_ENABLE, 1);
+    mem_write32(i2c + I2C_DMA_CR, 3);
+    for (uint32_t i = 0; i < 4; i++) mem_write32(DMA_FROM + 4 * i, 0x10 + i);
+    dma_words(0, DMA_FROM, i2c + I2C_DATA_CMD, 4, INCR_FROM, treq);
+    dma_finish(100000);
+    ASSERT_TRUE(rest_dma_done(), "written");
+    ASSERT_EQ(4, eeprom_count, "four bytes on the bus");
+    ASSERT_EQ(0x13, eeprom_byte[3], "the last one");
+
+    eeprom_count = 0;
+    mem_write32(DMA_FROM, I2C_DATA_CMD_READ);
+    dma_words(1, i2c + I2C_DATA_CMD, DMA_TO, 4, INCR_TO, treq + 1);
+    dma_words(0, DMA_FROM, i2c + I2C_DATA_CMD, 4, 0, treq);
+    dma_finish(100000);
+    ASSERT_TRUE(rest_dma_done(), "read");
+    ASSERT_EQ(0xA3, mem_read32(DMA_TO + 12) & 0xFF, "the last byte read");
+    i2c_detach_all_devices();
+    PASS();
+}
+CHIP_TEST(test_dma_i2c_rp2040, ON_RP2040) { dma_i2c(); }
+CHIP_TEST(test_dma_i2c_rp2350, ON_RP2350) { dma_i2c(); }
+
+/* RP2040 datasheet 2.6.3.4, RP2350 4.4.3 */
+static void flash_stream(void) {
+    uint32_t xip = by_chip(XIP_CTRL_BASE, RP2350_XIP_CTRL_BASE);
+    uint32_t saved[8];
+    memcpy(saved, &cpu.flash[0x3000], sizeof(saved));
+    for (uint32_t i = 0; i < 8; i++) write_le32(cpu.flash, 0x3000 + 4 * i, 0xF1A50000u + i);
+    ASSERT_EQ(by_chip(3, 2), mem_read32(xip + 0x08), "the FIFO is empty");
+    mem_write32(xip + 0x14, FLASH_BASE + 0x3000);
+    mem_write32(xip + 0x18, 8);
+    ASSERT_EQ(by_chip(5, 4), mem_read32(xip + 0x08), "the FIFO is full");
+    ASSERT_EQ(0xF1A50000u, mem_read32(xip + 0x1C), "the first word by hand");
+    dma_words(0, by_chip(0x50400000u, 0x50500000u), DMA_TO, 7, INCR_TO, by_chip(37, 49));
+    dma_finish(100);
+    int done = rest_dma_done();
+    uint32_t first = mem_read32(DMA_TO), last = mem_read32(DMA_TO + 24);
+    memcpy(&cpu.flash[0x3000], saved, sizeof(saved));
+    ASSERT_TRUE(done, "the stream feeds the DMA");
+    ASSERT_EQ(0xF1A50001u, first, "the second word");
+    ASSERT_EQ(0xF1A50007u, last, "the last one");
+    ASSERT_EQ(0, mem_read32(xip + 0x18), "STREAM_CTR");
+    ASSERT_EQ(by_chip(3, 2), mem_read32(xip + 0x08), "empty again");
+    PASS();
+}
+CHIP_TEST(test_flash_stream_rp2040, ON_RP2040) { flash_stream(); }
+CHIP_TEST(test_flash_stream_rp2350, ON_RP2350) { flash_stream(); }
+
+CHIP_TEST(test_dma_irq_2_and_3, ON_RP2350) {
+    mem_write32(DMA_BASE + 0x424, 1u << 0);  /* INTE2: channel 0 */
+    mem_write32(DMA_BASE + 0x434, 1u << 1);  /* INTE3: channel 1 */
+    dma_words(1, DMA_FROM, DMA_TO, 1, 0, 63);
+    dma_finish(10);
+    ASSERT_TRUE(!pends(CORE0, RP2350_IRQ_DMA_IRQ_2), "not channel 0");
+    ASSERT_TRUE(pends(CORE0, RP2350_IRQ_DMA_IRQ_3), "channel 1 is done");
+    ASSERT_EQ(2, mem_read32(DMA_BASE + 0x43C), "INTS3");
+    ASSERT_EQ(2, mem_read32(DMA_BASE + 0x410), "INTR reads the same in each set");
+    mem_write32(DMA_BASE + 0x43C, 2);
+    ASSERT_EQ(0, mem_read32(DMA_BASE + 0x400), "a write to INTS3 clears it");
+    mem_write32(DMA_BASE + 0x428, 1);        /* INTF2 */
+    ASSERT_TRUE(pends(CORE0, RP2350_IRQ_DMA_IRQ_2), "forced");
+    PASS();
+}
+
+/* ------------------------------------------------------------------------
+ * Pads and PWM
+ * ------------------------------------------------------------------------ */
+
+static void input_buffer(void) {
+    uint32_t pad = by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * 14, bit = 1u << 14;
+    gpio_set_input_pin(14, 1);
+    ASSERT_EQ(by_chip(bit, 0), mem_read32(SIO_BASE + 4) & bit, "after reset the RP2350 reads nothing");
+    mem_write32(pad, 0x56);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "the input is on");
+    mem_write32(pad, 0x16);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "the input is off");
+    if (membus_rp2350_mode) {
+        /* 9.7: the isolation latches the controls of the pad, IE among them */
+        mem_write32(pad, 0x56);
+        mem_write32(pad, 0x156);
+        mem_write32(pad, 0x116);
+        ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "isolated: the input stays on");
+        mem_write32(pad, 0x016);
+        ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "until the isolation ends");
+    }
+    PASS();
+}
+CHIP_TEST(test_input_buffer_rp2040, ON_RP2040) { input_buffer(); }
+CHIP_TEST(test_input_buffer_rp2350, ON_RP2350) { input_buffer(); }
+
+/* What a coprocessor or the PIO drives, the SIO reads back. */
+static void driven_pin_reads_back(void) {
+    uint32_t bit = 1u << 14, status = by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE) + 8 * 14;
+    mem_write32(by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * 14, 0x56);
+    gpio_set_direction(14, 1);
+    gpio_set_pin(14, 1);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "high");
+    ASSERT_EQ(by_chip(0x000A3300u, 0x00022200u), mem_read32(status), "STATUS: out, enabled, in");
+    gpio_set_pin(14, 0);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "low");
+    ASSERT_EQ(by_chip(0x00003000u, 0x00002000u), mem_read32(status), "STATUS: enabled");
+    PASS();
+}
+CHIP_TEST(test_driven_pin_reads_back_rp2040, ON_RP2040) { driven_pin_reads_back(); }
+CHIP_TEST(test_driven_pin_reads_back_rp2350, ON_RP2350) { driven_pin_reads_back(); }
+
+/* DIVMODE: 1 counts while B is high, 2 its rising edges, 3 its falling ones */
+static void pwm_input(void) {
+    uint32_t pwm = by_chip(PWM_BASE, RP2350_PWM_BASE);
+    mem_write32(by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * 1, 0x56);
+    mem_write32(by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE) + 8 * 1 + 4, GPIO_FUNC_PWM);
+    gpio_set_input_pin(1, 0);
+    mem_write32(pwm + PWM_CH_CSR, PWM_CSR_EN | 2u << PWM_CSR_DIVMODE_SHIFT);
+    for (int i = 0; i < 5; i++) { gpio_set_input_pin(1, 1); gpio_set_input_pin(1, 0); }
+    gpio_set_input_pin(1, 1);
+    pwm_tick(1000);
+    ASSERT_EQ(6, mem_read32(pwm + PWM_CH_CTR), "six rising edges");
+    mem_write32(pwm + PWM_CH_CSR, PWM_CSR_EN | 3u << PWM_CSR_DIVMODE_SHIFT);
+    gpio_set_input_pin(1, 0);
+    gpio_set_input_pin(1, 1);
+    pwm_tick(1000);
+    ASSERT_EQ(7, mem_read32(pwm + PWM_CH_CTR), "one falling edge");
+    mem_write32(pwm + PWM_CH_CSR, PWM_CSR_EN | 1u << PWM_CSR_DIVMODE_SHIFT);
+    pwm_tick(100);
+    gpio_set_input_pin(1, 0);
+    pwm_tick(100);
+    ASSERT_EQ(107, mem_read32(pwm + PWM_CH_CTR), "100 cycles of a high level");
+    ASSERT_EQ(UINT32_MAX, pwm_wrap_cycles(0), "an input has no time of its own");
+    PASS();
+}
+CHIP_TEST(test_pwm_input_rp2040, ON_RP2040) { pwm_input(); }
+CHIP_TEST(test_pwm_input_rp2350, ON_RP2350) { pwm_input(); }
+
+CHIP_TEST(test_pwm_divider_and_top, ON_RP2350) {
+    uint32_t pwm = RP2350_PWM_BASE;
+    mem_write32(pwm + PWM_CH_DIV, 0);
+    mem_write32(pwm + PWM_CH_CSR, PWM_CSR_EN);
+    pwm_tick(255);
+    ASSERT_EQ(0, mem_read32(pwm + PWM_CH_CTR), "a divider of 0 is 256");
+    pwm_tick(1);
+    ASSERT_EQ(1, mem_read32(pwm + PWM_CH_CTR), "and counts");
+    mem_write32(pwm + PWM_CH_DIV, 1u << 4);
+    mem_write32(pwm + PWM_CH_TOP, 100);
+    mem_write32(pwm + PWM_CH_CTR, 65530);
+    ASSERT_EQ(6, pwm_wrap_cycles(0), "above TOP the counter runs to 65535");
+    pwm_tick(5);
+    ASSERT_EQ(0, mem_read32(pwm + PWM_RP2350_INTR), "not yet");
+    pwm_tick(1);
+    ASSERT_EQ(1, mem_read32(pwm + PWM_RP2350_INTR), "then wraps");
+    ASSERT_EQ(101, pwm_wrap_cycles(0), "a period of TOP + 1 from there on");
+    mem_write32(pwm + PWM_RP2350_IRQ1_INTE, 1);
+    ASSERT_TRUE(pends(CORE0, RP2350_IRQ_PWM_IRQ_WRAP_1), "PWM_IRQ_WRAP_1");
+    ASSERT_TRUE(!pends(CORE0, RP2350_IRQ_PWM_IRQ_WRAP_0), "has its own enables");
+    PASS();
+}
+
+/* ------------------------------------------------------------------------
+ * The bus and the memories
+ * ------------------------------------------------------------------------ */
+
+/* RP2040 datasheet 2.1.4, RP2350 2.1.5 */
+static void narrow_writes(void) {
+    uint32_t scratch = by_chip(WATCHDOG_BASE, RP2350_WATCHDOG_BASE) + 0x0C;
+    uint32_t cc = by_chip(PWM_BASE, RP2350_PWM_BASE) + PWM_CH_CC;
+    mem_write8(scratch, 0x5A);
+    ASSERT_EQ(0x5A5A5A5Au, mem_read32(scratch), "a byte fills the register");
+    mem_write16(scratch + 2, 0x1234);
+    ASSERT_EQ(0x12341234u, mem_read32(scratch), "a halfword too, wherever it goes");
+    mem_write8(scratch + 0x2000, 0x01);
+    ASSERT_EQ(0x13351335u, mem_read32(scratch), "through the SET alias");
+    mem_write16(cc, 0x0102);
+    ASSERT_EQ(0x01020102u, mem_read32(cc), "both compare values of a PWM slice");
+    mem_write32(USBCTRL_DPRAM_BASE + 0x100, 0x11223344);
+    mem_write8(USBCTRL_DPRAM_BASE + 0x101, 0xAA);
+    mem_write16(USBCTRL_DPRAM_BASE + 0x102, 0xBBCC);
+    ASSERT_EQ(0xBBCCAA44u, mem_read32(USBCTRL_DPRAM_BASE + 0x100), "the USB memory has byte lanes");
+    PASS();
+}
+CHIP_TEST(test_narrow_writes_rp2040, ON_RP2040) { narrow_writes(); }
+CHIP_TEST(test_narrow_writes_rp2350, ON_RP2350) { narrow_writes(); }
+
+CHIP_TEST(test_flash_windows_rp2350, ON_RP2350) {
+    uint32_t saved;
+    memcpy(&saved, &cpu.flash[0x3000], 4);
+    write_le32(cpu.flash, 0x3000, 0xC0FFEE42u);
+    uint32_t uncached = mem_read32(0x14003000u), untranslated = mem_read32(0x1C003000u);
+    uint32_t maintenance = mem_read32(0x18003000u);
+    mem_write32(0x18003000u, 0);
+    uint32_t after = mem_read32(FLASH_BASE + 0x3000);
+    memcpy(&cpu.flash[0x3000], &saved, 4);
+    ASSERT_EQ(0xC0FFEE42u, uncached, "not cached");
+    ASSERT_EQ(0xC0FFEE42u, untranslated, "not translated");
+    ASSERT_EQ(0, maintenance, "cache maintenance holds no data");
+    ASSERT_EQ(0xC0FFEE42u, after, "and its writes leave the flash alone");
+    PASS();
+}
+
+/* RP2350 datasheet 13.1 and 13.10 */
+CHIP_TEST(test_otp_rows, ON_RP2350) {
+    ASSERT_EQ(0x23500001u, mem_read32(RP2350_OTP_DATA_BASE), "CHIPID0 and CHIPID1, two rows a word");
+    ASSERT_EQ(0x2350u, mem_read32(RP2350_OTP_DATA_BASE + 0x4004), "raw: a row a word");
+    ASSERT_EQ(0x23500001u, mem_read32(RP2350_OTP_DATA_BASE + 0x8000), "guarded");
+    ASSERT_EQ(32768u << 16 | 11000u, mem_read32(RP2350_OTP_DATA_BASE + 4 * 8), "the calibrations");
+    ASSERT_EQ(0, mem_read32(RP2350_OTP_DATA_BASE + 0x1000), "a blank row");
+    PASS();
+}
+
+/* RP2040 datasheet 4.3.17: what is written while TX_ABRT is up is lost. */
+CHIP_TEST(test_i2c_abort_holds_the_fifo, ON_RP2040) {
+    eeprom_count = 0;
+    i2c_attach_device(0, 0x51, eeprom_write, eeprom_read, NULL, NULL, NULL);
+    mem_write32(I2C0_BASE + I2C_ENABLE, 1);
+    mem_write32(I2C0_BASE + I2C_TAR, 0x52);
+    mem_write32(I2C0_BASE + I2C_DATA_CMD, 0x01);
+    ASSERT_TRUE(mem_read32(I2C0_BASE + I2C_RAW_INTR_STAT) & I2C_INT_TX_ABRT, "nobody at 0x52");
+    mem_write32(I2C0_BASE + I2C_TAR, 0x51);
+    mem_write32(I2C0_BASE + I2C_DATA_CMD, 0x02);
+    ASSERT_EQ(0, eeprom_count, "lost");
+    (void)mem_read32(I2C0_BASE + I2C_CLR_TX_ABRT);
+    mem_write32(I2C0_BASE + I2C_DATA_CMD, 0x03);
+    ASSERT_EQ(1, eeprom_count, "after IC_CLR_TX_ABRT it goes out");
+    ASSERT_EQ(0x03, eeprom_byte[0], "the third byte");
+    i2c_detach_all_devices();
+    PASS();
+}
+
+/* ------------------------------------------------------------------------
+ * Clocks of the day, and the way to a restart
+ * ------------------------------------------------------------------------ */
+
+/* RP2040 datasheet 4.8: 23:59:58, an alarm at midnight */
+CHIP_TEST(test_rtc_alarm, ON_RP2040) {
+    mem_write32(RTC_BASE + RTC_SETUP_0, 2026u << 12 | 12u << 8 | 24u);
+    mem_write32(RTC_BASE + RTC_SETUP_1, 4u << 24 | 23u << 16 | 59u << 8 | 58u);
+    mem_write32(RTC_BASE + RTC_CTRL, RTC_CTRL_LOAD);
+    mem_write32(RTC_BASE + RTC_CTRL, RTC_CTRL_ENABLE);
+    mem_write32(RTC_BASE + RTC_IRQ_SETUP_1, 7u << 28); /* hour, minute, second: 0 */
+    mem_write32(RTC_BASE + RTC_INTE, 1);
+    mem_write32(RTC_BASE + RTC_IRQ_SETUP_0, RTC_MATCH_ENA);
+    ASSERT_TRUE(mem_read32(RTC_BASE + RTC_IRQ_SETUP_0) & RTC_MATCH_ACTIVE, "MATCH_ACTIVE");
+    rtc_tick(1000000);
+    ASSERT_TRUE(!pends(CORE0, IRQ_RTC_IRQ), "23:59:59");
+    rtc_tick(1000000);
+    ASSERT_TRUE(pends(CORE0, IRQ_RTC_IRQ), "midnight");
+    ASSERT_EQ(1, mem_read32(RTC_BASE + RTC_INTS), "INTS");
+    ASSERT_EQ(2026u << 12 | 12u << 8 | 25u, mem_read32(RTC_BASE + RTC_RTC_1), "the next day");
+    mem_write32(RTC_BASE + RTC_IRQ_SETUP_0, 0);
+    ASSERT_EQ(0, mem_read32(RTC_BASE + RTC_INTS), "the handler switches the match off");
+    PASS();
+}
+
+/* RP2350 datasheet 6.4 and 12.10 */
+#define POWMAN(offset)      (RP2350_POWMAN_BASE + (offset))
+#define POWMAN_KEY(val)     (0x5AFE0000u | (val))
+CHIP_TEST(test_always_on_timer, ON_RP2350) {
+    const uint32_t timer = POWMAN(0x88), set = 0x2000, clr = 0x3000;
+    mem_write32(timer, 1u << 1);
+    ASSERT_EQ(1, mem_read32(POWMAN(0x00)), "BADPASSWD");
+    ASSERT_EQ(0, mem_read32(timer) & 2u, "without the password nothing is written");
+    mem_write32(POWMAN(0x00), POWMAN_KEY(1));
+    ASSERT_EQ(0, mem_read32(POWMAN(0x00)), "BADPASSWD is cleared by a 1");
+
+    mem_write32(POWMAN(0x68), POWMAN_KEY(1));    /* SET_TIME 31:16 */
+    mem_write32(POWMAN(0x6C), POWMAN_KEY(5000)); /* SET_TIME 15:0 */
+    mem_write32(timer + set, POWMAN_KEY(1u << 9 | 1u << 1)); /* USE_XOSC, RUN */
+    ASSERT_TRUE(mem_read32(timer) & 1u << 16, "USING_XOSC");
+    mem_write32(POWMAN(0x6C), POWMAN_KEY(1));
+    ASSERT_EQ(5000, mem_read32(POWMAN(0x6C)), "SET_TIME is locked while the timer runs");
+    ASSERT_EQ(0x10000u + 5000u, mem_read32(POWMAN(0x74)), "starts from SET_TIME");
+    rp2350_periph_tick(&chip_periph, 999);
+    ASSERT_EQ(0x10000u + 5000u, mem_read32(POWMAN(0x74)), "999 us");
+    rp2350_periph_tick(&chip_periph, 1);
+    ASSERT_EQ(0x10000u + 5001u, mem_read32(POWMAN(0x74)), "a millisecond");
+
+    mem_write32(POWMAN(0x80), POWMAN_KEY(1));    /* ALARM_TIME 31:16 */
+    mem_write32(POWMAN(0x84), POWMAN_KEY(5010)); /* ALARM_TIME 15:0 */
+    mem_write32(POWMAN(0xE4), 1u << 1);          /* INTE has no password */
+    mem_write32(timer + set, POWMAN_KEY(1u << 4)); /* ALARM_ENAB */
+    rp2350_periph_tick(&chip_periph, 8999);
+    ASSERT_TRUE(!pends(CORE0, RP2350_IRQ_POWMAN_IRQ_TIMER), "not yet");
+    rp2350_periph_tick(&chip_periph, 1);
+    ASSERT_TRUE(pends(CORE0, RP2350_IRQ_POWMAN_IRQ_TIMER), "the alarm");
+    ASSERT_EQ(1u << 1, mem_read32(POWMAN(0xEC)), "INTS");
+    mem_write32(timer + clr, POWMAN_KEY(1u << 4)); /* switched off ... */
+    mem_write32(timer + clr, POWMAN_KEY(1u << 6)); /* ... and cleared */
+    ASSERT_EQ(0, mem_read32(POWMAN(0xEC)), "answered");
+
+    mem_write32(timer + clr, POWMAN_KEY(1u << 1));
+    mem_write32(timer + set, POWMAN_KEY(1u << 8 | 1u << 1)); /* USE_LPOSC, RUN */
+    rp2350_periph_tick(&chip_periph, 1000000);
+    ASSERT_EQ(0x10000u + 6000u, mem_read32(POWMAN(0x74)), "a second of the 32 kHz oscillator");
+    PASS();
+}
+
+/* RP2350 datasheet 5.4.8.24 */
+CHIP_TEST(test_rom_reboot, ON_RP2350) {
+    cpu.r[0] = 0x100; /* REBOOT_TYPE_NORMAL, NO_RETURN_ON_SUCCESS */
+    cpu.r[1] = 10;
+    cpu.r[14] = FLASH_BASE + 0x201;
+    ASSERT_EQ(1, rom_intercept(0x07CA), "the reboot function");
+    ASSERT_EQ(0xE7FE, mem_read16(cpu.r[15]), "waits where it is");
+    watchdog_advance(150u * 9999u, 150);
+    ASSERT_EQ(0, watchdog_reboot_pending, "9.999 ms");
+    watchdog_advance(150, 150);
+    ASSERT_EQ(1, watchdog_reboot_pending, "10 ms");
+    watchdog_reboot_pending = 0;
+    cpu.r[0] = 0;
+    cpu.r[1] = 0;
+    ASSERT_EQ(1, rom_intercept(0x07CA), "once more");
+    ASSERT_EQ(FLASH_BASE + 0x200, cpu.r[15], "without the flag it returns");
+    ASSERT_EQ(1, watchdog_reboot_pending, "a delay of 0 is at once");
+    PASS();
+}
+
+/* ------------------------------------------------------------------------
+ * Random numbers and SHA-256
+ * ------------------------------------------------------------------------ */
+
+CHIP_TEST(test_trng_interrupt, ON_RP2350) {
+    mem_write32(TRNG_BASE + TRNG_RND_SRC_EN, 1);
+    ASSERT_EQ(1, mem_read32(TRNG_BASE + TRNG_RNG_ISR), "EHR_VALID is bit 0");
+    ASSERT_TRUE(!pends(CORE0, RP2350_IRQ_TRNG_IRQ), "masked");
+    mem_write32(TRNG_BASE + TRNG_RNG_IMR, 0xE);
+    ASSERT_TRUE(pends(CORE0, RP2350_IRQ_TRNG_IRQ), "unmasked while the bits wait: a level");
+    mem_write32(TRNG_BASE + TRNG_RND_SRC_EN, 0);
+    handler_entered(RP2350_IRQ_TRNG_IRQ);
+    for (uint32_t i = 0; i < 6; i++) (void)mem_read32(TRNG_BASE + TRNG_EHR_DATA0 + 4 * i);
+    handler_returned(RP2350_IRQ_TRNG_IRQ);
+    ASSERT_TRUE(!pends(CORE0, RP2350_IRQ_TRNG_IRQ), "read: the line is down");
+    PASS();
+}
+
+/* FIPS 180-4, "abc" in its one padded block; the bytes in memory order, so
+ * BSWAP, on after reset, puts them right (RP2350 datasheet 12.13) */
+static const uint8_t sha_abc[64] = { 'a', 'b', 'c', 0x80, [63] = 24 };
+static const uint32_t sha_abc_sum[8] = {
+    0xBA7816BFu, 0x8F01CFEAu, 0x414140DEu, 0x5DAE2223u, 0xB00361A3u, 0x96177A9Cu, 0xB410FF61u, 0xF20015ADu,
+};
+static uint32_t sha_word(int i) {
+    uint32_t word;
+    memcpy(&word, &sha_abc[4 * i], 4);
+    return word;
+}
+static int sha_is_abc(void) {
+    int same = 1;
+    for (uint32_t i = 0; i < 8; i++) same &= mem_read32(SHA256_BASE + SHA256_SUM0 + 4 * i) == sha_abc_sum[i];
+    return same;
+}
+
+CHIP_TEST(test_sha256_digest, ON_RP2350) {
+    const uint32_t csr = SHA256_BASE + SHA256_CSR, wdata = SHA256_BASE + SHA256_WDATA;
+    const uint32_t ready = SHA256_CSR_WDATA_RDY | SHA256_CSR_SUM_VLD;
+    ASSERT_EQ(0x1206, mem_read32(csr), "BSWAP, DMA_SIZE 2, SUM_VLD and WDATA_RDY after reset");
+    mem_write32(csr + 0x2000, SHA256_CSR_START);
+    ASSERT_EQ(0x1206, mem_read32(csr), "START reads 0");
+    for (int i = 0; i < 16; i++) {
+        mem_write32(wdata, sha_word(i));
+        ASSERT_EQ(i == 15 ? ready : SHA256_CSR_WDATA_RDY, mem_read32(csr) & ready, "SUM_VLD after the block");
+    }
+    ASSERT_TRUE(sha_is_abc(), "words");
+
+    mem_write32(csr + 0x2000, SHA256_CSR_START);
+    for (int i = 0; i < 64; i++) mem_write8(wdata, sha_abc[i]);
+    ASSERT_TRUE(sha_is_abc(), "bytes");
+
+    mem_write32(csr + 0x2000, SHA256_CSR_START);
+    for (int i = 0; i < 64; i += 2) mem_write16(wdata, (uint16_t)(sha_abc[i] | sha_abc[i + 1] << 8));
+    ASSERT_TRUE(sha_is_abc(), "halfwords");
+
+    mem_write32(csr + 0x3000, SHA256_CSR_BSWAP);
+    mem_write32(csr + 0x2000, SHA256_CSR_START);
+    for (int i = 0; i < 16; i++) mem_write32(wdata, __builtin_bswap32(sha_word(i)));
+    ASSERT_TRUE(sha_is_abc(), "BSWAP off");
+
+    mem_write32(csr, SHA256_CSR_BSWAP | 2u << 8 | SHA256_CSR_START);
+    for (int i = 0; i < 16; i++) mem_write32(DMA_FROM + 4 * (uint32_t)i, sha_word(i));
+    dma_words(0, DMA_FROM, wdata, 16, INCR_FROM, 54);
+    dma_finish(100);
+    ASSERT_TRUE(rest_dma_done() && sha_is_abc(), "by DMA");
+    PASS();
+}
+
+/* ========================================================================
  * Main Entry Point
  * ======================================================================== */
 
@@ -12312,6 +13082,51 @@ int main(void) {
     RUN_TEST(test_dcp_convert);
     RUN_TEST(test_dcp_engage_save);
     END_CATEGORY("DCP Double Coprocessor");
+
+    BEGIN_CATEGORY("Blocks by the Datasheets");
+    RUN_TEST(test_reset_values_rp2040);
+    RUN_TEST(test_reset_values_rp2350);
+    RUN_TEST(test_rosc_registers_rp2040);
+    RUN_TEST(test_rosc_registers_rp2350);
+    RUN_TEST(test_priority_levels_rp2040);
+    RUN_TEST(test_priority_levels_rp2350);
+    RUN_TEST(test_basepri_of_each_core);
+    RUN_TEST(test_handler_runs_once_rp2040);
+    RUN_TEST(test_handler_runs_once_rp2350);
+    RUN_TEST(test_icpr_and_line_rp2040);
+    RUN_TEST(test_icpr_and_line_rp2350);
+    RUN_TEST(test_stir_pends_own_core);
+    RUN_TEST(test_dwt_cycle_counter);
+    RUN_TEST(test_cores_fifo_rp2040);
+    RUN_TEST(test_cores_fifo_rp2350);
+    RUN_TEST(test_doorbells);
+    RUN_TEST(test_core1_returns_rp2040);
+    RUN_TEST(test_core1_returns_rp2350);
+    RUN_TEST(test_dma_by_pulses_rp2040);
+    RUN_TEST(test_dma_by_pulses_rp2350);
+    RUN_TEST(test_dma_i2c_rp2040);
+    RUN_TEST(test_dma_i2c_rp2350);
+    RUN_TEST(test_flash_stream_rp2040);
+    RUN_TEST(test_flash_stream_rp2350);
+    RUN_TEST(test_dma_irq_2_and_3);
+    RUN_TEST(test_input_buffer_rp2040);
+    RUN_TEST(test_input_buffer_rp2350);
+    RUN_TEST(test_driven_pin_reads_back_rp2040);
+    RUN_TEST(test_driven_pin_reads_back_rp2350);
+    RUN_TEST(test_pwm_input_rp2040);
+    RUN_TEST(test_pwm_input_rp2350);
+    RUN_TEST(test_pwm_divider_and_top);
+    RUN_TEST(test_narrow_writes_rp2040);
+    RUN_TEST(test_narrow_writes_rp2350);
+    RUN_TEST(test_flash_windows_rp2350);
+    RUN_TEST(test_otp_rows);
+    RUN_TEST(test_i2c_abort_holds_the_fifo);
+    RUN_TEST(test_rtc_alarm);
+    RUN_TEST(test_always_on_timer);
+    RUN_TEST(test_rom_reboot);
+    RUN_TEST(test_trng_interrupt);
+    RUN_TEST(test_sha256_digest);
+    END_CATEGORY("Blocks by the Datasheets");
 
     printf("\n========================================\n");
     printf(" Results: %d/%d passed, %d failed\n", tests_passed, tests_run, tests_failed);
