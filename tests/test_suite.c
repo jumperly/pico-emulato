@@ -10687,7 +10687,7 @@ TEST(test_m33_mpu_regions) {
     /* TT I-bit set when MPU denies: reprogram region AP=10 (priv-only),
      * then unprivileged TT must report no-read. */
     mem_write32(MPU_RBAR, 0x20000000 | (2u << 1)); /* AP=10 */
-    cpu.control = 0x2; /* unprivileged */
+    cpu.control = CONTROL_NPRIV; /* unprivileged */
     cpu.r[2] = 0x20000000;
     thumb32_step(0x10000100, 0xE842, 0xF200);
     ASSERT_TRUE(cpu.r[2] & (1u << 0), "TT I-bit on MPU-denied address");
@@ -10818,7 +10818,7 @@ TEST(test_m33_fp_exception_frame) {
     ASSERT_EQ(0, cpu.vfp_fpscr, "a new FP context has the default FPSCR");
     uint32_t sum = cpu.vfp_s[0];
     cpu_exception_entry(17);
-    ASSERT_EQ(0xFFFFFFE9u, cpu.r[14], "nested: extended again");
+    ASSERT_EQ(0xFFFFFFE1u, cpu.r[14], "nested: extended again, back to a handler");
     thumb32_step(RAM_BASE + 0x1000, 0xEE30, 0x0A20);
     ASSERT_TRUE(cpu.vfp_s[0] != sum, "the nested handler changes s0");
     cpu_exception_return(cpu.r[14]);
@@ -12592,6 +12592,73 @@ CHIP_TEST(test_fpu_follows_its_core, ON_RP2350) {
     PASS();
 }
 
+/* The two stacks as an RTOS uses them (ARMv6-M B1.4.4, B1.5.6-8; ARMv8-M B3.18,
+ * B3.21): tasks on the process stack, handlers on the main one. */
+static void process_stack(void) {
+    uint32_t main_sp = RAM_BASE + 0x3000, task = RAM_BASE + 0x2000, other = RAM_BASE + 0x1800;
+    cpu.xpsr = 0x01000000;
+    cpu.current_irq = 0xFFFFFFFF;
+    cpu.vtor = RAM_BASE;
+    cpu.control = 0;
+    cpu.primask = cpu.faultmask = 0;
+    cpu.r[13] = main_sp;
+    mem_write32(RAM_BASE + 4 * EXC_PENDSV, (RAM_BASE + 0x500) | 1u);
+    mem_write32(RAM_BASE + 4 * EXC_SYSTICK, (RAM_BASE + 0x520) | 1u);
+    cpu.r[1] = task;
+    instr_msr_32(1, 0x09);
+    ASSERT_EQ(main_sp, cpu.r[13], "PSP does not touch the stack in use");
+    cpu.r[1] = CONTROL_SPSEL;
+    instr_msr_32(1, 0x14);
+    ASSERT_EQ(task, cpu.r[13], "CONTROL.SPSEL takes the process stack");
+    instr_mrs_32(2, 0x08);
+    ASSERT_EQ(main_sp, cpu.r[2], "MSP");
+    instr_mrs_32(2, 0x09);
+    ASSERT_EQ(task, cpu.r[2], "PSP");
+
+    /* An exception puts its frame on the process stack and runs on the main one. */
+    cpu.r[0] = 0x11;
+    cpu.r[15] = RAM_BASE + 0x400;
+    cpu_exception_entry(EXC_PENDSV);
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "a frame on the process stack");
+    ASSERT_EQ(main_sp, cpu.r[13], "handlers use the main stack");
+    ASSERT_EQ(0x11, mem_read32(task - 32), "R0 of the task");
+    instr_mrs_32(2, 0x14);
+    ASSERT_EQ(0, cpu.r[2] & CONTROL_SPSEL, "SPSEL of a handler");
+    cpu.r[1] = CONTROL_SPSEL;
+    instr_msr_32(1, 0x14);
+    ASSERT_EQ(main_sp, cpu.r[13], "a handler cannot select a stack");
+    cpu_exception_entry(EXC_SYSTICK);
+    ASSERT_EQ(0xFFFFFFF1u, cpu.r[14], "a handler goes on after this one");
+    ASSERT_EQ(main_sp - 32, cpu.r[13], "its frame is on the main stack");
+    cpu_exception_return(0xFFFFFFF1u);
+    ASSERT_EQ(EXC_PENDSV, cpu.xpsr & 0x1FF, "back in the first handler");
+
+    /* The handler returns into another task. */
+    instr_mrs_32(2, 0x09);
+    ASSERT_EQ(task - 32, cpu.r[2], "PSP below the frame");
+    for (uint32_t i = 0; i < 8; i++) mem_write32(other - 32 + 4 * i, 0x100 + i);
+    mem_write32(other - 8, RAM_BASE + 0x440);
+    mem_write32(other - 4, 0x01000000);
+    cpu.r[1] = other - 32;
+    instr_msr_32(1, 0x09);
+    systick_states[get_active_core()].pending = 1;
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(RAM_BASE + 0x520, cpu.r[15], "the next handler follows without unstacking");
+    ASSERT_EQ(0xFFFFFFFDu, cpu.r[14], "its frame is still that of the task");
+    cpu_exception_return(0xFFFFFFFDu);
+    ASSERT_EQ(RAM_BASE + 0x440, cpu.r[15], "PC of the other task");
+    ASSERT_EQ(other, cpu.r[13], "SP of the other task");
+    ASSERT_EQ(0x100, cpu.r[0], "R0 of the other task");
+    instr_mrs_32(2, 0x14);
+    ASSERT_EQ(CONTROL_SPSEL, cpu.r[2] & CONTROL_SPSEL, "a task runs on the process stack");
+    instr_mrs_32(2, 0x08);
+    ASSERT_EQ(main_sp, cpu.r[2], "the main stack is empty again");
+    cpu.control = 0;
+    PASS();
+}
+CHIP_TEST(test_process_stack_rp2040, ON_RP2040) { process_stack(); }
+CHIP_TEST(test_process_stack_rp2350, ON_RP2350) { process_stack(); }
+
 /* A call through a null function pointer, a return to an even address and
  * loads of one into PC: bit 0 clears EPSR.T, and the next instruction faults
  * (ARMv6-M ARM and ARMv8-M ARM, BXWritePC; UFSR.INVSTATE). */
@@ -13561,6 +13628,8 @@ int main(void) {
     RUN_TEST(test_waiting_loops_rp2350);
     RUN_TEST(test_wait_ends_with_the_run);
     RUN_TEST(test_fpu_follows_its_core);
+    RUN_TEST(test_process_stack_rp2040);
+    RUN_TEST(test_process_stack_rp2350);
     RUN_TEST(test_trng_interrupt);
     RUN_TEST(test_sha256_digest);
     END_CATEGORY("Blocks by the Datasheets");

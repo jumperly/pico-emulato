@@ -112,6 +112,7 @@ typedef struct {
     uint32_t primask;               /* PRIMASK register (1=interrupts disabled) */
     uint32_t faultmask;             /* FAULTMASK register (1=all exceptions masked except NMI) */
     uint32_t control;               /* CONTROL register (SPSEL, nPRIV) */
+    uint32_t sp_other;              /* The stack pointer that is not in r[13]: PSP, or MSP while SPSEL is 1 */
 
     /* IT-block (If-Then) predication state, Thumb-2 (M33 mainly).
      * it_len == 0 when not inside an IT block. */
@@ -196,6 +197,7 @@ typedef struct {
     uint32_t primask;               /* PRIMASK register (1=interrupts disabled) */
     uint32_t faultmask;             /* FAULTMASK register (1=all exceptions masked except NMI) */
     uint32_t control;               /* CONTROL register (SPSEL, nPRIV) */
+    uint32_t sp_other;              /* (see cpu_state_t) */
 
     /* IT-block predication state (see cpu_state_t) */
     uint8_t it_base;
@@ -348,10 +350,17 @@ void it_set_state(uint16_t instr);
 /* EXC_RETURN: 0xFFFFFFFx, and on the M33 0xFFFFFFEx for a frame with the
  * floating point registers (bit 4, FType, is 0). */
 static inline int is_exc_return(uint32_t value) { return (value & 0xFFFFFFE0u) == 0xFFFFFFE0u; }
+#define EXC_RETURN_SPSEL 0x04u  /* the frame is on the process stack */
 #define EXC_RETURN_FTYPE 0x10u
 
 /* CONTROL.FPCA of the M33: the running code has used the FPU. */
+#define CONTROL_NPRIV 0x1u
+#define CONTROL_SPSEL 0x2u
 #define CONTROL_FPCA 0x4u
+
+/* The process stack or the main one in r[13], and SPSEL with it: Thread mode
+ * chooses, a handler runs on the main stack. */
+void cpu_select_stack(int process);
 
 void cpu_exception_entry(uint32_t vector_num);
 void cpu_exception_return(uint32_t lr_value);
@@ -393,6 +402,7 @@ typedef struct {
     uint32_t primask;
     uint32_t faultmask;
     uint32_t control;
+    uint32_t sp_other;
     uint8_t it_base;
     uint8_t it_mask;
     uint8_t it_pos;

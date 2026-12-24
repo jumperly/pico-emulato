@@ -860,6 +860,10 @@ void instr_mov_high_reg(uint16_t instr) {
     }
 }
 
+static uint32_t *stack_pointer(int process) {
+    return ((cpu.control & CONTROL_SPSEL) != 0) == process ? &cpu.r[13] : &cpu.sp_other;
+}
+
 /**
  * MSR - Write to special register (32-bit instruction)
  * Called from cpu_step() with decoded Rn and SYSm fields.
@@ -874,9 +878,8 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
             cpu.xpsr = (cpu.xpsr & 0x0FFFFFFF) | (val & 0xF0000000);
             break;
         case 0x08: /* MSP (Main Stack Pointer) */
-            cpu.r[13] = val;
-            break;
-        case 0x09: /* PSP (Process Stack Pointer) - accept but no separate tracking */
+        case 0x09: /* PSP (Process Stack Pointer) */
+            *stack_pointer(sysm & 1) = val & ~3u;
             break;
         case 0x10: /* PRIMASK */
             cpu.primask = val & 1;
@@ -893,9 +896,13 @@ void instr_msr_32(uint8_t rn, uint8_t sysm) {
             cpu.faultmask = val & 1;
             break;
         case 0x14: /* CONTROL */
-            /* nPRIV, SPSEL; the M33 adds FPCA. */
-            cpu.control = val & (membus_rp2350_arm ? 0x3 | CONTROL_FPCA : 0x3);
+        {
+            /* nPRIV, SPSEL (Thread mode only); the M33 adds FPCA. */
+            uint32_t bits = CONTROL_NPRIV | (membus_rp2350_arm ? CONTROL_FPCA : 0);
+            if (!(cpu.xpsr & 0x1FFu)) cpu_select_stack((val & CONTROL_SPSEL) != 0);
+            cpu.control = (cpu.control & CONTROL_SPSEL) | (val & bits);
             break;
+        }
         default:
             break;
     }
@@ -931,10 +938,8 @@ void instr_mrs_32(uint8_t rd, uint8_t sysm) {
             val = cpu.xpsr & 0x01000000;
             break;
         case 0x08: /* MSP */
-            val = cpu.r[13];
-            break;
         case 0x09: /* PSP */
-            val = 0; /* Not tracking PSP separately */
+            val = *stack_pointer(sysm & 1);
             break;
         case 0x10: /* PRIMASK */
             val = cpu.primask;

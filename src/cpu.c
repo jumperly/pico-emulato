@@ -826,6 +826,14 @@ static void fp_switch_to(int core_id) {
 
 void cpu_take_fpu(void) { fp_switch_to(get_active_core()); }
 
+void cpu_select_stack(int process) {
+    if (((cpu.control & CONTROL_SPSEL) != 0) == process) return;
+    uint32_t sp = cpu.r[13];
+    cpu.r[13] = cpu.sp_other;
+    cpu.sp_other = sp;
+    cpu.control ^= CONTROL_SPSEL;
+}
+
 void cpu_init(void) {
     memset(cpu.r, 0, sizeof(cpu.r));
     cpu.xpsr = 0x01000000; /* Thumb bit */
@@ -834,6 +842,7 @@ void cpu_init(void) {
     cpu.current_irq = 0xFFFFFFFF;
     cpu.primask = 0;
     cpu.control = 0;
+    cpu.sp_other = 0;
     cpu.it_base = 0;
     cpu.it_mask = 0;
     cpu.it_pos = 0;
@@ -1113,7 +1122,8 @@ void cpu_exception_entry(uint32_t vector_num) {
     }
 
     uint32_t sp = cpu.r[13];
-    uint32_t exc_return = 0xFFFFFFF9;
+    uint32_t exc_return = cpu.xpsr & 0x1FFu ? 0xFFFFFFF1u : /* a handler goes on after this one */
+                          cpu.control & CONTROL_SPSEL ? 0xFFFFFFFDu : 0xFFFFFFF9u;
 
     /* The frame starts on a double word: bit 9 of the stacked xPSR tells
      * the return about the padding. */
@@ -1143,6 +1153,7 @@ void cpu_exception_entry(uint32_t vector_num) {
     sp -= 4; mem_write32(sp, cpu.r[0]);
 
     cpu.r[13] = sp;
+    cpu_select_stack(0);
 
     if (cpu.debug_enabled) {
         printf("[CPU] Context saved, SP now=0x%08X\n", sp);
@@ -1308,7 +1319,7 @@ void cpu_exception_return(uint32_t lr_value) {
                 /* Jump to the new handler */
                 uint32_t handler = mem_read32(cpu.vtor + tail_vector * 4);
                 cpu.r[15] = handler & ~1u;
-                cpu.r[14] = lr_value & EXC_RETURN_FTYPE ? 0xFFFFFFF9 : 0xFFFFFFE9;
+                cpu.r[14] = lr_value;
                 cpu.control &= ~CONTROL_FPCA;
                 cpu.xpsr = (cpu.xpsr & ~0x1FFu) | (tail_vector & 0x1FFu);
 
@@ -1320,12 +1331,14 @@ void cpu_exception_return(uint32_t lr_value) {
         }
 
         /* Normal exception return: unstack the frame */
+        cpu_select_stack((lr_value & EXC_RETURN_SPSEL) != 0);
         uint32_t sp = cpu.r[13];
 
         /* Callee-saved integrity: r4-r11 must be bit-identical to entry
          * (see cpu_exception_entry snapshot). Report, don't stop — the
-         * guest fault that follows is the real symptom. */
-        {
+         * guest fault that follows is the real symptom. A handler that
+         * returns to the process stack may have changed the task. */
+        if (!(lr_value & EXC_RETURN_SPSEL)) {
             int slot = *p_exception_depth - 1;
             if (slot >= 0 && slot < MAX_EXCEPTION_DEPTH) {
                 for (int i = 0; i < 8; i++) {
@@ -1892,6 +1905,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     ctx->primask = cpu.primask;
     ctx->faultmask = cpu.faultmask;
     ctx->control = cpu.control;
+    ctx->sp_other = cpu.sp_other;
     ctx->it_base = cpu.it_base;
     ctx->it_mask = cpu.it_mask;
     ctx->it_pos = cpu.it_pos;
@@ -1909,6 +1923,7 @@ int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx) {
     cpu.primask       = cores[core_id].primask;
     cpu.faultmask     = cores[core_id].faultmask;
     cpu.control       = cores[core_id].control;
+    cpu.sp_other      = cores[core_id].sp_other;
     cpu.it_base       = cores[core_id].it_base;
     cpu.it_mask       = cores[core_id].it_mask;
     cpu.it_pos        = cores[core_id].it_pos;
@@ -1939,6 +1954,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cores[core_id].primask       = cpu.primask;
     cores[core_id].faultmask     = cpu.faultmask;
     cores[core_id].control       = cpu.control;
+    cores[core_id].sp_other      = cpu.sp_other;
     cores[core_id].it_base       = cpu.it_base;
     cores[core_id].it_mask       = cpu.it_mask;
     cores[core_id].it_pos        = cpu.it_pos;
@@ -1955,6 +1971,7 @@ void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx) {
     cpu.primask = ctx->primask;
     cpu.faultmask = ctx->faultmask;
     cpu.control = ctx->control;
+    cpu.sp_other = ctx->sp_other;
     cpu.it_base = ctx->it_base;
     cpu.it_mask = ctx->it_mask;
     cpu.it_pos = ctx->it_pos;
@@ -1986,6 +2003,7 @@ void cpu_step_core(int core_id) {
     uint32_t saved_primask = cpu.primask;
     uint32_t saved_faultmask = cpu.faultmask;
     uint32_t saved_control = cpu.control;
+    uint32_t saved_sp_other = cpu.sp_other;
     uint32_t saved_it = (uint32_t)cpu.it_base | ((uint32_t)cpu.it_mask << 4) |
                         ((uint32_t)cpu.it_pos << 8) | ((uint32_t)cpu.it_len << 12);
 
@@ -1999,6 +2017,7 @@ void cpu_step_core(int core_id) {
     cpu.primask = cores[core_id].primask;
     cpu.faultmask = cores[core_id].faultmask;
     cpu.control = cores[core_id].control;
+    cpu.sp_other = cores[core_id].sp_other;
     cpu.it_base = cores[core_id].it_base;
     cpu.it_mask = cores[core_id].it_mask;
     cpu.it_pos = cores[core_id].it_pos;
@@ -2022,6 +2041,7 @@ void cpu_step_core(int core_id) {
     cores[core_id].primask = cpu.primask;
     cores[core_id].faultmask = cpu.faultmask;
     cores[core_id].control = cpu.control;
+    cores[core_id].sp_other = cpu.sp_other;
     cores[core_id].it_base = cpu.it_base;
     cores[core_id].it_mask = cpu.it_mask;
     cores[core_id].it_pos = cpu.it_pos;
@@ -2041,6 +2061,7 @@ void cpu_step_core(int core_id) {
     cpu.primask = saved_primask;
     cpu.faultmask = saved_faultmask;
     cpu.control = saved_control;
+    cpu.sp_other = saved_sp_other;
     cpu.it_base = saved_it & 0xF;
     cpu.it_mask = (saved_it >> 4) & 0xF;
     cpu.it_pos = (saved_it >> 8) & 0xF;
@@ -2395,6 +2416,7 @@ void cpu_reset_core(int core_id) {
     c->primask = 0;
     m33_basepri[core_id] = 0;
     c->control = 0;
+    c->sp_other = 0;
     c->it_base = 0;
     c->it_mask = 0;
     c->it_pos = 0;
@@ -2615,6 +2637,7 @@ int sio_core1_bootrom_handle_fifo_write(uint32_t val) {
         cores[CORE1].current_irq = 0xFFFFFFFF;
         cores[CORE1].primask = 0;
         cores[CORE1].control = 0;
+        cores[CORE1].sp_other = 0;
         m33_basepri[CORE1] = 0;
         cores[CORE1].is_halted = 0;
         core1_bootrom.waiting_for_launch = 0;
