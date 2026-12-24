@@ -35,15 +35,16 @@ void timer_reset(void) {
     timer_state.paused = 0;    /* Timer running */
 }
 
-/* Fire alarm i: set INTR, signal NVIC, disarm */
+/* Fire alarm i: set INTR, disarm, signal NVIC (INTS = (INTR | INTF) & INTE) */
 static void timer_fire_alarm(int i) {
     timer_state.intr |= (1 << i);
-    nvic_signal_rp2350_irq(IRQ_TIMER_IRQ_0 + i);
     timer_state.armed &= ~(1 << i);
+    if (timer_state.inte & (1 << i))
+        nvic_signal_rp2350_irq(IRQ_TIMER_IRQ_0 + i);
 }
 
-/* Time until the next armed alarm fires, in microseconds.
- * Returns 0 only if an alarm is already due; default 1000 when idle.
+/* Time until the next armed alarm fires, in microseconds: 1 when it is due
+ * now, 1000 when nothing is armed.
  * Used to fast-forward time while all cores sleep (WFI/WFE). */
 uint32_t timer_next_wakeup_us(void) {
     uint32_t now = (uint32_t)(timer_state.time_us & 0xFFFFFFFF);
@@ -53,11 +54,11 @@ uint32_t timer_next_wakeup_us(void) {
         if (!(timer_state.armed & (1 << i)))
             continue;
         found = 1;
-        if ((int32_t)(now - timer_state.alarm[i]) >= 0) {
-            return 1;  /* already due: minimal step still fires it */
-        }
         {
+            /* A passed target is a turn of the low word away, as in timer_tick. */
             uint32_t dt = timer_state.alarm[i] - now;
+            if (dt == 0)
+                return 1;  /* due: the minimal step fires it */
             if (dt < best)
                 best = dt;
         }
@@ -72,18 +73,20 @@ void timer_tick(uint32_t cycles) {
         return;
     }
 
+    uint32_t prev_low = (uint32_t)(timer_state.time_us & 0xFFFFFFFF);
     timer_state.time_us += cycles;
-    uint32_t cur_low = (uint32_t)(timer_state.time_us & 0xFFFFFFFF);
 
-    /* Check armed alarms: fire if target has been reached or passed.
-     * Uses signed comparison to handle 32-bit wrap correctly.
-     * This catches both exact matches AND alarms armed with past targets
-     * (as on real RP2040, which fires on the next tick after arming). */
+    /* "Once armed, the alarm fires when TIMER_ALARMn == TIMELR" (RP2040 4.6.5,
+     * RP2350 12.8.5). It is an equality, not "reached or passed": a target armed
+     * too late waits for the low word to come round again, and firmware checks
+     * for that itself (pico-sdk, embassy-rp). embassy-time parks an empty queue
+     * on 0xFFFFFFFF, which must stay silent. A step of several microseconds
+     * covers every value from the one the counter held up to the new one. */
     for (int i = 0; i < 4; i++) {
         if (!(timer_state.armed & (1 << i))) {
             continue;
         }
-        if ((int32_t)(cur_low - timer_state.alarm[i]) >= 0) {
+        if (timer_state.alarm[i] - prev_low <= cycles) {
             timer_fire_alarm(i);
         }
     }

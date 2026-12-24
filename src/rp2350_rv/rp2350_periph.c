@@ -350,11 +350,11 @@ static void timer1_write(rp2350_timer1_state_t *t, uint32_t offset, uint32_t val
 void rp2350_timer1_tick(rp2350_periph_state_t *state, uint32_t us) {
     rp2350_timer1_state_t *t = &state->timer1;
     if (t->paused || us == 0) return;
+    /* Check alarms: ALARMn == TIMELR, as in timer_tick (timer.c) */
+    uint32_t prev_lo = (uint32_t)t->time_us;
     t->time_us += us;
-    /* Check alarms */
-    uint32_t time_lo = (uint32_t)t->time_us;
     for (int i = 0; i < 4; i++) {
-        if ((t->armed & (1u << i)) && (int32_t)(time_lo - t->alarm[i]) >= 0) {
+        if ((t->armed & (1u << i)) && t->alarm[i] - prev_lo <= us) {
             extern void nvic_signal_irq(uint32_t irq);
             t->intr |= (1u << i);
             t->armed &= ~(1u << i);
@@ -378,10 +378,9 @@ uint32_t rp2350_timer1_next_wakeup_us(rp2350_periph_state_t *state) {
         if (!(t->armed & (1u << i)))
             continue;
         found = 1;
-        if ((int32_t)(now - t->alarm[i]) >= 0) {
-            return 1;  /* already due: minimal step still fires it */
-        }
         dt = t->alarm[i] - now;
+        if (dt == 0)
+            return 1;  /* due: the minimal step fires it */
         if (dt < best)
             best = dt;
     }
