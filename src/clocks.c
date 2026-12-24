@@ -214,6 +214,13 @@ static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
             default:
                 break;
         }
+#ifdef __EMSCRIPTEN__
+        /* The host sets the rate of the system clock: from this instruction on. */
+        if (gen == CLK_REF || gen == CLK_SYS) {
+            extern void picoemu_bridge_pwm_changed(void);
+            picoemu_bridge_pwm_changed();
+        }
+#endif
     }
     /* Other writes silently accepted */
 }
