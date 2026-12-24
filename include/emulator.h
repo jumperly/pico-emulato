@@ -413,6 +413,12 @@ void dual_core_init(void);
 int cpu_bind_core_context(int core_id, cpu_bind_context_t *ctx);
 void cpu_unbind_core_context(int core_id, const cpu_bind_context_t *ctx);
 void cpu_step_core(int core_id);
+
+/* The same step for a loop that runs many: the registers of the core that ran
+ * last stay in `cpu` until the other core runs or cpu_leave_live() puts them
+ * back. Between the two calls cores[] has old registers of that core. */
+void cpu_step_live(int core_id);
+void cpu_leave_live(void);
 void cpu_reset_core(int core_id);
 int cpu_is_halted_core(int core_id);
 

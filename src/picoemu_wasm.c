@@ -795,6 +795,9 @@ static int picoemu_gdb_service_stopped(void) {
     return 2;
 }
 
+/* The cycle at which picoemu_run() returns; picoemu_step() has none. */
+static uint64_t host_run_end = UINT64_MAX;
+
 int picoemu_step(int n_instructions) {
     if (host_bus_count) return 0;
     if (timing_config.cycles_per_us == 0)
@@ -919,6 +922,7 @@ int picoemu_step(int n_instructions) {
         uint32_t poll_ctr = 0;
         extern cpu_state_dual_t cores[2];
         while (total < n_instructions) {
+            if (wasm_gdb_enabled) cpu_leave_live(); /* GDB looks at cores[] */
             if (wasm_gdb_hit) {
                 int svc = picoemu_gdb_service_stopped();
                 if (svc == 2) break;
@@ -1013,7 +1017,7 @@ int picoemu_step(int n_instructions) {
                     wasm_wfe_acc_us = 0;
                     cores[0].is_wfi = 0;
                 }
-                total += sleep_cycles;
+                total += host_buses ? 1 : sleep_cycles;
                 global_cycle_count += sleep_cycles;
                 pwm_tick(sleep_cycles);
             } else if (host_buses) {
@@ -1025,7 +1029,7 @@ int picoemu_step(int n_instructions) {
                 if (c >= (unsigned)ncores || cores[c].is_wfi || cpu_is_halted_core(c))
                     c ^= 1u;
                 if (c < (unsigned)ncores && !cores[c].is_wfi && !cpu_is_halted_core(c)) {
-                    cpu_step_core(c);
+                    cpu_step_live((int)c);
                     host_next_core = c ^ 1u;
                 }
                 total++;
@@ -1096,13 +1100,30 @@ int picoemu_step(int n_instructions) {
                 if (wasm_sdcard_on) sdcard_flush(&wasm_sdcard);
                 if (wasm_emmc_on) emmc_flush(&wasm_emmc);
             }
-            if (watchdog_reboot_pending) picoemu_watchdog_reboot();
+            if (watchdog_reboot_pending) {
+                cpu_leave_live();
+                picoemu_watchdog_reboot();
+            }
             if (host_bus_count || (host_buses && (picoemu_gpio_events_pending() || host_pwm_dirty)) || total >= n_instructions)
                 break;
+            if (host_buses && (global_cycle_count >= host_run_end || cpu_is_halted_core(0)))
+                break;
         }
+        cpu_leave_live();
         feed_uart_rx();
         return total;
     }
+}
+
+/* The step of a host with a circuit: runs until `cycles` system cycles have
+ * passed, `steps` steps are done or something happened that the circuit has to
+ * see (an edge, a PWM register, a bus request, a reset). Returns the steps: an
+ * instruction of one core, or a sleep of both of at most a microsecond. */
+int picoemu_run(int cycles, int steps) {
+    host_run_end = global_cycle_count + (uint64_t)(cycles > 0 ? cycles : 1);
+    int done = picoemu_step(steps);
+    host_run_end = UINT64_MAX;
+    return done;
 }
 
 int picoemu_is_halted(void) {

@@ -2032,6 +2032,68 @@ void cpu_step_core(int core_id) {
     }
 }
 
+/* Copying the registers of a core into `cpu` and back for every instruction
+ * took a third of the time of a busy program. */
+static int live_core = -1;
+static cpu_bind_context_t live_outer;
+
+static void live_load(const cpu_state_dual_t *c) {
+    memcpy(cpu.r, c->r, sizeof(cpu.r));
+    cpu.xpsr = c->xpsr;
+    cpu.vtor = c->vtor;
+    cpu.step_count = c->step_count;
+    cpu.debug_enabled = c->debug_enabled;
+    cpu.debug_asm = c->debug_asm;
+    cpu.current_irq = c->current_irq;
+    cpu.primask = c->primask;
+    cpu.faultmask = c->faultmask;
+    cpu.control = c->control;
+    cpu.it_base = c->it_base;
+    cpu.it_mask = c->it_mask;
+    cpu.it_pos = c->it_pos;
+    cpu.it_len = c->it_len;
+}
+
+static void live_store(cpu_state_dual_t *c) {
+    memcpy(c->r, cpu.r, sizeof(cpu.r));
+    c->xpsr = cpu.xpsr;
+    c->vtor = cpu.vtor;
+    c->step_count = cpu.step_count;
+    c->current_irq = cpu.current_irq;
+    c->primask = cpu.primask;
+    c->faultmask = cpu.faultmask;
+    c->control = cpu.control;
+    c->it_base = cpu.it_base;
+    c->it_mask = cpu.it_mask;
+    c->it_pos = cpu.it_pos;
+    c->it_len = cpu.it_len;
+}
+
+void cpu_step_live(int core_id) {
+    if (core_id >= NUM_CORES || cores[core_id].is_halted) return;
+    if (live_core != core_id) {
+        if (live_core < 0) {
+            cpu_bind_core_context(core_id, &live_outer);
+        } else {
+            live_store(&cores[live_core]);
+            live_load(&cores[core_id]);
+            fp_switch_to(core_id);
+        }
+        live_core = core_id;
+    }
+    set_active_core(core_id);
+    cpu_step();
+    if (cpu.r[15] == 0xFFFFFFFF) cores[core_id].is_halted = 1;
+}
+
+void cpu_leave_live(void) {
+    if (live_core < 0) return;
+    int halted = cores[live_core].is_halted;
+    cpu_unbind_core_context(live_core, &live_outer);
+    cores[live_core].is_halted = halted;
+    live_core = -1;
+}
+
 /* Host-poll hook for the WFI/WFE fast-forward path (see emulator.h).
  * Set by the owner (main.c cooperative loop); NULL in threaded mode. */
 void (*picoemu_ff_poll_hook)(void) = NULL;
