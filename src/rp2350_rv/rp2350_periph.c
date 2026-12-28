@@ -233,7 +233,7 @@ static uint64_t powman_ms(const rp2350_powman_state_t *p) {
     return ((uint64_t)PM_REG(p, khz) << 16 | PM_REG(p, khz + 4)) * 1000u;
 }
 
-/* The begun millisecond goes over to the other source (12.10.5.2). */
+/* The begun millisecond goes over to the other source (12.10.5.1, 12.10.5.3). */
 static void powman_source(rp2350_powman_state_t *p, uint32_t xosc) {
     uint64_t ms = powman_ms(p);
     double part = ms ? (double)p->phase / (double)ms : 0.0;

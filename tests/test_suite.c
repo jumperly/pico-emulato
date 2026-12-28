@@ -12801,7 +12801,7 @@ CHIP_TEST(test_always_on_timer, ON_RP2350) {
 }
 
 /* "It is not necessary to stop the AON Timer to do this. The newly selected tick
- * will be synchronised to the current tick" (12.10.5.2) */
+ * will be synchronised to the current tick" (12.10.5.1, 12.10.5.3) */
 CHIP_TEST(test_always_on_timer_changes_its_source, ON_RP2350) {
     const uint32_t use = POWMAN(0x88) + 0x2000;
     mem_write32(use, POWMAN_KEY(1u << 9 | 1u << 1)); /* USE_XOSC, RUN */
