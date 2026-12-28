@@ -491,7 +491,7 @@ int rom_intercept(uint32_t pc) {
         buf[count++] = flags;
         if (flags & 0x0001u) {  /* SYS_INFO_CHIP_INFO */
             buf[count++] = 0x00000000; /* package */
-            buf[count++] = 0x23500001; /* device_id_lo */
+            buf[count++] = 0x23500000u | (board_number & 0xFFFFu); /* device_id_lo */
             buf[count++] = 0x00000001; /* device_id_hi */
         }
         if (flags & 0x0002u) buf[count++] = 0x00000B08; /* CRITICAL */

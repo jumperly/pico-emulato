@@ -598,7 +598,8 @@ static void qmi_init(rp2350_qmi_state_t *q) {
  * OTP (0x40120000 control, 0x40130000 data readout)
  *
  * The rows a chip leaves the factory with (RP2350 datasheet 13.10); the others
- * are blank and read 0. The chip id is the one of the bootrom's get_sys_info.
+ * are blank and read 0. The chip id is the one of the bootrom's get_sys_info,
+ * its lowest row the number of the board.
  * ======================================================================== */
 
 static void otp_init(rp2350_otp_state_t *o) {
@@ -616,11 +617,14 @@ static void otp_init(rp2350_otp_state_t *o) {
 /* 0x40130000: two rows a word, corrected by their ECC; 0x40134000: one raw
  * row a word (its ECC bits read 0 here); 0x40138000 and 0x4013C000: the same
  * two, guarded (13.1). */
+static uint32_t otp_row(const rp2350_otp_state_t *o, uint32_t row) {
+    return row ? o->data[row] : (board_number & 0xFFFFu);
+}
 static uint32_t otp_data_read(const rp2350_otp_state_t *o, uint32_t offset) {
     uint32_t word = (offset & 0x3FFFu) / 4u;
-    if (offset & 0x4000u) return o->data[word];
+    if (offset & 0x4000u) return otp_row(o, word);
     if (word >= OTP_NUM_ROWS / 2) return 0;
-    return o->data[2 * word] | (uint32_t)o->data[2 * word + 1] << 16;
+    return otp_row(o, 2 * word) | otp_row(o, 2 * word + 1) << 16;
 }
 
 static uint32_t otp_read(rp2350_otp_state_t *o, uint32_t addr) {

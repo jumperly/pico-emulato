@@ -462,8 +462,15 @@ void nor_chip_select(int low) {
     nor_look_at_select();
 }
 
+uint32_t board_number = 1;
+
+void set_board_number(uint32_t number) {
+    board_number = number;
+}
+
 uint8_t nor_exchange(uint8_t in) {
-    static const uint8_t unique_id[8] = { 0x50, 0x45, 0x4D, 0x55, 0x30, 0x31, 0x00, 0x01 };
+    const uint8_t unique_id[8] = { 0x50, 0x45, 0x4D, 0x55, 0x30, 0x31,
+                                   (uint8_t)(board_number >> 8), (uint8_t)board_number };
     const uint8_t capacity = membus_rp2350_mode ? 0x16 : 0x15;  /* 2 to this power, in bytes */
     const uint8_t jedec_id[3] = { 0xEF, 0x40, capacity };
     const uint8_t ids[2] = { 0xEF, (uint8_t)(capacity - 1u) };

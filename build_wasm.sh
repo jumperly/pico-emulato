@@ -79,7 +79,7 @@ EXPORTS='[
   "_picoemu_bridge_reset","_picoemu_bridge_pwm_take_dirty","_picoemu_bridge_take_watchdog_reset",
   "_picoemu_bridge_i2c_attach","_picoemu_bridge_i2c_clear","_picoemu_bridge_spi_attach","_picoemu_bridge_spi_detach",
   "_picoemu_pio_tx_push","_picoemu_pio_rx_pop","_picoemu_pio_state",
-  "_picoemu_eth_pop_tx","_picoemu_eth_set_uplink","_picoemu_wifi_enable","_picoemu_cyw43_host_mode","_picoemu_cyw43_power","_picoemu_cyw43_set_gpio_in","_picoemu_cyw43_gpio_state","_picoemu_cyw43_probe","_picoemu_board_eth",
+  "_picoemu_eth_pop_tx","_picoemu_eth_set_uplink","_picoemu_wifi_enable","_picoemu_cyw43_host_mode","_picoemu_cyw43_power","_picoemu_cyw43_set_gpio_in","_picoemu_cyw43_gpio_state","_picoemu_cyw43_probe","_picoemu_cyw43_refusal","_picoemu_cyw43_set_mac","_picoemu_cyw43_set_ap","_picoemu_cyw43_around","_picoemu_cyw43_air","_picoemu_cyw43_link","_picoemu_cyw43_eth_tx","_picoemu_cyw43_eth_rx","_picoemu_set_board_number","_picoemu_board_eth",
   "_picoemu_bt_hci_enable","_picoemu_bt_hci_pop_tx","_picoemu_bt_hci_push_rx",
   "_picoemu_w5500_push_rx","_picoemu_w5500_push_status","_picoemu_ws_send_w5500",
   "_picoemu_w5500_pop_tx","_picoemu_w5500_tx_len","_picoemu_w5500_gw_enable",

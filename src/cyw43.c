@@ -658,6 +658,371 @@ void cyw43_vnet_attach(void) {
 }
 
 /* ========================================================================
+ * The access point around the host board (cyw43.h, cyw43_host_set_ap)
+ *
+ * The events of the chip come at their own time, by the clock of the host. The
+ * order and the pauses are those that the drivers of real boards log:
+ *   the command to the association request, 0.64 s
+ *     https://github.com/georgerobotics/cyw43-driver/issues/162
+ *   ASSOC_REQ_IE and AUTH at 0, ASSOC_RESP_IE 5, ASSOC and LINK 6, PSK_SUP 19,
+ *   JOIN and SET_SSID 60 ms
+ *     https://forums.raspberrypi.com/viewtopic.php?t=381367
+ *   another password, no such network
+ *     https://iosoft.blog/2022/12/06/picowi_part4/
+ *   an open station and a network with a password
+ *     https://github.com/georgerobotics/cyw43-driver/issues/175
+ *   a scan of all channels, 0.74 s
+ *     https://github.com/adafruit/Adafruit_Wippersnapper_Arduino/issues/1122
+ *   frames sent right after the link are lost
+ *     https://github.com/earlephilhower/arduino-pico/pull/3687
+ * A station with another password gets the first message of the key exchange
+ * four times (hostapd, wpa_auth.c: after 100 ms, then after 1 s each); 3.1 s
+ * after the association the access point sends it away with reason 15.
+ * ======================================================================== */
+
+#define HOST_CHANNELS       13
+#define HOST_SCAN_US        740000u
+#define HOST_SEARCH_US      640000u   /* what a join takes to find its network */
+#define HOST_KEY_US         3100000u
+#define HOST_DEAF_US        3000u
+#define HOST_NO_NETWORKS    3
+#define HOST_NOT_ASSOCIATED ((uint32_t)-17)
+#define HOST_RETRY          0xFFu     /* no event: the chip tries to join again */
+
+#define HOST_WPA2_AUTH_PSK  0x80u
+#define HOST_WPA3_AUTH_SAE  0x40000u
+
+typedef struct {
+    uint64_t at;
+    uint32_t type, status, reason;
+    uint16_t flags;
+} host_step_t;
+
+static struct {
+    cyw43_scan_result_t seen;   /* as a scan reports it; no name - no access point */
+    char key[CYW43_MAX_KEY_LEN + 1];
+    int key_len;
+} host_ap;
+
+/* Networks that the board hears and is too far away from */
+#define HOST_AROUND 32
+static cyw43_scan_result_t host_around[HOST_AROUND];
+static int host_around_count;
+
+/* The radio of the chip, gone with its supply */
+static struct {
+    host_step_t steps[HOST_AROUND + 24];    /* by their time */
+    int count;
+    int up;                     /* the program has switched the Wi-Fi on */
+    int link;                   /* 0 not joined, 1 associated, 2 frames pass */
+    uint64_t hears_from;        /* when frames of the station get through */
+    uint32_t search;            /* us, of the last join */
+    uint32_t patience;          /* us, of its supplicant */
+    char key[CYW43_MAX_KEY_LEN + 1];
+    int key_len;
+    int refusal;                /* for cyw43_host_refusal() */
+} host_radio;
+
+static uint64_t host_now = 0;
+
+/* Frames of the station on their way to the host */
+#define HOST_TX_FRAMES 32
+#define HOST_FRAME_SIZE 1536
+static struct {
+    uint8_t data[HOST_TX_FRAMES][HOST_FRAME_SIZE];
+    uint16_t len[HOST_TX_FRAMES];
+    int head, tail;
+} host_tx;
+
+static uint32_t host_u32(const uint8_t *p) {
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void host_radio_off(void) {
+    memset(&host_radio, 0, sizeof(host_radio));
+    host_radio.patience = HOST_KEY_US;
+    host_tx.head = host_tx.tail = 0;
+}
+
+static void host_step(uint64_t at, uint32_t type, uint32_t status, uint32_t reason, uint16_t flags) {
+    int i = host_radio.count;
+    if (i == (int)(sizeof(host_radio.steps) / sizeof(host_radio.steps[0]))) return;
+    for (; i > 0 && host_radio.steps[i - 1].at > at; i--) host_radio.steps[i] = host_radio.steps[i - 1];
+    host_radio.steps[i] = (host_step_t){ at, type, status, reason, flags };
+    host_radio.count++;
+}
+
+/* Drop what is still to come of a scan, or of a join. */
+static void host_forget(int scan) {
+    int kept = 0;
+    for (int i = 0; i < host_radio.count; i++)
+        if ((host_radio.steps[i].type == CYW43_EV_ESCAN_RESULT) != scan)
+            host_radio.steps[kept++] = host_radio.steps[i];
+    host_radio.count = kept;
+}
+
+static int host_named(const cyw43_scan_result_t *network, const uint8_t *name, uint32_t len) {
+    return len > 0 && len == strlen(network->ssid) && !memcmp(name, network->ssid, len);
+}
+static int host_is_ap(const uint8_t *name, uint32_t len) {
+    return host_named(&host_ap.seen, name, len);
+}
+
+/* What follows once the chip has found the network, at `at`. */
+static void host_attempt(uint64_t at) {
+    uint32_t auth = cyw43.last_wpa_auth;
+    /* The driver asks for SAE both for WPA3 and for "WPA2 or WPA3"; the latter has a
+     * passphrase for WPA2 as well. */
+    int wpa2 = (auth & HOST_WPA2_AUTH_PSK) || ((auth & HOST_WPA3_AUTH_SAE) && host_radio.key_len);
+    int secured = host_ap.key_len > 0;
+    if (secured ? !wpa2 : auth != 0) {
+        host_step(at, CYW43_EV_PRUNE, 0, 1, 0);     /* the encryption does not match */
+        host_step(at, CYW43_EV_SET_SSID, 1, 0, 0);
+        return;
+    }
+    uint64_t joined = at + 6000;
+    host_step(at, CYW43_EV_ASSOC_REQ_IE, 0, 0, 0);
+    host_step(at, CYW43_EV_AUTH, 0, 0, 0);
+    host_step(at + 5000, CYW43_EV_ASSOC_RESP_IE, 0, 0, 0);
+    host_step(joined, CYW43_EV_ASSOC, 0, 0, 0);
+    host_step(joined, CYW43_EV_LINK, 0, 0, 1);
+    host_step(at + 60000, CYW43_EV_JOIN, 0, 0, 0);
+    host_step(at + 60000, CYW43_EV_SET_SSID, 0, 0, 0);
+    if (!secured) return;
+    if (host_radio.key_len == host_ap.key_len &&
+        !memcmp(host_radio.key, host_ap.key, (size_t)host_ap.key_len)) {
+        host_step(at + 19000, CYW43_EV_PSK_SUP, CYW43_SUP_KEYED, 0, 0);
+        return;
+    }
+    /* 8 - the supplicant waited for a message; 15 - too long, 14 - until it was sent away */
+    int own = host_radio.patience < HOST_KEY_US;
+    uint64_t end = joined + (own ? host_radio.patience : HOST_KEY_US);
+    if (own) host_step(end, CYW43_EV_PSK_SUP, 8, 15, 0);
+    host_step(end, CYW43_EV_PSK_SUP, 8, 14, 0);
+    if (!own) host_step(end, CYW43_EV_DEAUTH_IND, 0, 15, 0);
+    host_step(end, CYW43_EV_LINK, 0, 2, 0);
+    host_step(end, HOST_RETRY, 0, 0, 0);
+}
+
+static void host_link_down(void) {
+    if (host_radio.link) cyw43_queue_event(CYW43_EV_LINK, 0, 2, 0);
+    host_radio.link = 0;
+}
+
+/* WLC_SET_SSID: a length and 32 bytes of the name. The iovar "join" goes on with the
+ * parameters of the scan (20 bytes), the BSSID, and the channels to look at. */
+static void host_join(const uint8_t *name, const uint8_t *scan_params) {
+    uint32_t len = host_u32(name);
+    if (len > CYW43_MAX_SSID_LEN) len = CYW43_MAX_SSID_LEN;
+    int there = host_is_ap(name + 4, len);
+    host_forget(0);
+    host_link_down();
+    host_radio.search = HOST_SEARCH_US;
+    memcpy(cyw43.connected_ssid, name + 4, len);
+    cyw43.connected_ssid[len] = '\0';
+    if (scan_params) {
+        static const uint8_t any[2][6] = { { 0 }, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
+        const uint8_t *bssid = scan_params + 20;
+        if (memcmp(bssid, any[0], 6) && memcmp(bssid, any[1], 6) && memcmp(bssid, host_ap.seen.bssid, 6))
+            there = 0;
+        if (host_u32(bssid + 8) == 1) {
+            host_radio.search = HOST_SEARCH_US / HOST_CHANNELS;
+            if (bssid[12] != host_ap.seen.channel) there = 0;
+        }
+    }
+    if (there) {
+        host_attempt(host_now + host_radio.search);
+        return;
+    }
+    host_step(host_now + host_radio.search, CYW43_EV_SET_SSID, HOST_NO_NETWORKS, 0, 0);
+    if (host_is_ap(name + 4, len)) return;  /* the network, but not that access point of it */
+    snprintf(host_probe_ssid, sizeof(host_probe_ssid), "%s", cyw43.connected_ssid);
+    host_probe_count++;
+}
+
+static void host_leave(void) {
+    host_forget(0);
+    if (!host_radio.link) return;
+    cyw43_queue_event(CYW43_EV_LEFT, 0, 0, 0);
+    host_link_down();
+}
+
+/* The iovar "escan": version, action, sync id, then the name to look for (may be empty). */
+static void host_scan(const uint8_t *request, int len) {
+    uint32_t name = len >= 44 ? host_u32(request + 8) : 0;
+    host_forget(1);
+    for (int i = 0; i <= host_around_count; i++) {      /* the flags of a result: its number */
+        const cyw43_scan_result_t *network = i ? &host_around[i - 1] : &host_ap.seen;
+        if (network->ssid[0] && (name == 0 || host_named(network, request + 12, name)))
+            host_step(host_now + HOST_SCAN_US * network->channel / HOST_CHANNELS,
+                      CYW43_EV_ESCAN_RESULT, CYW43_STATUS_PARTIAL, 0, (uint16_t)i);
+    }
+    host_step(host_now + HOST_SCAN_US, CYW43_EV_ESCAN_RESULT, CYW43_STATUS_SUCCESS, 0, 0);
+}
+
+static void host_happens(const host_step_t *s) {
+    if (s->type == HOST_RETRY) {
+        host_attempt(s->at + host_radio.search);
+        return;
+    }
+    if (s->type == CYW43_EV_ESCAN_RESULT && s->status == CYW43_STATUS_PARTIAL) {
+        if (s->flags <= host_around_count)
+            cyw43_queue_escan_result(s->flags ? &host_around[s->flags - 1] : &host_ap.seen);
+        return;
+    }
+    if (s->type == CYW43_EV_PRUNE) host_radio.refusal = host_ap.key_len ? 2 : 1;
+    if (s->type == CYW43_EV_PSK_SUP && s->status != CYW43_SUP_KEYED) host_radio.refusal = 3;
+    if (s->type == CYW43_EV_LINK) host_radio.link = s->flags & 1;
+    /* Frames pass with the key, in an open network from the association on. */
+    if ((s->type == CYW43_EV_PSK_SUP && s->status == CYW43_SUP_KEYED) ||
+        (s->type == CYW43_EV_LINK && s->flags && !host_ap.key_len)) {
+        host_radio.link = 2;
+        host_radio.hears_from = s->at + HOST_DEAF_US;
+    }
+    cyw43_queue_event(s->type, s->status, s->reason, s->flags);
+}
+
+void cyw43_host_air(uint64_t now_us) {
+    host_now = now_us;
+    /* The chip keeps an event until there is room for it. */
+    while (host_radio.count && host_radio.steps[0].at <= now_us &&
+           rx_queue_count() < CYW43_RX_QUEUE_SIZE - 4) {
+        host_step_t step = host_radio.steps[0];
+        host_radio.count--;
+        memmove(host_radio.steps, host_radio.steps + 1, (size_t)host_radio.count * sizeof(step));
+        host_happens(&step);
+    }
+}
+
+void cyw43_host_set_ap(const char *ssid, int ssid_len, const char *key, int key_len,
+                       const uint8_t bssid[6], int channel, int rssi) {
+    memset(&host_ap, 0, sizeof(host_ap));
+    if (ssid_len <= 0 || ssid_len > CYW43_MAX_SSID_LEN || key_len > CYW43_MAX_KEY_LEN) return;
+    memcpy(host_ap.seen.ssid, ssid, (size_t)ssid_len);
+    memcpy(host_ap.seen.bssid, bssid, 6);
+    host_ap.seen.channel = (uint8_t)channel;
+    host_ap.seen.rssi = (int16_t)rssi;
+    host_ap.seen.auth_mode = key_len > 0 ? 3 : 0;
+    if (key_len > 0) memcpy(host_ap.key, key, (size_t)key_len);
+    host_ap.key_len = key_len > 0 ? key_len : 0;
+}
+
+void cyw43_host_around(const char *ssid, int ssid_len, const uint8_t bssid[6],
+                       int channel, int rssi, int secured) {
+    if (ssid_len <= 0) {
+        host_around_count = 0;
+        return;
+    }
+    if (host_around_count == HOST_AROUND || ssid_len > CYW43_MAX_SSID_LEN) return;
+    if (channel < 1 || channel > HOST_CHANNELS) return;
+    cyw43_scan_result_t *network = &host_around[host_around_count++];
+    memset(network, 0, sizeof(*network));
+    memcpy(network->ssid, ssid, (size_t)ssid_len);
+    memcpy(network->bssid, bssid, 6);
+    network->channel = (uint8_t)channel;
+    network->rssi = (int16_t)rssi;
+    network->auth_mode = secured ? 3 : 0;
+}
+
+int cyw43_host_link(void) {
+    return host_radio.up ? host_radio.link : -1;
+}
+
+static void host_station_frame(int itf, const uint8_t *eth, int len) {
+    int next = (host_tx.head + 1) % HOST_TX_FRAMES;
+    if (itf != 0 || host_radio.link != 2 || host_now < host_radio.hears_from) return;
+    if (len > HOST_FRAME_SIZE || next == host_tx.tail) return;
+    memcpy(host_tx.data[host_tx.head], eth, (size_t)len);
+    host_tx.len[host_tx.head] = (uint16_t)len;
+    host_tx.head = next;
+}
+
+int cyw43_host_eth_tx(uint8_t *out, int max) {
+    if (host_tx.head == host_tx.tail) return 0;
+    int len = host_tx.len[host_tx.tail];
+    if (len <= max) memcpy(out, host_tx.data[host_tx.tail], (size_t)len);
+    host_tx.tail = (host_tx.tail + 1) % HOST_TX_FRAMES;
+    return len <= max ? len : 0;
+}
+
+/* The chip leaves room for its events and answers. */
+int cyw43_host_eth_rx(const uint8_t *frame, int len) {
+    if (host_radio.link != 2 || len <= 0 || len > HOST_FRAME_SIZE) return 0;
+    if (rx_queue_count() >= CYW43_RX_QUEUE_SIZE - 10) return 0;
+    cyw43_queue_rx_data_itf(frame, len, 0);
+    return 1;
+}
+
+/* What a command means to the radio of a host board; 1 when it is answered here. */
+static int host_ioctl(uint32_t cmd, int is_set, uint32_t iface, uint16_t id,
+                      const uint8_t *payload, int len) {
+    uint8_t value[36];
+    memset(value, 0, sizeof(value));
+    switch (cmd) {
+    case WLC_SET_SSID:
+        cyw43_queue_ioctl_response(cmd, id, NULL, 0, 0);
+        if (len >= 36) host_join(payload, NULL);
+        return 1;
+    case WLC_UP:
+        host_radio.up = 1;
+        return 0;
+    case WLC_DOWN:
+        cyw43_queue_ioctl_response(cmd, id, NULL, 0, 0);
+        host_radio.up = 0;
+        host_forget(0);
+        host_forget(1);
+        host_link_down();
+        return 1;
+    case WLC_DISASSOC:
+        cyw43_queue_ioctl_response(cmd, id, NULL, 0, 0);
+        if (is_set && iface == 0) host_leave();
+        return 1;
+    case WLC_SET_WSEC:  /* the first command of a join: its password comes after it */
+        if (iface == 0) host_radio.key_len = 0;
+        return 0;
+    case WLC_SET_WSEC_PMK:  /* length, 1 - a passphrase, the characters */
+        if (iface == 0 && len >= 4 && (payload[2] & 1)) {
+            int n = payload[0] | payload[1] << 8;
+            if (n > len - 4) n = len - 4;
+            if (n > CYW43_MAX_KEY_LEN) n = CYW43_MAX_KEY_LEN;
+            memcpy(host_radio.key, payload + 4, (size_t)n);
+            host_radio.key_len = n;
+        }
+        return 0;
+    case WLC_GET_RSSI: {
+        int32_t rssi = host_radio.link ? host_ap.seen.rssi : 0;
+        memcpy(value, &rssi, 4);
+        cyw43_queue_ioctl_response(cmd, id, value, 4, 0);
+        return 1;
+    }
+    case WLC_GET_BSSID:
+        if (host_radio.link) memcpy(value, host_ap.seen.bssid, 6);
+        cyw43_queue_ioctl_response(cmd, id, value, 6, host_radio.link ? 0 : HOST_NOT_ASSOCIATED);
+        return 1;
+    case WLC_GET_CHANNEL: {  /* of the hardware, the target, the scan */
+        uint8_t channel = host_radio.link ? host_ap.seen.channel : cyw43.ap_channel ? cyw43.ap_channel : 1;
+        value[0] = value[4] = value[8] = channel;
+        cyw43_queue_ioctl_response(cmd, id, value, 12, 0);
+        return 1;
+    }
+    case WLC_GET_SSID:
+        if (host_radio.link) return 0;
+        cyw43_queue_ioctl_response(cmd, id, value, 36, 0);
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* The variables of the station that matter to its radio, after the answer. */
+static void host_iovar(const char *name, const uint8_t *value, int len) {
+    if (!strcmp(name, "escan")) host_scan(value, len);
+    if (!strcmp(name, "join") && len >= 70) host_join(value, value + 36);
+    if (!strcmp(name, "bsscfg:sup_wpa_tmo") && len >= 8 && host_u32(value) == 0)
+        host_radio.patience = host_u32(value + 4) * 1000u;
+}
+
+/* ========================================================================
  * IOCTL Handler
  * ======================================================================== */
 
@@ -682,12 +1047,20 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
         fprintf(stderr, "[CYW43] IOCTL cmd=%d %s id=%d payload_len=%d\n",
                 cmd, is_set ? "SET" : "GET", ioctl_id, payload_len);
 
+    if (host_scan_only &&
+        host_ioctl(cmd, is_set, (cdc->flags >> CDC_IF_SHIFT) & 0xF, ioctl_id, payload, payload_len))
+        return;
+
     switch (cmd) {
     case WLC_SET_VAR: {
         /* iovar SET: varname\0 + value. "escan" triggers scan results. */
         const char *varname = (const char *)payload;
         size_t vlen = strnlen(varname, (size_t)(payload_len > 0 ? payload_len : 0));
-        if (vlen == strlen("escan") && memcmp(varname, "escan", vlen) == 0)
+        if (host_scan_only) {  /* the answer goes first, what the command does follows it */
+            cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+            if (payload_len > (int)vlen)
+                host_iovar(varname, payload + vlen + 1, payload_len - (int)vlen - 1);
+        } else if (vlen == strlen("escan") && memcmp(varname, "escan", vlen) == 0)
             cyw43_send_scan_results();
         /* cyw43_ll_gpio_set: "gpioout" + u32 mask + u32 value (LE). */
         if (vlen == strlen("gpioout") && memcmp(varname, "gpioout", vlen) == 0 &&
@@ -719,7 +1092,7 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
             if (ifidx == 1)
                 cyw43_ap_set_up(up != 0);
         }
-        cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
+        if (!host_scan_only) cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
         return;
     }
     case WLC_GET_VAR: {
@@ -783,24 +1156,6 @@ static void cyw43_handle_ioctl(const uint8_t *buf, int len) {
 
         /* Respond success */
         cyw43_queue_ioctl_response(cmd, ioctl_id, NULL, 0, 0);
-
-        /* Host scan-only mode: a network that is not in the scan list is
-         * not there to join. The firmware reports that as SET_SSID status
-         * 3 (cyw43_ctrl.c: WIFI_JOIN_STATE_NONET). */
-        cyw43.connect_pending_fail = 0;
-        if (host_scan_only) {
-            int found = 0;
-            for (int i = 0; i < cyw43.scan_count; i++)
-                if (strcmp(cyw43.scan_results[i].ssid, cyw43.connected_ssid) == 0)
-                    found = 1;
-            if (!found) {
-                cyw43.connect_pending_fail = 1;
-                snprintf(host_probe_ssid, sizeof(host_probe_ssid), "%s",
-                         cyw43.connected_ssid);
-                host_probe_count++;
-                cyw43.connected_ssid[0] = '\0';
-            }
-        }
 
         /* Arm join events: they queue when this response is popped (see
          * connect_pending_id), i.e. strictly after ACTIVE. */
@@ -1346,6 +1701,10 @@ static void cyw43_wlan_tx_complete(void) {
             int eth_len = len - eth_offset;
             if (eth_len > 0) {
                 const uint8_t *eth = cyw43.wlan_tx_buf + eth_offset;
+                if (host_scan_only) {
+                    host_station_frame(bdc->flags2, eth, eth_len);
+                    break;
+                }
                 picoemu_nd_snoop_tx(eth, eth_len);
                 /* Fake DHCP/DNS+ICMP (+NDP) unless -nodhcp (gateway provides them). */
                 if (!cyw43_no_fake_dhcp &&
@@ -3592,6 +3951,7 @@ void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth) {
 void cyw43_host_scan_only(int on) {
     host_managed = 1;
     host_scan_only = on ? 1 : 0;
+    host_radio_off();
     if (host_scan_only) cyw43.scan_count = 0;
 }
 
@@ -3614,11 +3974,18 @@ void cyw43_host_power(int on) {
      * PIO state machine that clocks the bus is the RP2040's, not the chip's:
      * keep which one it is. */
     int pio_num = cyw43.pio_num, pio_sm = cyw43.pio_sm;
+    host_radio_off();
     cyw43_reset();
     cyw43.pio_num = pio_num;
     cyw43.pio_sm = pio_sm;
     cyw43_pio_sm_restart();
     if (!host_scan_only) cyw43_add_default_scan_results();
+}
+
+int cyw43_host_refusal(void) {
+    int refusal = host_radio.refusal;
+    host_radio.refusal = 0;
+    return refusal;
 }
 
 uint32_t cyw43_host_probe(char *out, int max) {
@@ -3643,7 +4010,7 @@ static void cyw43_del_scan_result(const char *ssid) {
 static void cyw43_ap_set_up(int up) {
     if (up && !cyw43.ap_up) {
         cyw43.ap_up = 1;
-        if (cyw43.ap_ssid[0])
+        if (cyw43.ap_ssid[0] && !host_scan_only)  /* the chip does not hear itself */
             cyw43_add_scan_result(cyw43.ap_ssid, -50,
                                   cyw43.ap_channel ? cyw43.ap_channel : 6, 0);
         cyw43_queue_event_if(CYW43_EV_SET_SSID, CYW43_STATUS_SUCCESS, 0, 0, 1);
@@ -3864,12 +4231,7 @@ void cyw43_pio_tx_write(uint32_t val) {
                         (int)(f->data[22] | ((uint16_t)f->data[23] << 8)) ==
                             cyw43.connect_pending_id) {
                         cyw43.connect_pending_id = -1;
-                        if (cyw43.connect_pending_fail) {
-                            cyw43.connect_pending_fail = 0;
-                            cyw43_queue_event(CYW43_EV_SET_SSID, 3, 0, 0);
-                        } else {
-                            cyw43_queue_connect_events();
-                        }
+                        cyw43_queue_connect_events();
                     }
                     rx_queue_pop();
 

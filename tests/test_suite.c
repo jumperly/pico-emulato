@@ -7340,6 +7340,532 @@ TEST(test_cyw43_gspi_embassy_dma) { gspi_run(gspi_run_embassy, 1); }
 TEST(test_cyw43_bus_credit) { gspi_run(gspi_run_credit, 0); }
 
 /* ========================================================================
+ * The access point of the host board (cyw43_host_set_ap): the radio chip
+ * joins it with the events and the pauses that the drivers of real boards log
+ * ======================================================================== */
+
+static uint8_t air_frame[2064];  /* the last frame of the chip, with the status word behind it */
+static uint32_t air_status;      /* the status word of the last transfer */
+static uint8_t air_seq;
+static uint16_t air_id;
+static const uint8_t air_bssid[6] = {0x02, 0x53, 0x49, 0x4D, 0x00, 0x01};
+
+static uint32_t air_be32(int at) {
+    return (uint32_t)air_frame[at] << 24 | (uint32_t)air_frame[at + 1] << 16 |
+           (uint32_t)air_frame[at + 2] << 8 | air_frame[at + 3];
+}
+static uint32_t air_le32(int at) {
+    return (uint32_t)air_frame[at + 3] << 24 | (uint32_t)air_frame[at + 2] << 16 |
+           (uint32_t)air_frame[at + 1] << 8 | air_frame[at];
+}
+
+/* A frame of the host in the function of the radio. */
+static int air_send(const uint8_t *frame, int len) {
+    uint32_t tx[512], rx[1];
+    int words = (len + 3) / 4;
+    memset(tx, 0, sizeof(tx));
+    tx[0] = gspi_cmd(1, 2, 0, (uint32_t)words * 4);
+    memcpy(&tx[1], frame, (size_t)len);
+    if (!gspi_transfer(0, tx, words + 1, rx, 1)) return 0;
+    air_status = rx[0];
+    return 1;
+}
+
+/* The next frame of the chip goes to air_frame; its length, 0 when there is none. */
+static int air_next(void) {
+    uint32_t tx[1] = { gspi_cmd(0, 0, 0x08, 4) }, rx[516];
+    if (!gspi_transfer(0, tx, 1, rx, 2)) return -1;
+    air_status = rx[0];
+    if (!(air_status & 0x100)) return 0;
+    uint32_t len = (air_status >> 9) & 0x7FF;
+    int words = (int)(len + 3) / 4;
+    tx[0] = gspi_cmd(0, 2, 0, len);
+    if (!gspi_transfer(0, tx, 1, rx, words + 1)) return -1;
+    memcpy(air_frame, rx, len);
+    return (int)len;
+}
+
+/* A command of the host; its answer is in air_frame, the data from byte 28. */
+static int air_command(uint32_t cmd, int set, uint32_t iface, const void *data, int len) {
+    uint8_t frame[256];
+    int total = 28 + len;
+    uint32_t flags = ((uint32_t)++air_id << 16) | (iface << 12) | (set ? 2u : 0u);
+    memset(frame, 0, sizeof(frame));
+    frame[0] = (uint8_t)total; frame[1] = (uint8_t)(total >> 8);
+    frame[2] = (uint8_t)~total; frame[3] = (uint8_t)(~total >> 8);
+    frame[4] = air_seq++; frame[7] = 12;
+    memcpy(frame + 12, &cmd, 4);
+    memcpy(frame + 16, &len, 4);
+    memcpy(frame + 20, &flags, 4);
+    memcpy(frame + 28, data, (size_t)len);
+    if (!air_send(frame, total)) return 0;
+    int got = air_next();
+    return got >= 28 && (air_frame[5] & 0xF) == 0 && air_frame[22] == (uint8_t)air_id &&
+           air_frame[23] == (uint8_t)(air_id >> 8);
+}
+static int air_set32(uint32_t cmd, uint32_t value) { return air_command(cmd, 1, 0, &value, 4); }
+
+static int air_iovar(int set, const char *name, const void *data, int len) {
+    uint8_t value[128];
+    int n = (int)strlen(name) + 1;
+    memset(value, 0, sizeof(value));
+    memcpy(value, name, (size_t)n);
+    if (len) memcpy(value + n, data, (size_t)len);
+    return air_command(set ? 263 : 262, set, 0, value, n + len);
+}
+
+/* The next event must be `type` with its status, reason and flags. */
+static int air_event(uint32_t type, uint32_t status, uint32_t reason, uint32_t flags) {
+    int len = air_next();
+    if (len < 74 || (air_frame[5] & 0xF) != 1) {
+        printf("(no event %u, length %d) ", type, len);
+        return 0;
+    }
+    uint32_t got_flags = (uint32_t)air_frame[44] << 8 | air_frame[45];
+    if (air_be32(46) == type && air_be32(50) == status && air_be32(54) == reason &&
+        got_flags == flags && air_frame[88] == 0) return 1;
+    printf("(event %u status %u reason %u flags %u for %u/%u/%u/%u) ", air_be32(46), air_be32(50),
+           air_be32(54), got_flags, type, status, reason, flags);
+    return 0;
+}
+
+/* The board: the chip has its supply, the bus talks in 32-bit little-endian words. */
+static void air_begin(const char *key) {
+    gspi_begin(7);
+    cyw43_host_scan_only(1);
+    cyw43_host_power(0);
+    cyw43_host_power(1);
+    cyw43_host_set_ap("Jumperly", 8, key, (int)strlen(key), air_bssid, 6, -40);
+    air_seq = 0;
+    air_id = 0;
+    uint32_t tx[2] = { gspi_swap16(gspi_cmd(1, 0, 0x00, 4)), gspi_swap16(0x000304B1) }, rx[1];
+    gspi_transfer(0, tx, 2, rx, 1);
+    cyw43_host_air(1000000);
+    if (!air_set32(2, 0)) printf("(WLC_UP failed) ");
+}
+
+/* The commands of cyw43_ll_wifi_join() up to the name of the network. */
+static int air_security(uint32_t wsec, uint32_t wpa_auth, const char *key) {
+    uint32_t none[2] = {0, 5000};
+    uint8_t pmk[68];
+    if (!air_set32(134, wsec) || !air_iovar(1, "bsscfg:sup_wpa_tmo", none, 8)) return 0;
+    if (key) {
+        memset(pmk, 0, sizeof(pmk));
+        pmk[0] = (uint8_t)strlen(key); pmk[2] = 1;
+        memcpy(pmk + 4, key, strlen(key));
+        if (!air_command(268, 1, 0, pmk, 68)) return 0;
+    }
+    return air_set32(20, 1) && air_set32(22, 0) && air_set32(165, wpa_auth);
+}
+static int air_ssid(const char *ssid) {
+    uint8_t name[36];
+    memset(name, 0, sizeof(name));
+    name[0] = (uint8_t)strlen(ssid);
+    memcpy(name + 4, ssid, strlen(ssid));
+    return air_command(26, 1, 0, name, 36);
+}
+
+/* Associated at 1.646 s, with the key at 1.659 s; what follows is read at 1.7 s. */
+static int air_joined(int secured) {
+    cyw43_host_air(1640000);
+    if (!air_event(87, 0, 0, 0) || !air_event(3, 0, 0, 0)) return 0;
+    cyw43_host_air(1645000);
+    if (!air_event(88, 0, 0, 0)) return 0;
+    cyw43_host_air(1646000);
+    if (!air_event(7, 0, 0, 0) || !air_event(16, 0, 0, 1)) return 0;
+    cyw43_host_air(1658999);
+    if (air_next()) return 0;
+    cyw43_host_air(1659000);
+    if (secured && !air_event(46, 6, 0, 0)) return 0;
+    cyw43_host_air(1699999);
+    if (air_next()) return 0;
+    cyw43_host_air(1700000);
+    return air_event(1, 0, 0, 0) && air_event(0, 0, 0, 0) && !air_next();
+}
+
+/* An Ethernet frame of the station, 60 bytes, the last one with `mark`. */
+static int air_eth(uint8_t itf, uint8_t mark) {
+    uint8_t frame[80];
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 78; frame[2] = (uint8_t)~78; frame[3] = 0xFF;
+    frame[4] = air_seq++; frame[5] = 2; frame[7] = 14;
+    frame[14] = 0x20; frame[16] = itf;
+    memset(&frame[18], 0xFF, 6);
+    memcpy(&frame[24], cyw43.mac_addr, 6);
+    frame[30] = 0x08; frame[31] = 0x00;
+    frame[77] = mark;
+    return air_send(frame, 78);
+}
+
+static void air_run_open(void) {
+    air_begin("");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_ssid("Jumperly"), "the commands of a join");
+    cyw43_host_air(1639999);
+    ASSERT_EQ(0, air_next(), "the chip looks for the network first");
+    ASSERT_EQ(0, cyw43_host_link(), "nothing yet");
+    ASSERT_TRUE(air_joined(0), "the events of an open network");
+    ASSERT_EQ(2, cyw43_host_link(), "frames pass");
+    ASSERT_EQ(0, cyw43_host_probe(NULL, 0), "no unknown network");
+    PASS();
+}
+
+static void air_run_wpa2(void) {
+    static const uint8_t mac[6] = {0x28, 0xCD, 0xC1, 0x00, 0x00, 0x07};
+    cyw43_set_mac(mac);
+    air_begin("password");
+    ASSERT_TRUE(air_iovar(0, "cur_etheraddr", "\0\0\0\0\0", 6), "the query of the MAC");
+    ASSERT_TRUE(!memcmp(air_frame + 28, mac, 6), "the MAC of this board");
+    ASSERT_TRUE(air_security(4, 0x80, "password") && air_ssid("Jumperly"), "the commands of a join");
+    ASSERT_TRUE(air_joined(1), "the events of a network with a password");
+    ASSERT_EQ(2, cyw43_host_link(), "frames pass");
+    /* What a program asks about its network. */
+    ASSERT_TRUE(air_command(127, 0, 0, "\0\0\0", 4), "the query of the RSSI");
+    ASSERT_EQ((uint32_t)-40, air_le32(28), "the strength of the signal");
+    ASSERT_TRUE(air_command(23, 0, 0, "\0\0\0\0\0", 6), "the query of the BSSID");
+    ASSERT_TRUE(!memcmp(air_frame + 28, air_bssid, 6), "the access point");
+    ASSERT_EQ(0, cyw43_host_refusal(), "that refuses nobody");
+    ASSERT_TRUE(air_command(29, 0, 0, "\0\0\0\0\0\0\0\0\0\0\0", 12), "the query of the channel");
+    ASSERT_EQ(6, air_le32(28), "its channel");
+    ASSERT_TRUE(air_command(25, 0, 0, "", 0), "the query of the name");
+    ASSERT_TRUE(air_le32(28) == 8 && !memcmp(air_frame + 32, "Jumperly", 8), "its name");
+    PASS();
+}
+
+/* WPA2/WPA3 of a program (SAE, with a key for WPA2) joins a WPA2 network, SAE alone does not. */
+static void air_run_wpa3(void) {
+    air_begin("password");
+    ASSERT_TRUE(air_security(4, 0x40000, "password") && air_ssid("Jumperly"), "WPA2 or WPA3");
+    ASSERT_TRUE(air_joined(1), "joined");
+    air_begin("password");
+    ASSERT_TRUE(air_security(4, 0x40000, NULL) && air_ssid("Jumperly"), "WPA3 alone");
+    cyw43_host_air(1640000);
+    ASSERT_TRUE(air_event(23, 0, 1, 0) && air_event(0, 1, 0, 0), "refused");
+    PASS();
+}
+
+static void air_run_no_network(void) {
+    char probe[34];
+    air_begin("");
+    uint32_t probes = cyw43_host_probe(NULL, 0);
+    ASSERT_TRUE(air_security(4, 0x80, "secret12") && air_ssid("HomeNet"), "the commands of a join");
+    cyw43_host_air(1639999);
+    ASSERT_EQ(0, air_next(), "the chip looks for the network first");
+    cyw43_host_air(1640000);
+    ASSERT_TRUE(air_event(0, 3, 0, 0), "SET_SSID: no networks");
+    cyw43_host_air(5000000);
+    ASSERT_EQ(0, air_next(), "and nothing more");
+    ASSERT_EQ(probes + 1, cyw43_host_probe(probe, sizeof(probe)), "the host hears of it");
+    ASSERT_TRUE(!strcmp(probe, "HomeNet"), "with the name");
+    ASSERT_EQ(0, cyw43_host_refusal(), "nobody was there to refuse");
+    /* The name counts byte by byte. */
+    ASSERT_TRUE(air_ssid("jumperly"), "another case");
+    cyw43_host_air(5640000);
+    ASSERT_TRUE(air_event(0, 3, 0, 0), "is another network");
+    PASS();
+}
+
+/* An open program and a network with a password, and the reverse (cyw43-driver, issue 175). */
+static void air_run_mismatch(void) {
+    air_begin("password");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_ssid("Jumperly"), "without a password");
+    cyw43_host_air(1639999);
+    ASSERT_EQ(0, cyw43_host_refusal(), "the chip looks for the network first");
+    cyw43_host_air(1640000);
+    ASSERT_TRUE(air_event(23, 0, 1, 0) && air_event(0, 1, 0, 0), "PRUNE, then SET_SSID failed");
+    ASSERT_EQ(0, air_next(), "nothing more");
+    ASSERT_EQ(2, cyw43_host_refusal(), "the host hears that the network has a password");
+    ASSERT_EQ(0, cyw43_host_refusal(), "once for each attempt");
+    air_begin("");
+    ASSERT_TRUE(air_security(4, 0x80, "password") && air_ssid("Jumperly"), "with one");
+    cyw43_host_air(1640000);
+    ASSERT_TRUE(air_event(23, 0, 1, 0) && air_event(0, 1, 0, 0), "the same");
+    ASSERT_EQ(1, cyw43_host_refusal(), "the network is open");
+    ASSERT_EQ(0, cyw43_host_link(), "not joined");
+    PASS();
+}
+
+/* The access point repeats its first message of the key exchange for 3.1 s and sends the station
+ * away (hostapd, reason 15). The chip tries again by itself. */
+static void air_run_wrong_key(void) {
+    air_begin("password");
+    ASSERT_TRUE(air_security(4, 0x80, "passw0rd") && air_ssid("Jumperly"), "another password");
+    ASSERT_TRUE(air_joined(0), "associated, without the key");
+    ASSERT_EQ(1, cyw43_host_link(), "no frames pass");
+    ASSERT_TRUE(air_eth(0, 1), "a frame of the station");
+    ASSERT_EQ(0, cyw43_host_eth_tx(air_frame, sizeof(air_frame)), "goes nowhere");
+    cyw43_host_air(4745999);
+    ASSERT_EQ(0, air_next(), "3.1 s from the association");
+    ASSERT_EQ(0, cyw43_host_refusal(), "nobody knows yet");
+    cyw43_host_air(4746000);
+    ASSERT_EQ(3, cyw43_host_refusal(), "the host hears of the password");
+    ASSERT_TRUE(air_event(46, 8, 14, 0), "PSK_SUP: sent away while it waited for the key");
+    ASSERT_TRUE(air_event(6, 0, 15, 0), "DEAUTH_IND, the 4-way handshake timed out");
+    ASSERT_TRUE(air_event(16, 0, 2, 0), "the link is down");
+    ASSERT_EQ(0, cyw43_host_link(), "not joined");
+    cyw43_host_air(5385999);
+    ASSERT_EQ(0, air_next(), "a new search");
+    cyw43_host_air(5386000);
+    ASSERT_TRUE(air_event(87, 0, 0, 0) && air_event(3, 0, 0, 0), "and a new attempt");
+    ASSERT_TRUE(air_command(52, 1, 0, "", 0), "WLC_DISASSOC ends it");
+    cyw43_host_air(20000000);
+    ASSERT_EQ(0, air_next(), "for good");
+    /* The supplicant of a program with a shorter patience gives up first. */
+    uint32_t patience[2] = {0, 2500};
+    air_begin("password");
+    ASSERT_TRUE(air_security(4, 0x80, "passw0rd"), "another password");
+    ASSERT_TRUE(air_iovar(1, "bsscfg:sup_wpa_tmo", patience, 8) && air_ssid("Jumperly"), "2.5 s");
+    ASSERT_TRUE(air_joined(0), "associated, without the key");
+    cyw43_host_air(4145999);
+    ASSERT_EQ(0, air_next(), "2.5 s from the association");
+    cyw43_host_air(4146000);
+    ASSERT_TRUE(air_event(46, 8, 15, 0) && air_event(46, 8, 14, 0), "a timeout, then the end");
+    ASSERT_EQ(3, cyw43_host_refusal(), "the same for the host");
+    ASSERT_TRUE(air_event(16, 0, 2, 0) && !air_next(), "the link is down");
+    PASS();
+}
+
+static void air_run_frames(void) {
+    uint8_t out[1600], in[64];
+    air_begin("");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_ssid("Jumperly"), "the commands of a join");
+    ASSERT_TRUE(air_eth(0, 1), "a frame before the network");
+    ASSERT_EQ(0, cyw43_host_eth_tx(out, sizeof(out)), "goes nowhere");
+    cyw43_host_air(1648999);
+    ASSERT_TRUE(air_eth(0, 2), "right after the link");
+    ASSERT_EQ(0, cyw43_host_eth_tx(out, sizeof(out)), "is lost, as on real boards");
+    cyw43_host_air(1649000);
+    ASSERT_TRUE(air_eth(0, 3) && air_eth(1, 4) && air_eth(0, 5), "3 ms later");
+    ASSERT_EQ(60, cyw43_host_eth_tx(out, sizeof(out)), "passes");
+    ASSERT_EQ(3, out[59], "the first one");
+    ASSERT_TRUE(!memcmp(out + 6, cyw43.mac_addr, 6), "from the MAC of the station");
+    ASSERT_EQ(60, cyw43_host_eth_tx(out, sizeof(out)), "the next one");
+    ASSERT_EQ(5, out[59], "and not that of the own access point");
+    ASSERT_EQ(0, cyw43_host_eth_tx(out, sizeof(out)), "no more");
+    while (air_next() > 0) {}
+    /* A frame for the station. */
+    memset(in, 0, sizeof(in));
+    memcpy(in, cyw43.mac_addr, 6);
+    in[12] = 0x08; in[63] = 0x5A;
+    ASSERT_EQ(1, cyw43_host_eth_rx(in, 64), "the chip takes a frame");
+    ASSERT_EQ(18 + 64, air_next(), "and gives it to the host");
+    ASSERT_EQ(2, air_frame[5] & 0xF, "in the channel of data");
+    ASSERT_EQ(0, air_frame[16], "of the station");
+    ASSERT_TRUE(!memcmp(air_frame + 18, in, 64), "as it came");
+    int taken = 0;
+    while (taken < 40 && cyw43_host_eth_rx(in, 64)) taken++;
+    ASSERT_TRUE(taken >= 16 && taken < 28, "the chip has room for some frames, and for events");
+    ASSERT_TRUE(air_command(52, 1, 0, "", 0) == 0, "the answer waits behind them");
+    int more = 0;
+    while (air_next() > 0) more++;
+    ASSERT_TRUE(more >= taken - 1, "every frame arrives");
+    ASSERT_EQ(0, cyw43_host_eth_rx(in, 64), "a station that has left takes none");
+    PASS();
+}
+
+static void air_run_leave(void) {
+    air_begin("");
+    ASSERT_TRUE(air_command(52, 1, 0, "", 0), "nothing to leave");
+    ASSERT_EQ(0, air_next(), "no event");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_ssid("Jumperly") && air_joined(0), "joined");
+    ASSERT_TRUE(air_command(52, 1, 0, "", 0), "WLC_DISASSOC");
+    ASSERT_TRUE(air_event(11, 0, 0, 0) && air_event(16, 0, 2, 0) && !air_next(), "left");
+    ASSERT_EQ(0, cyw43_host_link(), "not joined");
+    /* A new join takes the old link down and goes its way. */
+    cyw43_host_air(1000000);
+    ASSERT_TRUE(air_ssid("Jumperly") && air_joined(0), "joined again");
+    cyw43_host_air(1000000);
+    ASSERT_TRUE(air_ssid("Jumperly") && air_event(16, 0, 2, 0) && air_joined(0), "and again");
+    /* Without its supply the chip forgets the network. */
+    cyw43_host_air(1000000);
+    ASSERT_TRUE(air_ssid("Jumperly") && air_event(16, 0, 2, 0), "a join");
+    cyw43_host_power(0);
+    ASSERT_EQ(-1, cyw43_host_link(), "off");
+    cyw43_host_power(1);
+    cyw43_host_air(3000000);
+    ASSERT_EQ(-1, cyw43_host_link(), "and nothing goes on");
+    PASS();
+}
+
+/* The program may use the chip for the LED of the board only: its Wi-Fi is off until WLC_UP. */
+static void air_run_up(void) {
+    air_begin("");
+    ASSERT_EQ(0, cyw43_host_link(), "on, not joined");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_ssid("Jumperly") && air_joined(0), "joined");
+    ASSERT_EQ(2, cyw43_host_link(), "joined");
+    ASSERT_TRUE(air_set32(3, 0), "WLC_DOWN");
+    ASSERT_EQ(-1, cyw43_host_link(), "off: the network is gone too");
+    ASSERT_TRUE(air_event(16, 0, 2, 0) && !air_next(), "the link is down");
+    ASSERT_TRUE(air_set32(2, 0), "WLC_UP");
+    ASSERT_EQ(0, cyw43_host_link(), "on again");
+    PASS();
+}
+
+/* cyw43_wifi_join() with the BSSID of an access point goes by the iovar "join". */
+static void air_run_bssid(void) {
+    uint8_t join[4 + 32 + 20 + 14];
+    memset(join, 0, sizeof(join));
+    join[0] = 8;
+    memcpy(join + 4, "Jumperly", 8);
+    memcpy(join + 56, air_bssid, 6);
+    air_begin("");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_iovar(1, "join", join, sizeof(join)), "a join");
+    ASSERT_TRUE(air_joined(0), "the same way");
+    join[56 + 5] ^= 0x40;
+    air_begin("");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_iovar(1, "join", join, sizeof(join)), "another one");
+    cyw43_host_air(1640000);
+    ASSERT_TRUE(air_event(0, 3, 0, 0), "is not there");
+    /* On a channel that the program names there is less to look for. */
+    join[56 + 5] ^= 0x40;
+    join[64] = 1; join[68] = 6; join[69] = 0x10;
+    air_begin("");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_iovar(1, "join", join, sizeof(join)), "a channel");
+    cyw43_host_air(1050000);
+    ASSERT_TRUE(air_event(87, 0, 0, 0), "one channel of thirteen");
+    PASS();
+}
+
+/* 0.74 s for the 13 channels (Adafruit WipperSnapper, PR 1122); a network answers on its own. */
+static void air_run_scan(void) {
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    request[0] = 1; request[4] = 1;
+    air_begin("password");
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan");
+    cyw43_host_air(1000000 + 740000 * 5 / 13);
+    ASSERT_EQ(0, air_next(), "channel 6 is not there yet");
+    cyw43_host_air(1000000 + 740000 * 6 / 13);
+    ASSERT_TRUE(air_event(69, 8, 0, 0), "a result");
+    ASSERT_TRUE(!memcmp(air_frame + 88 + 2 + 12 + 8, air_bssid, 6), "the access point");
+    ASSERT_TRUE(!memcmp(air_frame + 88 + 2 + 12 + 19, "Jumperly", 8), "its name");
+    ASSERT_EQ(0, air_next(), "one network");
+    cyw43_host_air(1739999);
+    ASSERT_EQ(0, air_next(), "not over yet");
+    cyw43_host_air(1740000);
+    ASSERT_TRUE(air_event(69, 0, 0, 0) && !air_next(), "the end");
+    /* The scan for one name. */
+    request[8] = 5;
+    memcpy(request + 12, "Other", 5);
+    cyw43_host_air(2000000);
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan for a name");
+    cyw43_host_air(2740000);
+    ASSERT_TRUE(air_event(69, 0, 0, 0) && !air_next(), "finds only that one");
+    PASS();
+}
+
+/* The networks around the board are heard on their channels, and nobody joins them. */
+static void air_run_around(void) {
+    static const uint8_t home[6] = {2, 1, 2, 3, 4, 5}, cafe[6] = {2, 9, 8, 7, 6, 5};
+    uint8_t request[64];
+    memset(request, 0, sizeof(request));
+    request[0] = 1; request[4] = 1;
+    air_begin("");
+    cyw43_host_around("Home", 4, home, 11, -61, 1);
+    cyw43_host_around("Cafe", 4, cafe, 1, -72, 0);
+    cyw43_host_around("Japan", 5, cafe, 14, -50, 0);
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan");
+    cyw43_host_air(1000000 + 740000 * 1 / 13);
+    ASSERT_TRUE(air_event(69, 8, 0, 0), "channel 1");
+    ASSERT_TRUE(!memcmp(air_frame + 88 + 2 + 12 + 8, cafe, 6), "the BSSID");
+    ASSERT_TRUE(!memcmp(air_frame + 88 + 2 + 12 + 18, "\4Cafe", 5), "the name");
+    ASSERT_EQ(-72, (int16_t)(air_frame[88 + 2 + 12 + 78] | air_frame[88 + 2 + 12 + 79] << 8), "dBm");
+    ASSERT_EQ(0, air_frame[88 + 2 + 12 + 16] & 0x10, "open");
+    ASSERT_EQ(0, air_next(), "the others are not there yet");
+    cyw43_host_air(1000000 + 740000 * 6 / 13);
+    ASSERT_TRUE(air_event(69, 8, 0, 0), "channel 6");
+    ASSERT_TRUE(!memcmp(air_frame + 88 + 2 + 12 + 18, "\x08Jumperly", 9), "the access point");
+    cyw43_host_air(1740000);
+    ASSERT_TRUE(air_event(69, 8, 0, 0), "channel 11");
+    ASSERT_TRUE(!memcmp(air_frame + 88 + 2 + 12 + 18, "\4Home", 5), "the network with a password");
+    ASSERT_EQ(0x10, air_frame[88 + 2 + 12 + 16] & 0x10, "protected");
+    ASSERT_TRUE(air_event(69, 0, 0, 0) && !air_next(), "the chip does not listen on channel 14");
+    /* A scan for one name, and a join: they hear it, but it is too far away. */
+    request[8] = 4;
+    memcpy(request + 12, "Home", 4);
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan for a name");
+    cyw43_host_air(2480000);
+    ASSERT_TRUE(air_event(69, 8, 0, 0) && air_event(69, 0, 0, 0) && !air_next(), "one network");
+    ASSERT_TRUE(air_security(4, 0x80, "password") && air_ssid("Home"), "a join");
+    cyw43_host_air(3120000);
+    ASSERT_TRUE(air_event(0, 3, 0, 0), "no network to join");
+    /* What is told next while a scan runs: the old networks are gone. */
+    request[8] = 0;
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan");
+    cyw43_host_around(NULL, 0, home, 0, 0, 0);
+    cyw43_host_air(4000000);
+    ASSERT_TRUE(air_event(69, 8, 0, 0) && air_event(69, 0, 0, 0) && !air_next(), "only its own");
+    /* More of them than the chip has room for: each arrives once there is some. */
+    char name[8];
+    for (int i = 0; i < 40; i++) {
+        snprintf(name, sizeof(name), "net%02d", i);
+        cyw43_host_around(name, 5, home, 1 + i % 13, -80, 0);
+    }
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan");
+    int seen = 0;
+    cyw43_host_air(5000000);
+    for (int i = 0; i < 60 && air_next() > 0; i++) {
+        if (air_be32(50) == 8) seen++;
+        cyw43_host_air(5000000);
+    }
+    cyw43_host_around(NULL, 0, home, 0, 0, 0);
+    ASSERT_EQ(33, seen, "32 networks and the access point");
+    ASSERT_EQ(0, air_be32(50), "and the end after them");
+    PASS();
+}
+
+/* The own access point of the board comes up; nobody else is there, and it does not hear itself. */
+static void air_run_own_ap(void) {
+    uint8_t name[40], up[8] = {1, 0, 0, 0, 1, 0, 0, 0}, request[64];
+    memset(name, 0, sizeof(name));
+    memset(request, 0, sizeof(request));
+    name[0] = 1; name[4] = 4;
+    memcpy(name + 8, "Pico", 4);
+    request[0] = 1; request[4] = 1;
+    air_begin("");
+    ASSERT_TRUE(air_iovar(1, "bsscfg:ssid", name, sizeof(name)), "its name");
+    /* The key of the own access point is not the one of the station. */
+    ASSERT_TRUE(air_command(268, 1, 1, "\4\0\1\0abcd", 8), "its key");
+    ASSERT_TRUE(air_iovar(1, "bss", up, 8), "up");
+    ASSERT_TRUE(air_next() > 0 && air_frame[49] == 0 && air_frame[88] == 1, "SET_SSID of the AP");
+    ASSERT_TRUE(air_next() > 0 && air_frame[49] == 16 && air_frame[88] == 1, "LINK of the AP");
+    ASSERT_TRUE(air_iovar(1, "escan", request, sizeof(request)), "a scan");
+    cyw43_host_air(1740000);
+    ASSERT_TRUE(air_event(69, 8, 0, 0) && air_event(69, 0, 0, 0) && !air_next(), "one network");
+    ASSERT_TRUE(air_security(0, 0, NULL) && air_ssid("Pico"), "a join to itself");
+    cyw43_host_air(2380000);
+    ASSERT_TRUE(air_event(0, 3, 0, 0), "finds nothing");
+    PASS();
+}
+
+/* The chip answers the bus only with its supply, and later tests know no host board. */
+static void air_run(void (*body)(void)) {
+    static const uint8_t mac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE};
+    dma_init();
+    dma_set_paced(0);
+    body();
+    cyw43_host_set_ap(NULL, 0, NULL, 0, air_bssid, 0, 0);
+    cyw43_host_scan_only(0);
+    cyw43_host_power(1);
+    cyw43_set_mac(mac);
+    cyw43.enabled = 0;
+    cyw43_init();
+}
+
+TEST(test_cyw43_host_open_network) { air_run(air_run_open); }
+TEST(test_cyw43_host_wpa2) { air_run(air_run_wpa2); }
+TEST(test_cyw43_host_wpa3) { air_run(air_run_wpa3); }
+TEST(test_cyw43_host_no_network) { air_run(air_run_no_network); }
+TEST(test_cyw43_host_mismatch) { air_run(air_run_mismatch); }
+TEST(test_cyw43_host_wrong_key) { air_run(air_run_wrong_key); }
+TEST(test_cyw43_host_frames) { air_run(air_run_frames); }
+TEST(test_cyw43_host_leave) { air_run(air_run_leave); }
+TEST(test_cyw43_host_up) { air_run(air_run_up); }
+TEST(test_cyw43_host_bssid) { air_run(air_run_bssid); }
+TEST(test_cyw43_host_scan) { air_run(air_run_scan); }
+TEST(test_cyw43_host_around) { air_run(air_run_around); }
+TEST(test_cyw43_host_own_ap) { air_run(air_run_own_ap); }
+
+/* ========================================================================
  * PIO cycle by cycle, as the data sheets have it: RP2040 chapter 3, RP2350
  * chapter 11
  * ======================================================================== */
@@ -13703,6 +14229,21 @@ CHIP_TEST(test_flash_windows_rp2350, ON_RP2350) {
     PASS();
 }
 
+/* Every board has a number of its own: the flash of an RP2040 board, the chip of an RP2350 one */
+CHIP_TEST(test_board_number, ON_RP2350) {
+    set_board_number(3);
+    uint32_t rows = mem_read32(RP2350_OTP_DATA_BASE), raw = mem_read32(RP2350_OTP_DATA_BASE + 0x4000);
+    cpu.r[0] = RAM_BASE + 0x100; cpu.r[1] = 9; cpu.r[2] = 1;
+    cpu.r[15] = 0x07C8;
+    rom_intercept(0x07C8);
+    uint32_t low = mem_read32(RAM_BASE + 0x108);
+    set_board_number(1);
+    ASSERT_EQ(0x23500003u, rows, "CHIPID0 and CHIPID1");
+    ASSERT_EQ(3, raw, "raw: a row a word");
+    ASSERT_EQ(0x23500003u, low, "the boot ROM tells the same");
+    PASS();
+}
+
 /* RP2350 datasheet 13.1 and 13.10 */
 CHIP_TEST(test_otp_rows, ON_RP2350) {
     ASSERT_EQ(0x23500001u, mem_read32(RP2350_OTP_DATA_BASE), "CHIPID0 and CHIPID1, two rows a word");
@@ -15432,6 +15973,10 @@ CHIP_TEST(test_ssi_flash_commands, ON_RP2040) {
     ASSERT_TRUE(got[1] == 0xEF && got[2] == 0x40 && got[3] == 0x15, "W25Q16JV");
     ASSERT_TRUE(ssi_command((const uint8_t[13]){ 0x4B }, got, 13), "the unique ID comes");
     ASSERT_TRUE(!memcmp(got + 5, "PEMU01\0\1", 8), "after four dummy bytes");
+    set_board_number(0x102);
+    int whole = ssi_command((const uint8_t[13]){ 0x4B }, got, 13);
+    set_board_number(1);
+    ASSERT_TRUE(whole && !memcmp(got + 5, "PEMU01\1\2", 8), "another board has another one");
     ASSERT_TRUE(ssi_command((const uint8_t[6]){ 0x90 }, got, 6), "manufacturer and device");
     ASSERT_TRUE(got[3] == 0 && got[4] == 0xEF && got[5] == 0x14, "after an address");
     for (int i = 0; i < 8; i++) cpu.flash[0x12345u + i] = (uint8_t)(0xA0 + i);
@@ -17099,6 +17644,19 @@ int main(void) {
     RUN_TEST(test_cyw43_gspi_pico_sdk_dma);
     RUN_TEST(test_cyw43_gspi_embassy_dma);
     RUN_TEST(test_cyw43_bus_credit);
+    RUN_TEST(test_cyw43_host_open_network);
+    RUN_TEST(test_cyw43_host_wpa2);
+    RUN_TEST(test_cyw43_host_wpa3);
+    RUN_TEST(test_cyw43_host_no_network);
+    RUN_TEST(test_cyw43_host_mismatch);
+    RUN_TEST(test_cyw43_host_wrong_key);
+    RUN_TEST(test_cyw43_host_frames);
+    RUN_TEST(test_cyw43_host_leave);
+    RUN_TEST(test_cyw43_host_up);
+    RUN_TEST(test_cyw43_host_bssid);
+    RUN_TEST(test_cyw43_host_scan);
+    RUN_TEST(test_cyw43_host_around);
+    RUN_TEST(test_cyw43_host_own_ap);
     RUN_TEST(test_pio_rest_keeps_the_clock_phase);
     RUN_TEST(test_pio_rest_wakes_on_pins_and_flags);
     RUN_TEST(test_pio_forced_out_of_irq_wait);
@@ -17348,6 +17906,7 @@ int main(void) {
     RUN_TEST(test_narrow_writes_rp2350);
     RUN_TEST(test_flash_windows_rp2350);
     RUN_TEST(test_otp_rows);
+    RUN_TEST(test_board_number);
     RUN_TEST(test_i2c_abort_holds_the_fifo);
     RUN_TEST(test_rtc_alarm);
     RUN_TEST(test_always_on_timer);

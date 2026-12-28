@@ -139,11 +139,13 @@ typedef struct __attribute__((packed)) {
 #define WLC_GET_BSSID       23
 #define WLC_GET_SSID        25
 #define WLC_SET_SSID        26
+#define WLC_GET_CHANNEL     29
 #define WLC_SET_CHANNEL     30
 #define WLC_DISASSOC        52
 #define WLC_SET_PASSIVE_SCAN 49
 #define WLC_SET_PM          86
 #define WLC_SET_GMODE       110
+#define WLC_GET_RSSI        127
 #define WLC_SET_WSEC        134
 #define WLC_SET_BAND        142
 #define WLC_SET_WPA_AUTH    165
@@ -156,12 +158,19 @@ typedef struct __attribute__((packed)) {
 /* ======================================================================== */
 
 #define CYW43_EV_SET_SSID       0
+#define CYW43_EV_JOIN            1
 #define CYW43_EV_AUTH            3
 #define CYW43_EV_DEAUTH         5
+#define CYW43_EV_DEAUTH_IND      6
+#define CYW43_EV_ASSOC           7
+#define CYW43_EV_LEFT            11  /* WLC_E_DISASSOC, of the station itself */
 #define CYW43_EV_DISASSOC        12
 #define CYW43_EV_LINK            16
+#define CYW43_EV_PRUNE           23
 #define CYW43_EV_PSK_SUP         46
 #define CYW43_EV_ESCAN_RESULT    69
+#define CYW43_EV_ASSOC_REQ_IE    87
+#define CYW43_EV_ASSOC_RESP_IE   88
 #define CYW43_STATUS_PARTIAL     8
 
 /* Event status codes */
@@ -188,6 +197,7 @@ typedef struct __attribute__((packed)) {
 
 #define CYW43_MAX_SCAN_RESULTS  8
 #define CYW43_MAX_SSID_LEN     32
+#define CYW43_MAX_KEY_LEN      64
 #define CYW43_MAC_LEN           6
 #define CYW43_MAX_FRAME_SIZE   2048
 #define CYW43_RX_QUEUE_SIZE    32
@@ -305,10 +315,6 @@ typedef struct {
     /* WiFi state */
     int wifi_state;
     int connect_pending_id;
-    /* 1 when the pending SET_SSID names a network the scan list does not
-     * have (host scan-only mode): the response pop queues SET_SSID with
-     * status 3 (no networks) instead of the join events. */
-    int connect_pending_fail;
     /* WL_GPIO levels written by the "gpioout" iovar and the bits the guest
      * has driven through it (cyw43_ll_gpio_set: mask, value). */
     uint32_t wl_gpio_out;
@@ -382,9 +388,10 @@ int cyw43_is_wifi_gpio(uint32_t gpio);
 void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth);
 
 /* Host board integration (Jumperly).
- * cyw43_host_scan_only: 1 drops the fake test APs; a scan then reports only
- *   networks the host adds and joining any other SSID fails with "no
- *   networks" (the SSID is kept for cyw43_host_probe).
+ * cyw43_host_scan_only: 1 drops the fake test APs and the fake servers; a scan
+ *   then reports only the access point of the host (cyw43_host_set_ap), and
+ *   joining any other SSID fails with "no networks" (the SSID is kept for
+ *   cyw43_host_probe).
  * cyw43_host_set_gpio_in: levels of the WL_GPIO inputs on the board (Pico W
  *   WL_GPIO2 = VBUS sense), returned by the "ccgpioin" iovar.
  * cyw43_host_gpio_state: bits 0-7 WL_GPIO output levels, bits 8-15 the
@@ -392,12 +399,38 @@ void cyw43_add_scan_result(const char *ssid, int rssi, int channel, int auth);
  * cyw43_host_power: the WL_REG_ON level; low holds the chip in reset (all
  *   state lost, as on hardware), high lets the driver bring it up again.
  * cyw43_host_probe: the number of failed joins so far; the last SSID goes
- *   to out (NUL-terminated, at most max bytes). */
+ *   to out (NUL-terminated, at most max bytes).
+ * cyw43_host_refusal: why the access point has refused the program since the last
+ *   call: 0 - it has not, 1 - the network is open and the program joins it as one
+ *   with a password, 2 - the network has a password (WPA2) and the program joins it
+ *   without one or with another security, 3 - the password is another one.
+ * cyw43_host_set_ap: the access point around the board (scan-only mode): its
+ *   name, its password ("" - open, else WPA2), BSSID, channel and the level of
+ *   its signal in dBm; no name takes it away.
+ * cyw43_host_around: one more network that a scan hears and nobody can join; no
+ *   name drops all of them.
+ * cyw43_host_air: the time of the host in us, before every run of the core: the
+ *   events of the radio come at their own time, as on a real chip.
+ * cyw43_host_link: -1 - the Wi-Fi of the chip is off (the program may use only
+ *   its GPIOs), 0 - not joined, 1 - associated, 2 - frames pass.
+ * cyw43_host_eth_tx: the next Ethernet frame of the station; its length, 0 when
+ *   there is none.
+ * cyw43_host_eth_rx: a frame for the station; 0 when the chip does not take it
+ *   (not joined, or no room until the program reads the earlier ones). */
 void cyw43_host_scan_only(int on);
 void cyw43_host_set_gpio_in(uint32_t bits);
 uint32_t cyw43_host_gpio_state(void);
 void cyw43_host_power(int on);
 uint32_t cyw43_host_probe(char *out, int max);
+void cyw43_host_set_ap(const char *ssid, int ssid_len, const char *key, int key_len,
+                       const uint8_t bssid[6], int channel, int rssi);
+void cyw43_host_around(const char *ssid, int ssid_len, const uint8_t bssid[6],
+                       int channel, int rssi, int secured);
+void cyw43_host_air(uint64_t now_us);
+int cyw43_host_link(void);
+int cyw43_host_eth_tx(uint8_t *out, int max);
+int cyw43_host_eth_rx(const uint8_t *frame, int len);
+int cyw43_host_refusal(void);
 
 /* PIO-level intercept */
 void cyw43_pio_tx_write(uint32_t val);

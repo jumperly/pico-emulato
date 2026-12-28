@@ -534,6 +534,10 @@ void xip_ssi_release_chip_select(void);
 /* That of the RP2350: flash_select_xip_read_mode() */
 void xip_qmi_select(uint32_t mode, uint32_t clkdiv);
 /* The flash chip behind them: what the interface gives CSn, a byte each way */
+/* The number of the board: the last two bytes of the flash's unique ID, and
+ * CHIPID0 of an RP2350 (1 unless the host gives another) */
+extern uint32_t board_number;
+void set_board_number(uint32_t number);
 void nor_chip_select(int low);
 uint8_t nor_exchange(uint8_t in);
 int xip_stream_dreq(void);                        /* the stream FIFO holds a word */

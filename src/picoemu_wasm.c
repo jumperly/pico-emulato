@@ -1497,6 +1497,24 @@ void picoemu_cyw43_power(int on) { cyw43_host_power(on); }
 void picoemu_cyw43_set_gpio_in(uint32_t bits) { cyw43_host_set_gpio_in(bits); }
 uint32_t picoemu_cyw43_gpio_state(void) { return cyw43_host_gpio_state(); }
 uint32_t picoemu_cyw43_probe(char *out, int max) { return cyw43_host_probe(out, max); }
+int picoemu_cyw43_refusal(void) { return cyw43_host_refusal(); }
+/* The access point around the board, the time of its air, and the Ethernet
+ * frames of the station: the host is the network behind that access point. */
+void picoemu_cyw43_set_mac(const uint8_t *mac) { cyw43_set_mac(mac); }
+void picoemu_cyw43_set_ap(const char *ssid, int ssid_len, const char *key, int key_len,
+                          const uint8_t *bssid, int channel, int rssi) {
+    cyw43_host_set_ap(ssid, ssid_len, key, key_len, bssid, channel, rssi);
+}
+void picoemu_cyw43_around(const char *ssid, int ssid_len, const uint8_t *bssid, int channel,
+                          int rssi, int secured) {
+    cyw43_host_around(ssid, ssid_len, bssid, channel, rssi, secured);
+}
+void picoemu_cyw43_air(double now_us) { cyw43_host_air((uint64_t)now_us); }
+int picoemu_cyw43_link(void) { return cyw43_host_link(); }
+int picoemu_cyw43_eth_tx(uint8_t *out, int max) { return cyw43_host_eth_tx(out, max); }
+int picoemu_cyw43_eth_rx(const uint8_t *frame, int len) { return cyw43_host_eth_rx(frame, len); }
+/* The number of the board: the unique ID of its flash, the chip id of an RP2350 */
+void picoemu_set_board_number(uint32_t number) { set_board_number(number); }
 
 /* Drain one queued frame into out[], up to maxlen. Returns frame length,
  * 0 when empty, -1 when the frame doesn't fit (retry with bigger buffer). */
