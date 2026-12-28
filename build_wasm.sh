@@ -73,7 +73,7 @@ EXPORTS='[
   "_picoemu_spimirror_pending","_picoemu_spimirror_drops","_picoemu_spimirror_pop",
   "_picoemu_spimirror_inject",
   "_picoemu_adc_set","_picoemu_adc_get","_picoemu_pwm_read","_picoemu_cycle_count",
-  "_picoemu_set_gpio_input","_picoemu_set_bootsel","_picoemu_core_halted",
+  "_picoemu_set_gpio_input","_picoemu_set_bootsel","_picoemu_core_halted","_picoemu_core_lockup",
   "_picoemu_gpio_events_pending","_picoemu_gpio_event_pop",
   "_picoemu_gpio_event_cycle","_picoemu_gpio_event_drops",
   "_picoemu_bridge_reset","_picoemu_bridge_pwm_take_dirty","_picoemu_bridge_take_watchdog_reset",

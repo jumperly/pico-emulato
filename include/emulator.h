@@ -449,6 +449,27 @@ extern uint64_t cpu_wait_end;
 uint32_t cpu_quiet_cycles(uint32_t passed);
 void cpu_reset_core(int core_id);
 int cpu_is_halted_core(int core_id);
+/* What a HardFault came from, for the host: it tells why a program stopped. */
+enum {
+    FAULT_OTHER = 0,
+    FAULT_BKPT,         /* no debugger is there */
+    FAULT_INSTRUCTION,  /* an unknown one */
+    FAULT_ARM_STATE,    /* a branch to an even address */
+    FAULT_FETCH,        /* a branch to where no code can be */
+    FAULT_NOWHERE,      /* a read or write where the chip has nothing */
+    FAULT_UNALIGNED
+};
+/* The HardFault of the running core for one of these, with its address. */
+void cpu_fault(int cause, uint32_t address);
+/* An access has failed (a FAULT_; less than 0: none is noted). The instruction
+ * that made it ends with a HardFault; an access of the host or of the DMA is no
+ * matter of the program. */
+extern int cpu_access_failed;
+void cpu_access_fault(int cause, uint32_t address);
+/* 0, or for a core in lockup the frame of the fault its HardFault handler
+ * failed in (1 when there is none), and what that fault was. */
+uint32_t cpu_lockup_frame(int core_id);
+int cpu_lockup_cause(int core_id, uint32_t *address);
 
 /* Synchronized execution */
 void dual_core_step(void);

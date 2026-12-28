@@ -243,6 +243,13 @@ static void t32_bl(uint32_t pc, uint16_t upper, uint16_t lower) {
  *        PUSH/POP (alarm-pool handler, async pump) branched to
  *        0x00000000.
  * ======================================================================== */
+/* Several words at once take word addresses only (RP2350 datasheet 3.7.4.3.2). */
+static int unaligned(uint32_t addr) {
+    if (__builtin_expect(!(addr & 3u), 1)) return 0;
+    cpu_access_fault(FAULT_UNALIGNED, addr);
+    return 1;
+}
+
 static void t32_ldst_multiple(uint32_t pc, uint16_t upper, uint16_t lower) {
     (void)pc;
     int is_db = (upper >> 8) & 1;
@@ -262,6 +269,7 @@ static void t32_ldst_multiple(uint32_t pc, uint16_t upper, uint16_t lower) {
     int      cnt     = __builtin_popcount(reglist & 0xFFFF);
     uint32_t addr    = cpu.r[Rn];
 
+    if (unaligned(addr)) return;
     if (is_db) addr -= (uint32_t)(cnt * 4);
     uint32_t base_end = addr + (uint32_t)(cnt * 4);
 
@@ -316,6 +324,7 @@ static void t32_ldrd_strd(uint32_t pc, uint16_t upper, uint16_t lower) {
     uint32_t base = cpu.r[Rn];
     uint32_t offset_addr = U ? (base + imm8) : (base - imm8);
     uint32_t addr = P ? offset_addr : base;
+    if (unaligned(addr)) return;
 
     if (L) {
         cpu.r[Rt]  = mem_read32(addr);
@@ -499,7 +508,7 @@ static void t32_dp_plain_imm(uint32_t pc, uint16_t upper, uint16_t lower) {
     if (cpu.debug_enabled)
         fprintf(stderr, "[T32] Unhandled plain-imm op5=0x%02X upper=0x%04X @ PC=0x%08X\n",
                 op5, upper, pc);
-    cpu_exception_entry(EXC_HARDFAULT);
+    cpu_fault(FAULT_INSTRUCTION, pc);
     (void)op;
 }
 
@@ -1368,6 +1377,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
         int count = lower & 0xFF; /* words */
         if (count == 0) return 1;
         uint32_t base = cpu.r[Rn];
+        if (unaligned(base)) return 1;
         uint32_t start;
         if (!P && U)       start = base;                    /* IA */
         else if (P && U)   start = base + 4;                /* IB */
@@ -1394,6 +1404,7 @@ static int t32_vfp(uint32_t pc, uint16_t upper, uint16_t lower) {
         if (!U) off = -off;
         uint32_t base = (Rn == 15) ? ((pc + 4) & ~3u) : cpu.r[Rn];
         uint32_t addr = P ? (uint32_t)((int32_t)base + off) : base;
+        if (unaligned(addr)) return 1;
         if (is64) {
             int Dd = (lower >> 12) & 0xF;
             if (Ld) {

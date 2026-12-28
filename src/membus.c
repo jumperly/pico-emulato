@@ -1440,6 +1440,17 @@ static int read_repeats(uint32_t addr) {
     return uart_match(addr) >= 0 && (reg == UART_FR || reg == UART_RIS || reg == UART_MIS);
 }
 
+/* "Unmapped address ranges raise a bus error when accessed" (2.2 of both
+ * datasheets): the segments that the bus has nothing in, and what lies behind the
+ * ROM and behind the SRAM, whose own addresses never come here. */
+static int nothing_at(uint32_t addr) {
+    switch (addr >> 28) {
+    case 0x0: return addr >= (membus_rp2350_mode ? 0x8000u : 0x4000u);
+    case 0x1: case 0x4: case 0x5: case 0xD: case 0xE: return 0;
+    default: return 1;
+    }
+}
+
 void mem_write32(uint32_t addr, uint32_t val) {
     if (__builtin_expect(gdb.active, 0))
         gdb_check_watchpoint_write(addr, 4);
@@ -1869,6 +1880,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
         return;
     }
 
+    if (nothing_at(addr)) cpu_access_fault(FAULT_NOWHERE, addr);
     if (mem_debug_unmapped)
         fprintf(stderr, "[MEM] unmapped write32: 0x%08X = 0x%08X\n", addr, val);
 }
@@ -1879,6 +1891,7 @@ void mem_write32(uint32_t addr, uint32_t val) {
  * memory with byte lanes, and the SHA-256 block gathers narrow data itself
  * (RP2350 12.13.3). */
 static void io_write_narrow(uint32_t addr, uint32_t val, unsigned bytes) {
+    if (nothing_at(addr)) cpu_access_fault(FAULT_NOWHERE, addr);
     if (usb_match(addr) && (addr & ~0x3000u) < USBCTRL_DPRAM_BASE + USBCTRL_DPRAM_SIZE) {
         uint32_t shift = (addr & 3u) * 8u;
         uint32_t mask = (bytes == 1 ? 0xFFu : 0xFFFFu) << shift;
@@ -2233,6 +2246,7 @@ uint32_t mem_read32(uint32_t addr) {
         return 0;
     }
 
+    if (nothing_at(addr)) cpu_access_fault(FAULT_NOWHERE, addr);
     if (mem_debug_unmapped)
         fprintf(stderr, "[MEM] unmapped read32: 0x%08X\n", addr);
     return 0;
@@ -2336,6 +2350,7 @@ uint16_t mem_read16(uint32_t addr) {
     /* Bramble 8a3a9c2: known 32-bit bus devices are also readable with
      * LDRH. Do not blanket-convert subword *writes* into register RMW: FIFO
      * DATA and W1C registers are not side-effect-free on read. */
+    if (nothing_at(addr)) cpu_access_fault(FAULT_NOWHERE, addr);
     uint32_t word = mem_read32(addr & ~3u);
     return (uint16_t)((word >> ((addr & 2u) * 8u)) & 0xFFFFu);
 }
@@ -2426,6 +2441,7 @@ uint8_t mem_read8(uint32_t addr) {
     /* Bramble 8a3a9c2: 8-bit reads of clocks/timer/SYSCFG/TBMAN etc.
      * must not report 0xff merely because only the 32-bit route decodes
      * their addresses. A single aligned read preserves FIFO pop counts. */
+    if (nothing_at(addr)) cpu_access_fault(FAULT_NOWHERE, addr);
     uint32_t word = mem_read32(addr & ~3u);
     return (uint8_t)((word >> ((addr & 3u) * 8u)) & 0xFFu);
 }

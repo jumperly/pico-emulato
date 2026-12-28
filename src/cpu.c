@@ -402,6 +402,9 @@ static jit_block_t *jit_compile(uint32_t pc) {
     return block;
 }
 
+static void cpu_take_access_fault(uint32_t pc);
+int cpu_access_failed = 0;
+
 /* Execute a compiled block.
  * Assumes interrupt check already done by caller.
  * Updates cpu.r[15], cpu.step_count, and calls timing_tick(). */
@@ -421,8 +424,10 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
 
         dispatch_table[instr >> 8](instr);
 
-        /* If handler or an exception changed the PC, bail out */
+        /* If handler or an exception changed the PC, or an access has failed,
+         * bail out */
         if (__builtin_expect(pc_updated || cpu.r[15] != pc, 0)) {
+            if (cpu_access_failed) cpu_take_access_fault(pc);
             total_cycles += timing_instruction_cycles(instr, cpu.r[15] != pc + 2);
             i++;
             goto done;
@@ -444,6 +449,7 @@ static void __attribute__((hot)) jit_execute(jit_block_t *block) {
         pc_updated = 0;
 
         dispatch_table[instr >> 8](instr);
+        if (__builtin_expect(cpu_access_failed, 0)) cpu_take_access_fault(pc);
 
         int branch_taken = pc_updated ? (cpu.r[15] != pc + 2) : 0;
         uint8_t base_cycles = timing_lut[instr >> 8];
@@ -1058,6 +1064,61 @@ void cpu_send_event(void) {
     for (int i = 0; i < NUM_CORES; i++) cpu_event(i);
 }
 
+/* What the last HardFault of each core came from and where it put its frame. */
+static struct { uint32_t frame, address; int cause; } hardfault[NUM_CORES];
+static uint32_t failed_address;
+
+uint32_t cpu_lockup_frame(int core_id) {
+    if (core_id < 0 || core_id >= NUM_CORES || !cores[core_id].is_halted ||
+        cores[core_id].r[15] != 0xFFFFFFFF)
+        return 0;
+    return hardfault[core_id].frame ? hardfault[core_id].frame : 1u;
+}
+
+int cpu_lockup_cause(int core_id, uint32_t *address) {
+    if (!cpu_lockup_frame(core_id)) return FAULT_OTHER;
+    *address = hardfault[core_id].address;
+    return hardfault[core_id].cause;
+}
+
+void cpu_fault(int cause, uint32_t address) {
+    if (cpu.current_irq != EXC_HARDFAULT) {
+        hardfault[get_active_core()].cause = cause;
+        hardfault[get_active_core()].address = address;
+    }
+    cpu_exception_entry(EXC_HARDFAULT);
+}
+
+void cpu_access_fault(int cause, uint32_t address) {
+    if (cpu_access_failed) return;
+    cpu_access_failed = cause;
+    failed_address = address;
+    pc_updated = 1; /* the instruction does not end as usual */
+}
+
+/* The instruction at pc has failed at the bus: precise on the Cortex-M0+, and
+ * here on the Cortex-M33 too, whose write buffer is not modelled. */
+static void cpu_take_access_fault(uint32_t pc) {
+    int cause = cpu_access_failed;
+    if (membus_rp2350_mode) {
+        nvic_state_t *ns = &nvic_states[get_active_core()];
+        if (cause == FAULT_UNALIGNED) {
+            ns->cfsr |= 1u << 24;             /* UFSR.UNALIGNED */
+        } else {
+            ns->cfsr |= 1u << 9 | 1u << 15;   /* BFSR.PRECISERR, BFARVALID */
+            ns->bfar = failed_address;
+        }
+        ns->hfsr |= 1u << 30;                 /* FORCED */
+    }
+    cpu.r[15] = pc;
+    cpu_fault(cause, failed_address);
+}
+
+static void cpu_lock_up(int core) {
+    cores[core].is_halted = 1;
+    cpu.r[15] = 0xFFFFFFFF;
+}
+
 void cpu_exception_entry(uint32_t vector_num) {
     int ac = get_active_core();
     cpu_effects++;
@@ -1095,16 +1156,7 @@ void cpu_exception_entry(uint32_t vector_num) {
             printf("[CPU] LOCKUP: double-fault (HardFault during HardFault) at PC=0x%08X\n",
                    cpu.r[15]);
         }
-        cores[ac].is_halted = 1;
-        { FILE *f = fopen("/tmp/picoemu_arena.bin", "w");
-          if (f) {
-            for (uint32_t a = 0x20004F2Cu; a < 0x20043A8Cu; a += 4) {
-              uint32_t w = mem_read32(a);
-              if (w >= 0x20043900u && w <= 0x20045000u) fprintf(f, "%08X: %08X\n", a, w);
-            }
-            fclose(f);
-          } }
-        cpu.r[15] = 0xFFFFFFFF;
+        cpu_lock_up(ac);
         return;
     }
 
@@ -1153,6 +1205,7 @@ void cpu_exception_entry(uint32_t vector_num) {
     }
 
     /* Save old xPSR (with previous IPSR), then update IPSR for the new exception */
+    cpu_access_failed = 0;
     sp -= 4; mem_write32(sp, cpu.xpsr | it | (padding << 7));
     cpu.xpsr = (cpu.xpsr & ~0x1FFu) | (vector_num & 0x1FFu);
     sp -= 4; mem_write32(sp, cpu.r[15]);
@@ -1163,6 +1216,18 @@ void cpu_exception_entry(uint32_t vector_num) {
     sp -= 4; mem_write32(sp, cpu.r[1]);
     sp -= 4; mem_write32(sp, cpu.r[0]);
 
+    if (vector_num == EXC_HARDFAULT) hardfault[ac].frame = sp;
+    if (__builtin_expect(cpu_access_failed, 0)) {
+        /* The stack pointer leads nowhere, for the HardFault as well. */
+        if (vector_num != EXC_HARDFAULT) {
+            hardfault[ac].frame = 0;
+            hardfault[ac].cause = cpu_access_failed;
+            hardfault[ac].address = failed_address;
+        }
+        cpu_access_failed = 0;
+        cpu_lock_up(ac);
+        return;
+    }
     cpu.r[13] = sp;
     cpu_select_stack(0);
 
@@ -1466,7 +1531,7 @@ void cpu_blx_write_pc(uint32_t target) {
         nvic_states[get_active_core()].hfsr |= 1u << 30;  /* FORCED */
     }
     cpu.xpsr &= ~(1u << 24);
-    cpu_exception_entry(EXC_HARDFAULT);
+    cpu_fault(FAULT_ARM_STATE, target);
     cpu.xpsr |= 1u << 24;
 }
 
@@ -1537,6 +1602,7 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
 
 __attribute__((hot)) void cpu_step(void) {
     uint32_t pc = cpu.r[15];
+    cpu_access_failed = 0;
 
     /* Fast path: most PCs are in flash (0x10000000-0x101FFFFF) */
     if (__builtin_expect(pc - FLASH_BASE < FLASH_XIP_SIZE, 1)) {
@@ -1548,6 +1614,7 @@ __attribute__((hot)) void cpu_step(void) {
         /* ROM function interception (float/double/flash) */
         if (rom_intercept(pc)) {
             cpu_effects++;
+            if (cpu_access_failed) cpu_take_access_fault(pc);
             timing_tick(4);
             return;
         }
@@ -1557,6 +1624,7 @@ __attribute__((hot)) void cpu_step(void) {
     if (membus_rp2350_mode && pc >= 0x08000000 && pc < 0x08000000 + ROM_SIZE) {
         if (rom_intercept(pc - 0x08000000)) {
             cpu_effects++;
+            if (cpu_access_failed) cpu_take_access_fault(pc);
             timing_tick(4);
             return;
         }
@@ -1573,7 +1641,7 @@ __attribute__((hot)) void cpu_step(void) {
                 printf("[CPU] HardFault: PC out of bounds (0x%08X) -> handler 0x%08X\n",
                        pc, handler);
             }
-            cpu_exception_entry(EXC_HARDFAULT);
+            cpu_fault(FAULT_FETCH, pc);
             return;
         }
         if (cpu.debug_enabled)
@@ -1705,7 +1773,9 @@ pc_valid:
             if (cpu.debug_enabled)
                 fprintf(stderr, "[CPU] Unhandled 32-bit Thumb instr: upper=0x%04X lower=0x%04X @ PC=0x%08X\n",
                        instr, instr2, pc);
-            cpu_exception_entry(EXC_HARDFAULT);
+            cpu_fault(FAULT_INSTRUCTION, pc);
+        } else if (__builtin_expect(cpu_access_failed, 0)) {
+            cpu_take_access_fault(pc);
         }
         if (__builtin_expect(trace_enabled, 0))     trace_record(pc, instr, 0);
         timing_tick(timing_instruction_cycles_32(instr, instr2));
@@ -1743,6 +1813,8 @@ pc_valid:
 
     if (!pc_updated) {
         cpu.r[15] = pc + 2;
+    } else if (__builtin_expect(cpu_access_failed, 0)) {
+        cpu_take_access_fault(pc);
     }
 
     /* Determine if a branch was taken (PC changed to something other than pc+2) */

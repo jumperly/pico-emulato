@@ -98,6 +98,8 @@ static uint32_t next_addr(uint32_t addr, int incr, int rev, uint32_t size,
 static void dma_beat(dma_channel_t *c, const dma_layout_t *l) {
     unsigned size = (c->ctrl & DMA_CTRL_DATA_SIZE_MASK) >> DMA_CTRL_DATA_SIZE_SHIFT;
     uint32_t step = 1u << (size > 2 ? 2 : size);
+    int failed = cpu_access_failed;
+    cpu_access_failed = -1; /* an error of the channel is none of the core */
     uint32_t v = step == 1 ? mem_read8(c->read_addr)
                : step == 2 ? mem_read16(c->read_addr) : mem_read32(c->read_addr);
     if (c->ctrl & l->bswap) {
@@ -107,6 +109,7 @@ static void dma_beat(dma_channel_t *c, const dma_layout_t *l) {
     if (step == 1) mem_write8(c->write_addr, (uint8_t)v);
     else if (step == 2) mem_write16(c->write_addr, (uint16_t)v);
     else mem_write32(c->write_addr, v);
+    cpu_access_failed = failed;
     unsigned ring = (c->ctrl >> l->ring_shift) & 15;
     uint32_t mask = ring ? (1u << ring) - 1 : 0xFFFFFFFFu;
     int ring_write = (c->ctrl & l->ring_sel) != 0;

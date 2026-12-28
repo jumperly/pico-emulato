@@ -1009,7 +1009,9 @@ int picoemu_step(int n_instructions) {
                 }
                 if (stop) break;
             }
-            if (cpu_is_halted_core(0) &&
+            /* On a board only the cores stand in lockup: the clocks, the
+             * peripherals and the watchdog go on until a reset. */
+            if (!host_buses && cpu_is_halted_core(0) &&
                 (ncores <= 1 || cpu_is_halted_core(1)))
                 break;
             if (power_state >= POWER_DORMANT) {
@@ -1173,7 +1175,7 @@ int picoemu_step(int n_instructions) {
             }
             if (host_bus_count || (host_buses && (picoemu_gpio_events_pending() || host_pwm_dirty)) || total >= n_instructions)
                 break;
-            if (host_buses && (global_cycle_count >= host_run_end || cpu_is_halted_core(0)))
+            if (host_buses && global_cycle_count >= host_run_end)
                 break;
         }
         cpu_leave_live();
@@ -1210,6 +1212,16 @@ int picoemu_core_halted(int core) {
     if (core < 0 || core > 1) return 1;
     if (current_arch == ARCH_RV32) return rv_cpu_is_halted(&rv_cores[core]);
     return cpu_is_halted_core(core);
+}
+
+/* Of a core in lockup: the frame of the fault that nobody handled (`what` 0, see
+ * cpu_lockup_frame()), the FAULT_ it was (1) and its address (2). */
+unsigned picoemu_core_lockup(int core, int what) {
+    uint32_t address = 0;
+    if (current_arch == ARCH_RV32) return 0;
+    if (!what) return cpu_lockup_frame(core);
+    int cause = cpu_lockup_cause(core, &address);
+    return what == 1 ? (unsigned)cause : address;
 }
 
 void picoemu_get_core_state(int core, uint32_t *pc, uint32_t *sp) {

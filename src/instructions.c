@@ -183,12 +183,21 @@ void instr_cmp_alu(uint16_t instr) {
 
 /* ============ Memory Instructions ============ */
 
+/* The Cortex-M0+ has no unaligned accesses (RP2040 datasheet, CCR); the
+ * Cortex-M33 has them for one word or halfword, not for several words (RP2350
+ * datasheet 3.7.4.3.2). */
+static inline int unaligned(uint32_t addr, uint32_t mask) {
+    if (__builtin_expect(!(addr & mask), 1) || membus_rp2350_mode) return 0;
+    cpu_access_fault(FAULT_UNALIGNED, addr);
+    return 1;
+}
+
 void instr_ldr_imm5(uint16_t instr) {
     uint8_t rd = instr & 0x07;
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t imm5 = (instr >> 6) & 0x1F;
     uint32_t addr = cpu.r[rn] + (imm5 << 2);
-    cpu.r[rd] = mem_read32(addr);
+    if (!unaligned(addr, 3)) cpu.r[rd] = mem_read32(addr);
 }
 
 void instr_str_imm5(uint16_t instr) {
@@ -196,7 +205,7 @@ void instr_str_imm5(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t imm5 = (instr >> 6) & 0x1F;
     uint32_t addr = cpu.r[rn] + (imm5 << 2);
-    mem_write32(addr, cpu.r[rd]);
+    if (!unaligned(addr, 3)) mem_write32(addr, cpu.r[rd]);
 }
 
 void instr_ldr_pc_imm8(uint16_t instr) {
@@ -225,7 +234,7 @@ void instr_str_reg_offset(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t rm = (instr >> 6) & 0x07;
     uint32_t addr = cpu.r[rn] + cpu.r[rm];
-    mem_write32(addr, cpu.r[rd]);
+    if (!unaligned(addr, 3)) mem_write32(addr, cpu.r[rd]);
 }
 
 void instr_ldr_reg_offset(uint16_t instr) {
@@ -233,12 +242,16 @@ void instr_ldr_reg_offset(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t rm = (instr >> 6) & 0x07;
     uint32_t addr = cpu.r[rn] + cpu.r[rm];
-    cpu.r[rd] = mem_read32(addr);
+    if (!unaligned(addr, 3)) cpu.r[rd] = mem_read32(addr);
 }
 
 void instr_stmia(uint16_t instr) {
     uint8_t reg_base = (instr >> 8) & 0x07;
     uint8_t rlist = instr & 0xFF;
+    if (cpu.r[reg_base] & 3) {
+        cpu_access_fault(FAULT_UNALIGNED, cpu.r[reg_base]);
+        return;
+    }
     for (int i = 0; i < 8; i++) {
         if (rlist & (1 << i)) {
             mem_write32(cpu.r[reg_base], cpu.r[i]);
@@ -251,6 +264,10 @@ void instr_ldmia(uint16_t instr) {
     uint8_t reg_base = (instr >> 8) & 0x07;
     uint8_t rlist = instr & 0xFF;
     uint32_t addr = cpu.r[reg_base];
+    if (addr & 3) {
+        cpu_access_fault(FAULT_UNALIGNED, addr);
+        return;
+    }
     int base_in_list = (rlist >> reg_base) & 1;
     for (int i = 0; i < 8; i++) {
         if (rlist & (1 << i)) {
@@ -503,7 +520,7 @@ void instr_ldrh_imm5(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t imm5 = (instr >> 6) & 0x1F;
     uint32_t addr = cpu.r[rn] + (imm5 << 1);
-    cpu.r[rd] = mem_read16(addr);
+    if (!unaligned(addr, 1)) cpu.r[rd] = mem_read16(addr);
 }
 
 void instr_ldrh_reg_offset(uint16_t instr) {
@@ -511,7 +528,7 @@ void instr_ldrh_reg_offset(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t rm = (instr >> 6) & 0x07;
     uint32_t addr = cpu.r[rn] + cpu.r[rm];
-    cpu.r[rd] = mem_read16(addr);
+    if (!unaligned(addr, 1)) cpu.r[rd] = mem_read16(addr);
 }
 
 void instr_ldrsh_reg_offset(uint16_t instr) {
@@ -519,8 +536,7 @@ void instr_ldrsh_reg_offset(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t rm = (instr >> 6) & 0x07;
     uint32_t addr = cpu.r[rn] + cpu.r[rm];
-    uint16_t value = mem_read16(addr);
-    cpu.r[rd] = sign_extend_16(value);
+    if (!unaligned(addr, 1)) cpu.r[rd] = sign_extend_16(mem_read16(addr));
 }
 
 void instr_strh_imm5(uint16_t instr) {
@@ -528,7 +544,7 @@ void instr_strh_imm5(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t imm5 = (instr >> 6) & 0x1F;
     uint32_t addr = cpu.r[rn] + (imm5 << 1);
-    mem_write16(addr, cpu.r[rd] & 0xFFFF);
+    if (!unaligned(addr, 1)) mem_write16(addr, cpu.r[rd] & 0xFFFF);
 }
 
 void instr_strh_reg_offset(uint16_t instr) {
@@ -536,7 +552,7 @@ void instr_strh_reg_offset(uint16_t instr) {
     uint8_t rn = (instr >> 3) & 0x07;
     uint8_t rm = (instr >> 6) & 0x07;
     uint32_t addr = cpu.r[rn] + cpu.r[rm];
-    mem_write16(addr, cpu.r[rd] & 0xFFFF);
+    if (!unaligned(addr, 1)) mem_write16(addr, cpu.r[rd] & 0xFFFF);
 }
 
 /* ============ Bitwise Instructions ============ */
@@ -1121,7 +1137,7 @@ void instr_bkpt(uint16_t instr) {
         return;
     }
     /* Trigger HardFault for all other BKPT */
-    cpu_exception_entry(EXC_HARDFAULT);
+    cpu_fault(FAULT_BKPT, cpu.r[15]);
     pc_updated = 1;
 }
 
@@ -1133,13 +1149,13 @@ void instr_udf(uint16_t instr) {
     (void)instr;
     if (cpu.debug_enabled)
         printf("[CPU] UDF (Undefined Instruction) at 0x%08X\n", cpu.r[15]);
-    cpu_exception_entry(EXC_HARDFAULT);
+    cpu_fault(FAULT_INSTRUCTION, cpu.r[15]);
     pc_updated = 1;
 }
 
 void instr_unimplemented(uint16_t instr) {
     if (cpu.debug_enabled)
         printf("[CPU] 0x%08X: UNIMPLEMENTED 0x%04X\n", cpu.r[15], instr);
-    cpu_exception_entry(EXC_HARDFAULT);
+    cpu_fault(FAULT_INSTRUCTION, cpu.r[15]);
     pc_updated = 1;
 }

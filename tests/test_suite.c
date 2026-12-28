@@ -3939,6 +3939,25 @@ TEST(test_double_hardfault_locks_up) {
     PASS();
 }
 
+TEST(test_lockup_tells_the_frame_of_the_fault) {
+    reset_cpu();
+    uint32_t handler = FLASH_BASE + 0x2A0;
+    install_vector_handler(EXC_HARDFAULT, handler);
+    uint16_t bkpt = 0xBE00; /* as isr_hardfault of the pico-sdk */
+    memcpy(&cpu.flash[handler - FLASH_BASE], &bkpt, sizeof(bkpt));
+    cpu.r[13] = RAM_BASE + 0x1000;
+    cpu.r[15] = 0x40000000;
+
+    cpu_step();
+    ASSERT_EQ(0, cpu_lockup_frame(0), "A core in its HardFault handler still runs");
+    cpu_step();
+    cores[0].r[15] = cpu.r[15];
+    ASSERT_EQ(RAM_BASE + 0x1000 - 32, cpu_lockup_frame(0), "The frame of the first fault");
+    ASSERT_EQ(0x40000000, mem_read32(cpu_lockup_frame(0) + 24), "It has the PC of the fault");
+    ASSERT_EQ(0, cpu_lockup_frame(1), "Core 1 waits in the boot ROM, it is not in lockup");
+    PASS();
+}
+
 TEST(test_cmn_reg) {
     reset_cpu();
     cpu.r[0] = 0xFFFFFFFF; cpu.r[1] = 1;
@@ -16120,6 +16139,130 @@ static void even_address(void) {
 CHIP_TEST(test_even_address_rp2040, ON_RP2040) { even_address(); }
 CHIP_TEST(test_even_address_rp2350, ON_RP2350) { even_address(); }
 
+/* One instruction at the start of the program with an address in R3: whether it
+ * ends in the HardFault handler, for the reason and with the frame of a fault. */
+static int access_faults(uint16_t op, uint16_t op2, uint32_t address, int cause) {
+    const uint32_t code = RAM_BASE + 0x400, fault = RAM_BASE + 0x500, stack = RAM_BASE + 0x3000;
+    uint32_t at = 0;
+    chip_begin(membus_rp2350_mode ? ON_RP2350 : ON_RP2040);
+    cpu.vtor = RAM_BASE;
+    mem_write32(RAM_BASE + 4 * EXC_HARDFAULT, fault | 1u);
+    mem_write16(fault, 0xBE00); /* bkpt: the core locks up */
+    mem_write16(code, op);
+    mem_write16(code + 2, op2);
+    cpu.r[3] = address;
+    cpu.r[13] = stack;
+    cpu.r[15] = code;
+    cpu_step();
+    if (cpu.r[15] != fault) return cpu.r[15] == code + (op >> 11 >= 0x1D ? 4u : 2u) ? 0 : -1;
+    uint32_t frame = cpu.r[13]; /* below the registers of the FPU, when it was in use */
+    cpu_step();
+    cores[0].r[15] = cpu.r[15];
+    if (cpu_lockup_frame(0) != frame) return -2;
+    if (mem_read32(frame + 24) != code) return -3;
+    if (cpu_lockup_cause(0, &at) != cause) return -4;
+    return at == address ? 1 : -5;
+}
+
+/* "Unmapped address ranges raise a bus error when accessed" (2.2 of both
+ * datasheets); a write to the ROM does nothing (2.8.1.1 and 4.1). */
+static void nothing_there(void) {
+    static const uint32_t nowhere[] = { 0x00008000, 0x20082000, 0x2FFFFFFC, 0x30000000, 0x60000000,
+                                        0x6C6C6568, 0xCCCCCCCC, 0xF0000000, 0xFFFFFFFC };
+    static const uint16_t ops[] = { 0x681A, 0x601A, 0x881A, 0x801A, 0x781A, 0x701A }; /* ldr, str, ldrh,
+                                                         * strh, ldrb and strb r2, [r3] */
+    for (unsigned i = 0; i < sizeof(nowhere) / sizeof(nowhere[0]); i++)
+        for (unsigned op = 0; op < 6; op++)
+            ASSERT_EQ(1, access_faults(ops[op], 0xBF00, nowhere[i], FAULT_NOWHERE), "nothing is there");
+    static const uint32_t there[] = { 0x00000000, 0x00000100, 0x10000100, 0x20000800, 0x20041FFC,
+                                      0x40010000, 0x50000000, 0xD0000000, 0xE000ED00 };
+    for (unsigned i = 0; i < sizeof(there) / sizeof(there[0]); i++)
+        for (unsigned op = 0; op < 6; op++)
+            ASSERT_EQ(0, access_faults(ops[op], 0xBF00, there[i], 0), "something is there");
+    /* The ROM has 16 or 32 KB. */
+    ASSERT_EQ(by_chip(1, 0), access_faults(0x681A, 0xBF00, 0x00004000, FAULT_NOWHERE), "ROM");
+}
+CHIP_TEST(test_nothing_there_rp2040, ON_RP2040) {
+    nothing_there();
+    ASSERT_EQ(1, access_faults(0x681A, 0xBF00, 0x20042000, FAULT_NOWHERE), "SRAM_END");
+    PASS();
+}
+CHIP_TEST(test_nothing_there_rp2350, ON_RP2350) {
+    nothing_there();
+    ASSERT_EQ(1, access_faults(0x681A, 0xBF00, 0x60000000, FAULT_NOWHERE), "once more");
+    ASSERT_EQ(1u << 15 | 1u << 9, mem_read32(0xE000ED28), "BFSR.BFARVALID, PRECISERR");
+    ASSERT_EQ(0x60000000, mem_read32(0xE000ED38), "BFAR");
+    ASSERT_EQ(1u << 30, mem_read32(0xE000ED2C) & 1u << 30, "HFSR.FORCED");
+    PASS();
+}
+
+/* RP2040 datasheet, CCR.UNALIGN_TRP: "all unaligned accesses generate a
+ * HardFault". RP2350 datasheet 3.7.4.3.2: only those of several words do. */
+static void not_aligned(void) {
+    const uint32_t odd = RAM_BASE + 0x801, half = RAM_BASE + 0x802;
+    static const uint16_t words[] = { 0x681A, 0x601A, 0x589A, 0x509A };     /* ldr, str; r2 is 0 */
+    static const uint16_t halves[] = { 0x881A, 0x801A, 0x5A9A, 0x5E9A, 0x529A }; /* ldrh, strh, ldrsh */
+    for (unsigned i = 0; i < 4; i++) {
+        ASSERT_EQ(by_chip(1, 0), access_faults(words[i], 0xBF00, odd, FAULT_UNALIGNED), "a word");
+        ASSERT_EQ(by_chip(1, 0), access_faults(words[i], 0xBF00, half, FAULT_UNALIGNED), "a word");
+    }
+    for (unsigned i = 0; i < 5; i++) {
+        ASSERT_EQ(by_chip(1, 0), access_faults(halves[i], 0xBF00, odd, FAULT_UNALIGNED), "a halfword");
+        ASSERT_EQ(0, access_faults(halves[i], 0xBF00, half, 0), "an even halfword");
+    }
+    ASSERT_EQ(0, access_faults(0x781A, 0xBF00, odd, 0), "a byte");
+    ASSERT_EQ(1, access_faults(0xCB03, 0xBF00, half, FAULT_UNALIGNED), "ldmia r3!, {r0, r1}");
+    ASSERT_EQ(1, access_faults(0xC303, 0xBF00, half, FAULT_UNALIGNED), "stmia r3!, {r0, r1}");
+}
+CHIP_TEST(test_unaligned_rp2040, ON_RP2040) { not_aligned(); PASS(); }
+CHIP_TEST(test_unaligned_rp2350, ON_RP2350) {
+    static const uint16_t several[][2] = {
+        { 0xE9D3, 0x0100 }, { 0xE9C3, 0x0100 }, /* ldrd, strd r0, r1, [r3] */
+        { 0xE893, 0x0103 }, { 0xE883, 0x0103 }, /* ldmia.w, stmia.w r3, {r0, r1, r8} */
+        { 0xED93, 0x0A00 }, { 0xED83, 0x0B00 }, /* vldr s0, vstr d0, [r3] */
+        { 0xEC93, 0x0A02 },                     /* vldmia r3, {s0, s1} */
+    };
+    not_aligned();
+    ASSERT_EQ(0, access_faults(0xF8D3, 0x2000, RAM_BASE + 0x801, 0), "ldr.w r2, [r3]");
+    for (unsigned i = 0; i < 7; i++) {
+        ASSERT_EQ(0, access_faults(several[i][0], several[i][1], RAM_BASE + 0x804, 0), "aligned");
+        ASSERT_EQ(1, access_faults(several[i][0], several[i][1], RAM_BASE + 0x802, FAULT_UNALIGNED), "not");
+    }
+    ASSERT_EQ(1u << 24, mem_read32(0xE000ED28), "UFSR.UNALIGNED");
+    PASS();
+}
+
+/* An error of the DMA or of the host is no fault of the program, and an
+ * interrupt that finds no stack locks the core up. */
+CHIP_TEST(test_faults_of_others, ON_RP2040) {
+    const uint32_t code = RAM_BASE + 0x400;
+    uint32_t at = 0;
+    mem_write16(code, 0x601A); /* str r2, [r3]: the channel starts and reads nowhere */
+    mem_write16(code + 2, 0xBF00);
+    mem_write32(DMA_BASE + 0x00, 0x60000000);
+    mem_write32(DMA_BASE + 0x04, RAM_BASE + 0x900);
+    mem_write32(DMA_BASE + 0x08, 1);
+    cpu.r[2] = 1u | 2u << 2 | 0x3Fu << 15; /* EN, words, unpaced */
+    cpu.r[3] = DMA_BASE + 0x0C;
+    cpu.r[13] = RAM_BASE + 0x3000;
+    cpu.r[15] = code;
+    cpu_step();
+    ASSERT_EQ(code + 2, cpu.r[15], "the program goes on");
+    mem_read32(0x60000000);
+    cpu_step();
+    ASSERT_EQ(code + 4, cpu.r[15], "and after a look of the host");
+
+    cpu.r[13] = 0x70000000;
+    cpu.current_irq = 0xFFFFFFFF;
+    cpu_exception_entry(16);
+    cores[0].r[15] = cpu.r[15];
+    ASSERT_EQ(1, cores[0].is_halted, "no stack");
+    ASSERT_EQ(1, cpu_lockup_frame(0), "no frame");
+    ASSERT_EQ(FAULT_NOWHERE, cpu_lockup_cause(0, &at), "the reason");
+    ASSERT_EQ(0x6FFFFFFC, at, "where the frame should have begun");
+    PASS();
+}
+
 /* "This must be enabled before use": without TS_EN the diode of the temperature
  * sensor has no current and its input no voltage (RP2040 datasheet 4.9.5,
  * RP2350 12.4.6). */
@@ -16586,6 +16729,7 @@ int main(void) {
     RUN_TEST(test_exception_nesting_restores_previous_exception);
     RUN_TEST(test_cpu_step_invalid_pc_enters_hardfault);
     RUN_TEST(test_double_hardfault_locks_up);
+    RUN_TEST(test_lockup_tells_the_frame_of_the_fault);
     END_CATEGORY("Exception Entry/Return");
 
     BEGIN_CATEGORY("CMN");
@@ -17295,6 +17439,11 @@ int main(void) {
     RUN_TEST(test_qmi_fifos_of_xip_aux);
     RUN_TEST(test_even_address_rp2040);
     RUN_TEST(test_even_address_rp2350);
+    RUN_TEST(test_nothing_there_rp2040);
+    RUN_TEST(test_nothing_there_rp2350);
+    RUN_TEST(test_unaligned_rp2040);
+    RUN_TEST(test_unaligned_rp2350);
+    RUN_TEST(test_faults_of_others);
     RUN_TEST(test_sensor_needs_its_bias_rp2040);
     RUN_TEST(test_sensor_needs_its_bias_rp2350);
     RUN_TEST(test_bootsel_button_rp2040);
