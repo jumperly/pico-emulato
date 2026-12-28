@@ -243,6 +243,8 @@ static void pwm_follow_b(int slice) {
 }
 
 void pwm_input_changed(uint8_t pin) {
+    /* Without the clock nobody looks: the next count finds the level as it is then. */
+    if (power_stopped & POWER_PWM) return;
     int slice = pwm_slice_of_b(pin);
     if (slice >= 0) pwm_follow_b(slice);
 }

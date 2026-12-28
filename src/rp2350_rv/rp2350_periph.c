@@ -233,6 +233,14 @@ static uint64_t powman_ms(const rp2350_powman_state_t *p) {
     return ((uint64_t)PM_REG(p, khz) << 16 | PM_REG(p, khz + 4)) * 1000u;
 }
 
+/* The begun millisecond goes over to the other source (12.10.5.2). */
+static void powman_source(rp2350_powman_state_t *p, uint32_t xosc) {
+    uint64_t ms = powman_ms(p);
+    double part = ms ? (double)p->phase / (double)ms : 0.0;
+    p->xosc = xosc;
+    p->phase = (uint64_t)(part * (double)powman_ms(p));
+}
+
 /* The low power oscillator never stops; the crystal comes through clk_ref. */
 static int powman_counts(const rp2350_powman_state_t *p) {
     return (PM_REG(p, PM_TIMER) & PM_RUN) && powman_ms(p) &&
@@ -296,7 +304,7 @@ void rp2350_power_down(rp2350_periph_state_t *state) {
     uint32_t req = PM_REG(p, PM_STATE) >> 4 & 0xFu;
     powman_lost(req & ~PM_REG(p, PM_STATE));
     PM_REG(p, PM_STATE) = req << 4 | req;
-    p->xosc = 0; /* "reverts to TIMER.USING_LPOSC before the XOSC stops" (12.10.5.3) */
+    powman_source(p, 0); /* "reverts to TIMER.USING_LPOSC before the XOSC stops" (12.10.5.3) */
 }
 
 uint32_t rp2350_power_up_asked(const rp2350_periph_state_t *state) {
@@ -387,8 +395,8 @@ static uint32_t powman_read(const rp2350_powman_state_t *p, uint32_t offset) {
 static void powman_write_timer(rp2350_powman_state_t *p, uint32_t next, int clear_alarm) {
     uint32_t cur = PM_REG(p, PM_TIMER);
     if (next & PM_CLEAR) p->time_ms = p->phase = 0;
-    if (next & PM_USE_LPOSC) p->xosc = 0;
-    if (next & PM_USE_XOSC) p->xosc = 1;
+    if (next & PM_USE_LPOSC) powman_source(p, 0);
+    if (next & PM_USE_XOSC) powman_source(p, 1);
     if ((next & PM_RUN) && !(cur & PM_RUN)) {
         p->time_ms = powman_time(p, PM_SET_TIME);
         p->phase = 0;

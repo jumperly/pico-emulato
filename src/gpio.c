@@ -236,13 +236,11 @@ static inline uint32_t gpio_nibble_spread(uint32_t b) {
  * since the last check latches the bit of its edge, whatever made it: the
  * outside, an output, a pull or the buffer itself, which reads 0 while it is
  * off. The RP2040 has GPIO 0-29: the INTR3 fields of 30 and 31 are reserved
- * and read 0 (RP2040 datasheet 2.19.6.1, INTR3). Without the clock of the
- * block nothing of this happens; a DORMANT chip has none and hears the pins
- * all the same, and so does POWMAN in every state. */
+ * and read 0 (RP2040 datasheet 2.19.6.1, INTR3). None of it needs a clock: a
+ * DORMANT chip hears the pins, and a sleep without CLK_SYS_IO too. */
 static void gpio_refresh_levels(void) {
     uint64_t pins = gpio_buffered();
     if (membus_rp2350_mode && membus_rp2350_periph) rp2350_pins_are(membus_rp2350_periph, pins);
-    if ((power_stopped & POWER_IO) && power_state != POWER_DORMANT) return;
     uint64_t changed = pins ^ gpio_seen;
     uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
     gpio_seen = pins;

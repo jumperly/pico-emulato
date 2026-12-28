@@ -1528,7 +1528,7 @@ static void __attribute__((hot)) timing_tick(uint32_t cycles) {
         }
     }
     /* SysTick counts in CPU cycles, not microseconds (per-core on real RP2040) */
-    systick_tick(cycles);
+    if (systick_states[owner_core].csr & 1) systick_tick(cycles);
 }
 
 /* ========================================================================
@@ -1779,8 +1779,8 @@ int get_active_core(void) {
 /* ARM exclusive monitor (LDREX/STREX/LDAEX): per-core reservation.
  * Previously STREX always reported success, so spinlocks never excluded
  * and dual-core firmware (littleOS malloc/arena guards) corrupted shared
- * state. Reservations are exact-address; any store by the other core to
- * the reserved address clears it. */
+ * state. Any store by the other core into the 16 bytes of a reservation
+ * takes it away (RP2350 datasheet 2.1.6). */
 static uint32_t arm_excl_addr[NUM_CORES] = {0, 0};
 static uint8_t arm_excl_valid[NUM_CORES] = {0, 0};
 
@@ -1807,12 +1807,13 @@ void arm_excl_clear(int core) {
     if (core >= 0 && core < NUM_CORES) arm_excl_valid[core] = 0;
 }
 
-/* A store by `core` to `addr` clears the OTHER core's reservation. */
+/* A store by `core` to `addr` takes the reservation of the OTHER core, for
+ * which the loss is an event (RP2350 datasheet 3.3). */
 void arm_excl_observe_store(int core, uint32_t addr) {
-    for (int c = 0; c < NUM_CORES; c++) {
-        if (c != core && arm_excl_valid[c] && arm_excl_addr[c] == addr)
-            arm_excl_valid[c] = 0;
-    }
+    int c = core ^ 1;
+    if (!arm_excl_valid[c] || (arm_excl_addr[c] ^ addr) > 15u) return;
+    arm_excl_valid[c] = 0;
+    cpu_event(c);
 }
 
 void set_active_core(int core_id) {

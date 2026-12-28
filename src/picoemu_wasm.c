@@ -753,6 +753,7 @@ void picoemu_mem_write32(uint32_t addr, uint32_t val) {
 /* A restart from inside the chip (the watchdog mirrors main.c
  * reboot_from_watchdog, minus CLI paths). The SRAM stays as it is. */
 static void picoemu_restart(int cause) {
+    power_settle(); /* before the memories that were off are on again */
     watchdog_reboot_pending = 0;
     uint32_t scratch[WATCHDOG_NUM_SCRATCH];
     memcpy(scratch, clocks_state.wdog_scratch, sizeof(scratch));
@@ -1081,17 +1082,8 @@ int picoemu_step(int n_instructions) {
                     rp2350_periph_tick((rp2350_periph_state_t *)membus_rp2350_periph,
                                        chunk_us);
                 }
-                for (int c = 0; c < ncores; c++) {
-                    if (!cores[c].is_wfi) continue;
-                    int saved = get_active_core();
-                    set_active_core(c);
-                    uint32_t pending = nvic_get_pending_irq();
-                    set_active_core(saved);
-                    if (pending != 0xFFFFFFFF ||
-                        systick_states[c].pending ||
-                        nvic_states[c].pendsv_pending)
-                        cores[c].is_wfi = 0;
-                }
+                for (int c = 0; c < ncores; c++)
+                    if (cores[c].is_wfi && nvic_wakes(c, 0)) cores[c].is_wfi = 0;
                 /* Bounded spurious wakeup (native mirror): SDK WFE loops
                  * always re-check their condition, so waking core0 every
                  * ~5ms of fast-forwarded time is harmless and prevents
@@ -1141,17 +1133,10 @@ int picoemu_step(int n_instructions) {
                 dma_refresh_irq();
                 adc_refresh_irq();
                 /* Peripheral interrupts can become pending during a WFI
-                 * advance, not just during timer_tick above. */
-                for (int c = 0; c < ncores; ++c) {
-                    if (!cores[c].is_wfi) continue;
-                    int saved = get_active_core();
-                    set_active_core(c);
-                    /* The SysTick of a core that sleeps beside the other one */
-                    if (!asleep && !nvic_sleeps_deep(c)) systick_tick((uint32_t)cycles);
-                    if (nvic_get_pending_irq() != 0xffffffffu || systick_states[c].pending)
-                        cores[c].is_wfi = 0;
-                    set_active_core(saved);
-                }
+                 * advance, not just during timer_tick above. The time of a core
+                 * that sleeps beside the other one has not been counted yet. */
+                for (int c = 0; c < ncores; ++c)
+                    if (cores[c].is_wfi && nvic_wakes(c, asleep ? 0 : (uint32_t)cycles)) cores[c].is_wfi = 0;
                 uart_advance((uint32_t)cycles);
                 if (power_osc_waits) power_poll();
                 /* A core that wakes brings the clocks of WAKE_EN back. */

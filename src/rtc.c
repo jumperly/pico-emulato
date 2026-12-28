@@ -164,9 +164,17 @@ void rtc_write32(uint32_t offset, uint32_t val) {
     }
 }
 
+static int rtc_counts(void) {
+    return (rtc_state.ctrl & RTC_CTRL_ENABLE) && !(power_stopped & POWER_RTC);
+}
+
+uint64_t rtc_second_us(void) {
+    return rtc_counts() ? 1000000u - rtc_state.tick_acc : UINT64_MAX;
+}
+
 /* Tick RTC based on elapsed microseconds from timer */
 void rtc_tick(uint32_t elapsed_us) {
-    if (!(rtc_state.ctrl & RTC_CTRL_ENABLE) || (power_stopped & POWER_RTC)) return;
+    if (!rtc_counts()) return;
 
     rtc_state.tick_acc += elapsed_us;
 

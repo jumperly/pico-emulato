@@ -33,18 +33,31 @@
 #define CLK_USB                 7
 #define CLK_ADC                 8
 #define CLK_RTC                 9
+/* RP2350 */
+#define RP2350_CLK_HSTX         7
+#define RP2350_CLK_USB          8
+#define RP2350_CLK_ADC          9
 
 /* Per-clock register offsets (stride = 0x0C) */
 #define CLK_CTRL_OFFSET         0x00
 #define CLK_DIV_OFFSET          0x04
 #define CLK_SELECTED_OFFSET     0x08
+#define CLK_CTRL_ENABLE         (1u << 11) /* of all but clk_ref and clk_sys */
 
 /* Additional clocks registers */
 #define CLK_SYS_RESUS_CTRL      (CLOCKS_BASE + 0x78)
 #define CLK_SYS_RESUS_STATUS    (CLOCKS_BASE + 0x7C)
-#define CLK_FC0_REF_KHZ         (CLOCKS_BASE + 0x80)
-#define CLK_FC0_STATUS          (CLOCKS_BASE + 0x98)
-#define CLK_FC0_RESULT          (CLOCKS_BASE + 0x9C)
+
+/* The registers of the frequency counter, in words from FC0_REF_KHZ, 0x80 on the
+ * RP2040 and 0x8C on the RP2350 */
+enum { FC0_REF_KHZ, FC0_MIN_KHZ, FC0_MAX_KHZ, FC0_DELAY, FC0_INTERVAL, FC0_SRC, FC0_STATUS, FC0_RESULT };
+#define FC0_PASS                (1u << 0)
+#define FC0_DONE                (1u << 4)
+#define FC0_RUNNING             (1u << 8)
+#define FC0_FAIL                (1u << 16)
+#define FC0_SLOW                (1u << 20)
+#define FC0_FAST                (1u << 24)
+#define FC0_DIED                (1u << 28)
 
 /* RP2350 clock-domain peripheral bases (different from RP2040).
  * These are also defined in rp2350_rv/rp2350_memmap.h; we redefine here
@@ -170,6 +183,12 @@ typedef struct {
     uint32_t clk_div[NUM_CLOCK_GENERATORS];
     uint32_t wake_en[2];        /* WAKE_EN0/1: the gates in RUN */
     uint32_t sleep_en[2];       /* SLEEP_EN0/1: the gates in SLEEP */
+
+    /* Frequency counter */
+    uint32_t fc0[FC0_SRC + 1];  /* what the program has set */
+    uint32_t fc0_status;        /* STATUS and RESULT from the cycle fc0_ready on */
+    uint32_t fc0_result;
+    uint64_t fc0_ready;
 
     /* XOSC */
     uint32_t xosc_ctrl;

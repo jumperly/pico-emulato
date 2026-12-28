@@ -167,6 +167,14 @@ int nvic_sleeps_deep(int core) {
     return cores[core].is_wfi && (nvic_states[core].scr & SCR_SLEEPDEEP);
 }
 
+int nvic_wakes(int core, uint32_t cycles) {
+    const nvic_state_t *ns = &nvic_states[core];
+    const systick_state_t *st = &systick_states[core];
+    if (cycles && (st->csr & 1) && !(ns->scr & SCR_SLEEPDEEP)) systick_tick_for_core(core, cycles);
+    return (ns->pending[0] & ns->enable[0]) || (ns->pending[1] & ns->enable[1]) ||
+           st->pending || ns->pendsv_pending;
+}
+
 void systick_tick_for_core(int core_id, uint32_t cycles) {
     if (core_id < 0 || core_id >= NUM_CORES) {
         return;
@@ -640,6 +648,14 @@ uint32_t nvic_read_register(uint32_t addr) {
     }
 }
 
+/* With SEVONPEND an interrupt that becomes pending is an event, enabled or not,
+ * whoever makes it so. */
+static void make_pending(int core, uint32_t group, uint32_t irqs) {
+    nvic_state_t *ns = &nvic_states[core];
+    if ((ns->scr & SCR_SEVONPEND) && (irqs & ~ns->pending[group])) cpu_event(core);
+    ns->pending[group] |= irqs;
+}
+
 /* Write NVIC register (current core's state) */
 void nvic_write_register(uint32_t addr, uint32_t val) {
     nvic_state_t *ns = nvic_cur();
@@ -648,8 +664,9 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
     /* PPB STIR (M33 only): bits [8:0] = IRQ 0-511 to pend, in the NVIC of
      * the core that writes. M0+ has no STIR (WI). */
     if (addr == NVIC_STIR) {
-        if (membus_rp2350_mode && (val & 0x1FFu) < NUM_EXTERNAL_IRQS_M33)
-            nvic_bit_set(ns->pending, val & 0x1FFu);
+        uint32_t irq = val & 0x1FFu;
+        if (membus_rp2350_mode && irq < NUM_EXTERNAL_IRQS_M33)
+            make_pending(get_active_core(), irq / 32u, 1u << (irq % 32u));
         return;
     }
 
@@ -704,7 +721,7 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             {
                 uint32_t grp = (addr - NVIC_ISPR) / 4;
                 if (grp < 2) {
-                    ns->pending[grp] |= val;
+                    make_pending(get_active_core(), grp, val);
                     if (cpu.debug_enabled)
                         printf("[NVIC] Core %d: Write ISPR%u: 0x%X, pending mask now=0x%X%08X\n",
                                get_active_core(), grp, val, ns->pending[1], ns->pending[0]);
@@ -914,12 +931,8 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
 }
 
 static void latch_request(int core, uint32_t irq) {
-    if (!nvic_bit_test(nvic_states[core].pending, irq)) {
-        cpu_outside++;
-        /* An interrupt that becomes pending is an event, enabled or not. */
-        if (nvic_states[core].scr & SCR_SEVONPEND) cpu_event(core);
-    }
-    nvic_bit_set(nvic_states[core].pending, irq);
+    if (!nvic_bit_test(nvic_states[core].pending, irq)) cpu_outside++;
+    make_pending(core, irq / 32u, 1u << (irq % 32u));
 }
 
 /* Called by peripherals to signal an interrupt on BOTH cores' NVICs.

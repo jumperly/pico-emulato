@@ -8,6 +8,7 @@
 #include "nvic.h"
 #include "pio.h"
 #include "pwm.h"
+#include "rtc.h"
 #include "rp2350_rv/rp2350_periph.h"
 
 int power_state;
@@ -49,7 +50,7 @@ static const gate_t gates_rp2040[] = {
     { 1, POWER_ADC, 0 },
     { 5, 0, 2.6f },                          /* DMA */
     { 6, 0, 3.0f }, { 7, 0, 3.6f },          /* I2C0, I2C1 */
-    { 8, POWER_IO, 12.25f }, { 11, 0, 12.25f }, /* IO, pads */
+    { 8, 0, 12.25f }, { 11, 0, 12.25f },     /* IO, pads */
     { 12, POWER_PIO(0), 0 }, { 13, POWER_PIO(1), 0 },
     { 17, POWER_PWM, 9.9f },
     { 21, POWER_RTC, 0 },
@@ -68,7 +69,7 @@ static const gate_t gates_rp2350[] = {
     { 2, POWER_ADC, 0 },
     { 7, 0, 2.6f },                          /* DMA */
     { 11, 0, 3.0f }, { 12, 0, 3.6f },        /* I2C0, I2C1 */
-    { 13, POWER_IO, 12.25f }, { 17, 0, 12.25f }, /* IO, pads */
+    { 13, 0, 12.25f }, { 17, 0, 12.25f },    /* IO, pads */
     { 18, POWER_PIO(0), 0 }, { 19, POWER_PIO(1), 0 }, { 20, POWER_PIO(2), 0 },
     { 23, POWER_AON, 0 },
     { 25, POWER_PWM, 9.9f },
@@ -136,35 +137,55 @@ static double divided(double mhz, uint32_t div) {
     return mhz / (by < 1 ? 65536.0 : by);
 }
 
-/* The oscillator that drives clk_ref; 0 for a PLL, a pin and the low power
- * oscillator, which nothing here stops. */
-static uint32_t ref_source(double *mhz) {
-    uint32_t ctrl = clocks_state.clk_ctrl[CLK_REF], osc = 0;
-    double from = 0;
-    switch (ctrl & 3u) {
-    case 0: osc = OSC_ROSC; from = rosc_mhz(); break;
-    case 1: if (!(ctrl >> 5 & 3u)) from = pll_mhz(&clocks_state.pll_usb); break;
-    case 2: osc = OSC_XOSC; from = XOSC_MHZ; break;
-    default: if (membus_rp2350_mode) from = 0.032768; break;
+/* The generators from FROM_REF to FROM_RTC on each chip: the number of their
+ * registers and what the values of AUXSRC choose */
+typedef struct {
+    uint8_t number, aux[8];
+} generator_t;
+
+#define AUX_REF  { FROM_PLL_USB, FROM_GPIN0, FROM_GPIN1 }
+#define AUX_SYS  { FROM_PLL_SYS, FROM_PLL_USB, FROM_ROSC, FROM_XOSC, FROM_GPIN0, FROM_GPIN1 }
+#define AUX_PERI { FROM_SYS, FROM_PLL_SYS, FROM_PLL_USB, FROM_ROSC_PH, FROM_XOSC, FROM_GPIN0, FROM_GPIN1 }
+#define AUX_USB  { FROM_PLL_USB, FROM_PLL_SYS, FROM_ROSC_PH, FROM_XOSC, FROM_GPIN0, FROM_GPIN1 }
+#define AUX_HSTX { FROM_SYS, FROM_PLL_SYS, FROM_PLL_USB, FROM_GPIN0, FROM_GPIN1 }
+
+static const generator_t generators[2][FROM_RTC - FROM_REF + 1] = {
+    { { CLK_REF, AUX_REF }, { CLK_SYS, AUX_SYS }, { CLK_PERI, AUX_PERI },
+      { CLK_USB, AUX_USB }, { CLK_ADC, AUX_USB }, { CLK_RTC, AUX_USB } },
+    { { CLK_REF, AUX_REF }, { CLK_SYS, AUX_SYS }, { CLK_PERI, AUX_PERI },
+      { RP2350_CLK_USB, AUX_USB }, { RP2350_CLK_ADC, AUX_USB }, { RP2350_CLK_HSTX, AUX_HSTX } },
+};
+
+/* The oscillator that a source stands and falls with, and the frequency it gives
+ * then. 0 for a PLL, which goes on without its reference, for the low power
+ * oscillator, which nothing here stops, and for a clock on a pin. */
+static uint32_t source(int from, double *mhz) {
+    *mhz = 0;
+    switch (from) {
+    case FROM_PLL_SYS: *mhz = pll_mhz(&clocks_state.pll_sys); return 0;
+    case FROM_PLL_USB: *mhz = pll_mhz(&clocks_state.pll_usb); return 0;
+    case FROM_ROSC: case FROM_ROSC_PH: *mhz = rosc_mhz(); return OSC_ROSC;
+    case FROM_XOSC: *mhz = XOSC_MHZ; return OSC_XOSC;
+    case FROM_LPOSC: if (membus_rp2350_mode) *mhz = 0.032768; return 0;
     }
-    *mhz = divided(from, clocks_state.clk_div[CLK_REF]);
+    if (from < FROM_REF || from > FROM_RTC) return 0;
+    const generator_t *g = &generators[membus_rp2350_mode ? 1 : 0][from - FROM_REF];
+    uint32_t ctrl = clocks_state.clk_ctrl[g->number];
+    int chosen = g->aux[ctrl >> 5 & 7u];
+    if (from == FROM_REF) {
+        static const uint8_t src[4] = { FROM_ROSC_PH, 0, FROM_XOSC, FROM_LPOSC };
+        if (src[ctrl & 3u]) chosen = src[ctrl & 3u];
+    } else if (from == FROM_SYS) {
+        if (!(ctrl & 1u)) chosen = FROM_REF;
+    } else if (!(ctrl & CLK_CTRL_ENABLE)) return 0;
+    uint32_t osc = source(chosen, mhz);
+    *mhz = divided(*mhz, clocks_state.clk_div[g->number]);
     return osc;
 }
 
-/* The same for clk_sys, the clock of the processors */
-static uint32_t sys_source(double *mhz) {
-    uint32_t ctrl = clocks_state.clk_ctrl[CLK_SYS], osc = 0;
-    double from = 0;
-    if (!(ctrl & 1u)) osc = ref_source(&from);
-    else switch (ctrl >> 5 & 7u) {
-    case 0: from = pll_mhz(&clocks_state.pll_sys); break;
-    case 1: from = pll_mhz(&clocks_state.pll_usb); break;
-    case 2: osc = OSC_ROSC; from = rosc_mhz(); break;
-    case 3: osc = OSC_XOSC; from = XOSC_MHZ; break;
-    default: break;
-    }
-    *mhz = divided(from, clocks_state.clk_div[CLK_SYS]);
-    return osc;
+double power_clock_mhz(int from) {
+    double mhz;
+    return source(from, &mhz) & (osc_disabled | osc_dormant | osc_starting) ? 0 : mhz;
 }
 
 /* ========================================================================
@@ -173,21 +194,21 @@ static uint32_t sys_source(double *mhz) {
 
 static uint32_t standing(void) {
     if (!followed) return 0;
-    if (power_state >= POWER_DORMANT) return ~0u;
-    uint32_t stands = 0;
+    if (power_state == POWER_OFF) return ~0u;
+    uint32_t stands = 0, rtc = membus_rp2350_mode ? 0 : POWER_RTC;
     unsigned count;
-    double mhz;
     const gate_t *g = gates(&count);
     for (unsigned i = 0; i < count; i++)
         if (!gate_is_open(g[i].gate)) stands |= g[i].stops;
-    /* The generator of clk_usb, which stands between CLK_HSTX and CLK_ADC on
-     * the RP2350 */
-    if (!(clocks_state.clk_ctrl[membus_rp2350_mode ? CLK_USB + 1 : CLK_USB] & (1u << 11)))
-        stands |= POWER_USB;
+    if (!power_clock_mhz(FROM_PERI)) stands |= POWER_UART(0) | POWER_UART(1);
+    if (!power_clock_mhz(FROM_USB)) stands |= POWER_USB;
+    if (!power_clock_mhz(FROM_ADC)) stands |= POWER_ADC;
+    if (!power_clock_mhz(FROM_RTC)) stands |= rtc;
     /* The ticks and the always-on timer count clk_ref. */
-    if (ref_source(&mhz) & (osc_disabled | osc_dormant | osc_starting))
+    if (!power_clock_mhz(FROM_REF))
         stands |= POWER_TIMER0 | POWER_TIMER1 | POWER_WATCHDOG | POWER_TICKS | POWER_AON;
-    return stands;
+    /* Without clk_sys all stand but the RTC, which counts clk_rtc alone. */
+    return power_state == POWER_DORMANT ? stands | ~rtc : stands;
 }
 
 void power_update(void) {
@@ -197,7 +218,6 @@ void power_update(void) {
     if (changed & pio) pio_settle();
     power_stopped = next;
     cpu_outside++;
-    if (changed & ~next & POWER_IO) gpio_irq_line_up(CORE0); /* what the pins did meanwhile */
 #ifdef __EMSCRIPTEN__
     /* The circuit sees where a PWM stands, and that it goes on. */
     if ((changed & POWER_PWM) && pwm_state.en) {
@@ -264,7 +284,7 @@ static void osc_stop(uint32_t osc, uint32_t *how) {
     *how |= osc;
     osc_starting &= ~osc;
     power_osc_waits = osc_dormant | osc_starting;
-    if (sys_source(&mhz) == osc) power_enter(POWER_DORMANT);
+    if (source(FROM_SYS, &mhz) == osc) power_enter(POWER_DORMANT);
     else power_update();
 }
 
@@ -292,19 +312,22 @@ int power_osc_is_stable(int osc) {
     return power_osc_is_on(osc) && (!(osc_starting & osc) || global_cycle_count >= osc_ready[osc >> 1]);
 }
 
-/* An event of a pin or, on the RP2350, the alarm of the always-on timer
- * starts the oscillators that DORMANT stopped, not those switched off. */
+/* An event of a pin or an alarm, of the RTC on the RP2040 and of the always-on
+ * timer on the RP2350, starts the oscillators that DORMANT stopped, not those
+ * switched off. */
 static void osc_look(void) {
     rp2350_periph_state_t *aon = always_on();
-    if (osc_dormant && (gpio_wakes_dormant() || (aon && rp2350_alarm_is_due(aon)))) osc_start(osc_dormant);
+    if (osc_dormant && (gpio_wakes_dormant() || (aon ? rp2350_alarm_is_due(aon) : rtc_irq_line())))
+        osc_start(osc_dormant);
 }
 
 void power_poll(void) {
+    uint32_t waited = power_osc_waits;
     osc_look();
     for (unsigned i = 0; i < 2; i++)
         if (global_cycle_count >= osc_ready[i]) osc_starting &= ~(1u << i);
     power_osc_waits = osc_dormant | osc_starting;
-    power_update();
+    if (power_osc_waits != waited) power_update();
 }
 
 uint64_t power_dormant(uint64_t cycles) {
@@ -312,7 +335,7 @@ uint64_t power_dormant(uint64_t cycles) {
     uint32_t acc = timing_config.cycle_accumulator;
     rp2350_periph_state_t *aon = always_on();
     double mhz;
-    uint32_t osc = sys_source(&mhz);
+    uint32_t osc = source(FROM_SYS, &mhz);
     int off = power_state == POWER_OFF, starts = 0;
     if (power_state < POWER_DORMANT || power_up_pending) return 0;
     if (off) {
@@ -324,13 +347,14 @@ uint64_t power_dormant(uint64_t cycles) {
     if (starts) {
         uint64_t ready = osc_ready[osc >> 1], left = ready > global_cycle_count ? ready - global_cycle_count : 0;
         if (left < cycles) cycles = left;
-    } else if (aon && (off || osc_dormant)) {
-        uint64_t us = off ? rp2350_power_up_us(aon) : rp2350_alarm_us(aon);
+    } else if (off || osc_dormant) {
+        uint64_t us = off ? rp2350_power_up_us(aon) : aon ? rp2350_alarm_us(aon) : rtc_second_us();
         if (us <= cycles / cpus && us * cpus - acc < cycles) cycles = us * cpus - acc;
     }
     uint64_t passed = acc + cycles;
     timing_config.cycle_accumulator = (uint32_t)(passed % cpus);
     if (aon) rp2350_periph_tick(aon, (uint32_t)(passed / cpus));
+    else rtc_tick((uint32_t)(passed / cpus));
     global_cycle_count += cycles;
     if (off) power_up_pending = rp2350_power_up_asked(aon) != 0;
     if (starts && global_cycle_count >= osc_ready[osc >> 1]) {
@@ -366,7 +390,7 @@ void power_settle(void) {
         return;
     }
     double mhz, open = open_share();
-    sys_source(&mhz);
+    source(FROM_SYS, &mhz);
     use[USE_AWAKE] += us;
     use[sys || usb ? USE_PLL_TREE : USE_OSC_TREE] += us * mhz * open;
     use[USE_SHUT] += us * mhz * (1 - open);

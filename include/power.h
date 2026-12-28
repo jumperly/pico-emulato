@@ -15,6 +15,9 @@
  *   OFF      RP2350: POWMAN has switched the core off (P1.x), until its alarm
  *            or a pin of PWRUP0-3; the program then starts anew
  *
+ * An alarm of the RTC ends DORMANT on the RP2040 while clk_rtc has an oscillator
+ * that still runs.
+ *
  * RP2040 datasheet 2.11, RP2350 datasheet 6.2 and 6.5. A block without a clock
  * keeps its state. global_cycle_count is the time of the host: it goes on in
  * all of them. Not modelled: the gates of the DMA, SPI, I2C, SHA-256, TRNG and
@@ -36,7 +39,6 @@ extern int power_state;
 #define POWER_USB      (1u << 8)
 #define POWER_UART(n)  (1u << (9 + (n)))
 #define POWER_PIO(n)   (1u << (11 + (n)))
-#define POWER_IO       (1u << 14)        /* the inputs of the pins, as IO_BANK0 takes them */
 extern uint32_t power_stopped;
 
 /* A host that gives the program its time follows the clocks. The bare core
@@ -56,6 +58,17 @@ void power_osc_dormant(int osc, int stop);
 int power_osc_is_on(int osc);
 int power_osc_is_stable(int osc);
 int power_pll_is_on(const pll_state_t *pll);
+
+/* What a clock comes from, by the numbers of FC0_SRC */
+enum {
+    FROM_PLL_SYS = 1, FROM_PLL_USB, FROM_ROSC, FROM_ROSC_PH, FROM_XOSC, FROM_GPIN0, FROM_GPIN1,
+    FROM_REF, FROM_SYS, FROM_PERI, FROM_USB, FROM_ADC,
+    FROM_RTC,       /* clk_rtc of the RP2040, clk_hstx of the RP2350 */
+    FROM_LPOSC      /* RP2350 */
+};
+/* Its frequency now, MHz: 0 while it stands. The ring oscillator has its nominal
+ * one whatever FREQA, FREQB and DIV say, a clock on a pin has none. */
+double power_clock_mhz(int from);
 
 /* 1 while both processors ask for SLEEP */
 int power_can_sleep(void);

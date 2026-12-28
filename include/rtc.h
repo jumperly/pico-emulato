@@ -68,4 +68,7 @@ int      rtc_irq_line(void);
 /* Called from main loop to tick RTC based on elapsed microseconds */
 void     rtc_tick(uint32_t elapsed_us);
 
+/* us until its next second, in which an alarm can come; UINT64_MAX if it stands */
+uint64_t rtc_second_us(void);
+
 #endif /* RTC_H */

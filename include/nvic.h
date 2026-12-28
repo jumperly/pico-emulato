@@ -296,6 +296,10 @@ void nvic_reset(void);
  * a clock. */
 int nvic_sleeps_deep(int core);
 
+/* `cycles` more of a sleep of `core`: its SysTick counts them, but not in a deep
+ * one. Returns 1 if something waits that ends the sleep. */
+int nvic_wakes(int core, uint32_t cycles);
+
 /* Interrupt control */
 void nvic_enable_irq(uint32_t irq);
 void nvic_disable_irq(uint32_t irq);

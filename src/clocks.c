@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "clocks.h"
+#include "devtools.h"
 #include "emulator.h"
 #include "power.h"
 #include "rp2350_rv/rp2350_periph.h"
@@ -31,6 +32,8 @@ static uint32_t clock_enable_mask(int reg) {
     return membus_rp2350_mode ? 0x7FFFFFFFu : 0x7FFFu;
 }
 
+static const pll_state_t pll_off = { .cs = 1, .pwr = 0x2D, .prim = 0x77000 };
+
 /* Initialize all clock-domain peripherals */
 void clocks_init(void) {
     clocks_reset();
@@ -58,11 +61,11 @@ void clocks_reset(void) {
     /* XOSC defaults */
     clocks_state.xosc_startup = 0x00C4; /* Default startup delay */
 
-    /* PLL defaults - powered down at reset */
-    clocks_state.pll_sys.pwr = 0x0000002D; /* PD=1, VCOPD=1, POSTDIVPD=1 */
-    clocks_state.pll_usb.pwr = 0x0000002D;
-    clocks_state.pll_sys.fbdiv = 0;
-    clocks_state.pll_usb.fbdiv = 0;
+    clocks_state.pll_sys = clocks_state.pll_usb = pll_off;
+
+    clocks_state.fc0[FC0_MAX_KHZ] = 0x1FFFFFF;
+    clocks_state.fc0[FC0_DELAY] = 1;
+    clocks_state.fc0[FC0_INTERVAL] = 8;
 
     /* Watchdog tick disabled at reset */
     clocks_state.wdog_tick = 0;
@@ -116,10 +119,13 @@ static uint32_t resets_read(uint32_t addr) {
 
 static void resets_write(uint32_t addr, uint32_t val, uint32_t alias) {
     uint32_t offset = addr & 0xFFF;
+    uint32_t before = clocks_state.reset, pll = membus_rp2350_mode ? 1u << 14 : 1u << 12;
     switch (offset) {
         case 0x00: /* RESET */
-            clocks_state.reset = apply_alias_write(
-                clocks_state.reset, val, alias) & resets_all_mask();
+            clocks_state.reset = apply_alias_write(before, val, alias) & resets_all_mask();
+            /* PLL_SYS and PLL_USB, the bit after it */
+            if (clocks_state.reset & ~before & pll) clocks_state.pll_sys = pll_off;
+            if (clocks_state.reset & ~before & pll << 1) clocks_state.pll_usb = pll_off;
             break;
         case 0x04: /* WDSEL */
             clocks_state.wdsel = apply_alias_write(
@@ -140,9 +146,51 @@ static int clock_enable_register(uint32_t offset) {
     return offset >= first && offset < first + 24u ? (int)(offset - first) / 4 : -1;
 }
 
+/* ------------------------------------------------------------------------
+ * Frequency counter: the edges of FC0_SRC in 2^INTERVAL times 1000 / 1024 us,
+ * as many cycles of clk_ref as FC0_REF_KHZ makes of them (RP2040 datasheet
+ * 2.15.4, RP2350 8.1.4)
+ * ------------------------------------------------------------------------ */
+
+static int fc0_register(uint32_t offset) {
+    uint32_t first = membus_rp2350_mode ? 0x8Cu : 0x80u;
+    return offset >= first && offset <= first + 4u * FC0_RESULT ? (int)(offset - first) / 4 : -1;
+}
+
+static void fc0_start(void) {
+    const uint32_t *set = clocks_state.fc0;
+    double mhz = power_clock_mhz((int)set[FC0_SRC]), ref = power_clock_mhz(FROM_REF);
+    clocks_state.fc0_result = 0;
+    clocks_state.fc0_ready = UINT64_MAX;
+    if (!(ref > 0)) return;
+    double us = (double)((uint64_t)set[FC0_REF_KHZ] << set[FC0_INTERVAL]) / 1024 / ref;
+    uint64_t edges = (uint64_t)(mhz * us + 1e-6);
+    uint32_t khz = (uint32_t)(edges << (15u - set[FC0_INTERVAL]) >> 5);
+    clocks_state.fc0_result = (uint32_t)(edges << (15u - set[FC0_INTERVAL])) & 0x3FFFFFFFu;
+    clocks_state.fc0_status = FC0_DONE | (!(mhz > 0) ? FC0_FAIL | FC0_DIED
+                                          : khz < set[FC0_MIN_KHZ] ? FC0_FAIL | FC0_SLOW
+                                          : khz > set[FC0_MAX_KHZ] ? FC0_FAIL | FC0_FAST : FC0_PASS);
+    clocks_state.fc0_ready = global_cycle_count + (uint64_t)(us * timing_config.cycles_per_us + 0.5);
+}
+
+static uint32_t fc0_read(int reg) {
+    int runs = global_cycle_count < clocks_state.fc0_ready;
+    if (reg == FC0_STATUS) return runs ? FC0_RUNNING : clocks_state.fc0_status;
+    if (reg == FC0_RESULT) return runs ? 0 : clocks_state.fc0_result;
+    return clocks_state.fc0[reg];
+}
+
+static void fc0_write(int reg, uint32_t val, uint32_t alias) {
+    static const uint32_t bits[] = { 0xFFFFF, 0x1FFFFFF, 0x1FFFFFF, 7, 15, 0xFF };
+    if (reg > FC0_SRC) return;
+    clocks_state.fc0[reg] = apply_alias_write(clocks_state.fc0[reg], val, alias) & bits[reg];
+    if (reg == FC0_SRC) fc0_start();
+}
+
 static uint32_t clocks_domain_read(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
-    int en = clock_enable_register(offset);
+    int en = clock_enable_register(offset), counter = fc0_register(offset);
+    if (counter >= 0) return fc0_read(counter);
     if (en >= 4) en -= power_state == POWER_SLEEP ? 2 : 4; /* ENABLED shows those in force */
     if (en >= 0) return en < 2 ? clocks_state.wake_en[en] : clocks_state.sleep_en[en - 2];
 
@@ -174,51 +222,16 @@ static uint32_t clocks_domain_read(uint32_t addr) {
         }
     }
 
-    /* Additional clocks registers */
-    switch (offset) {
-        case 0x78: /* CLK_SYS_RESUS_CTRL */
-            return 0;
-        case 0x7C: /* CLK_SYS_RESUS_STATUS */
-            return 0; /* No resuscitation */
-        case 0x80: /* FC0_REF_KHZ */
-        case 0x84: /* FC0_MIN_KHZ */
-        case 0x88: /* FC0_MAX_KHZ */
-        case 0x8C: /* FC0_DELAY */
-        case 0x90: /* FC0_INTERVAL */
-        case 0x94: /* FC0_SRC */
-            return 0;
-        case 0x98: /* FC0_STATUS */
-            return (1u << 4); /* DONE=1 */
-        case 0x9C: { /* FC0_RESULT */
-            /*
-             * Compute system frequency from PLL_SYS config:
-             * freq_khz = (XOSC_KHZ * FBDIV) / (REFDIV * POSTDIV1 * POSTDIV2)
-             * XOSC = 12MHz, REFDIV = CS[5:0], FBDIV = FBDIV_INT,
-             * POSTDIV1 = PRIM[18:16], POSTDIV2 = PRIM[14:12]
-             */
-            uint32_t fbdiv = clocks_state.pll_sys.fbdiv;
-            uint32_t refdiv = clocks_state.pll_sys.cs & 0x3F;
-            uint32_t postdiv1 = (clocks_state.pll_sys.prim >> 16) & 0x07;
-            uint32_t postdiv2 = (clocks_state.pll_sys.prim >> 12) & 0x07;
-            if (refdiv == 0) refdiv = 1;
-            if (postdiv1 == 0) postdiv1 = 1;
-            if (postdiv2 == 0) postdiv2 = 1;
-            uint32_t freq_khz;
-            if (fbdiv > 0) {
-                freq_khz = (12000u * fbdiv) / (refdiv * postdiv1 * postdiv2);
-            } else {
-                freq_khz = 125000u; /* Default 125MHz if PLL not configured */
-            }
-            return (freq_khz << 5); /* Result format: KHz in bits [29:5] */
-        }
-        default:
-            return 0;
-    }
+    return 0; /* CLK_SYS_RESUS among others: no resuscitation */
 }
 
 static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
     uint32_t offset = addr & 0xFFF;
-    int en = clock_enable_register(offset);
+    int en = clock_enable_register(offset), counter = fc0_register(offset);
+    if (counter >= 0) {
+        fc0_write(counter, val, alias);
+        return;
+    }
     if (en >= 0) {
         if (en >= 4) return; /* ENABLED is read-only */
         uint32_t *reg = en < 2 ? &clocks_state.wake_en[en] : &clocks_state.sleep_en[en - 2];
