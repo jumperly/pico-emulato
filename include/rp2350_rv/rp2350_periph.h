@@ -49,9 +49,11 @@ typedef struct {
     uint64_t time_ms;          /* always-on timer */
     uint64_t phase;            /* towards its next millisecond */
     uint32_t xosc;             /* tick source: the crystal, else the LPOSC */
+    uint64_t pins;             /* the levels PWRUP0-3 look at */
 } rp2350_powman_state_t;
 
 #define POWMAN_CHIP_RESET            0x2C
+#define POWMAN_HAD_SWCORE_PD         (1u << 25)
 #define POWMAN_HAD_WATCHDOG_RESET    (1u << 28)
 
 /* ========================================================================
@@ -152,6 +154,25 @@ void rp2350_periph_write8(rp2350_periph_state_t *state, uint32_t addr, uint8_t v
 
 /* `us` microseconds went by: TIMER1 and the always-on timer of POWMAN. */
 void rp2350_periph_tick(rp2350_periph_state_t *state, uint32_t us);
+
+/* The alarm of the always-on timer: is it up, and the microseconds until it is
+ * (UINT64_MAX: never). It ends DORMANT without an interrupt enabled. */
+int rp2350_alarm_is_due(const rp2350_periph_state_t *state);
+uint64_t rp2350_alarm_us(const rp2350_periph_state_t *state);
+
+/* The power-down of the switched core (6.2.3): does a request of STATE wait for
+ * the processors to sleep; the core and the memories of the request go off; the
+ * sources that ask it up again, as bits of CURRENT_PWRUP_REQ; the microseconds
+ * until the alarm does (UINT64_MAX: never); it is on again. */
+int rp2350_power_down_waits(const rp2350_periph_state_t *state);
+void rp2350_power_down(rp2350_periph_state_t *state);
+uint32_t rp2350_power_up_asked(const rp2350_periph_state_t *state);
+uint64_t rp2350_power_up_us(const rp2350_periph_state_t *state);
+void rp2350_power_up(rp2350_periph_state_t *state);
+int rp2350_sram_domains_on(const rp2350_periph_state_t *state);
+
+/* What stands behind the input buffers of the pins, for PWRUP0-3 */
+void rp2350_pins_are(rp2350_periph_state_t *state, uint64_t pins);
 
 /* Timer1 tick (called from CLINT tick) */
 void rp2350_timer1_tick(rp2350_periph_state_t *state, uint32_t us);

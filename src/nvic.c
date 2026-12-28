@@ -2,6 +2,7 @@
 #include <string.h>
 #include "nvic.h"
 #include "clocks.h"
+#include "power.h"
 #include "rp2350_rv/rp2350_periph.h"
 #include "gpio.h"
 #include "timer.h"
@@ -155,10 +156,15 @@ void systick_tick(uint32_t cycles) {
     if (!(st->csr & 1)) return; /* Not enabled */
     uint64_t n = cycles;
     if (!(st->csr & 4)) {
+        if (power_stopped & POWER_TICKS) return;
         n = clocks_ref_ticks(get_active_core() ? RP2350_TICK_PROC1 : RP2350_TICK_PROC0,
                              &st->ref_phase, cycles, timing_config.cycles_per_us);
     }
     systick_count(st, (uint32_t)n);
+}
+
+int nvic_sleeps_deep(int core) {
+    return cores[core].is_wfi && (nvic_states[core].scr & SCR_SLEEPDEEP);
 }
 
 void systick_tick_for_core(int core_id, uint32_t cycles) {
@@ -538,7 +544,7 @@ uint32_t nvic_read_register(uint32_t addr) {
             return 0x05FA0000;
 
         case SCB_SCR:
-            return 0;
+            return ns->scr;
 
         case SCB_CCR:
             return (1u << 9);
@@ -896,6 +902,9 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
             }
             break;
         case SCB_SCR:
+            ns->scr = val & (SCR_SLEEPONEXIT | SCR_SLEEPDEEP | SCR_SEVONPEND |
+                             (membus_rp2350_mode ? SCR_SLEEPDEEPS : 0u));
+            break;
         case SCB_CCR:
             break;
 
@@ -905,7 +914,11 @@ void nvic_write_register(uint32_t addr, uint32_t val) {
 }
 
 static void latch_request(int core, uint32_t irq) {
-    if (!nvic_bit_test(nvic_states[core].pending, irq)) cpu_outside++;
+    if (!nvic_bit_test(nvic_states[core].pending, irq)) {
+        cpu_outside++;
+        /* An interrupt that becomes pending is an event, enabled or not. */
+        if (nvic_states[core].scr & SCR_SEVONPEND) cpu_event(core);
+    }
     nvic_bit_set(nvic_states[core].pending, irq);
 }
 

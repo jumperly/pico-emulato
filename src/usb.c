@@ -53,6 +53,8 @@ static uint32_t usb_compute_intr(void) {
         intr |= USB_INTR_TRANS_COMPLETE;
     if (usb_state.sof_pending)
         intr |= USB_INTR_DEV_SOF;
+    if (usb_state.sie_status & USB_SIE_SUSPENDED)
+        intr |= USB_INTR_DEV_SUSPEND;
     return intr;
 }
 
@@ -74,6 +76,7 @@ static void usb_fire_irq(void) {
 #define USB_HOST_RESET_US   20000u    /* 10 ms of reset, 10 ms of recovery (USB 2.0, 7.1.7.5) */
 #define USB_HOST_ADDRESS_US 2000u     /* "SetAddress() recovery interval of 2 ms" (USB 2.0, 9.2.6.3) */
 #define USB_HOST_REQUEST_US 5000000u  /* "5 seconds ... for any command" (USB 2.0, 9.2.6.1) */
+#define USB_IDLE_US         3000u     /* "a constant Idle state ... for more than 3.0 ms" (USB 2.0, 7.1.7.6) */
 
 static uint64_t usb_cycles_from_now(uint32_t us) {
     uint32_t per_us = timing_config.cycles_per_us ? timing_config.cycles_per_us : 1;
@@ -731,12 +734,32 @@ static void usb_cdc_rx_drain(void) {
  * USB Step (called from main loop)
  * ======================================================================== */
 
-void usb_step(void) {
-    /* Only active when controller is enabled */
-    if (!(usb_state.main_ctrl & USB_MAIN_CTRL_EN)) {
-        return;
-    }
+/* The host and its cable */
+static int usb_no_host;
+static uint64_t usb_idle_end; /* global_cycle_count: the idle bus suspends the device, 0 = it has */
 
+void usb_set_host(int connected) {
+    if (usb_no_host == !connected) return;
+    usb_no_host = !connected;
+    /* What was under way ends with the cable; a new host starts anew. */
+    usb_state.enum_state = USB_ENUM_DISABLED;
+    usb_state.ctrl_state = USB_CTRL_IDLE;
+    usb_state.ctrl_deadline = 0;
+    usb_state.delay = 0;
+    usb_state.sof_next_cycle = 0;
+    usb_state.cdc_in_ep = usb_state.cdc_out_ep = 0;
+    usb_state.cdc_rx_head = usb_state.cdc_rx_tail = usb_state.cdc_rx_count = 0;
+    usb_idle_end = usb_cycles_from_now(USB_IDLE_US);
+}
+
+/* An idle bus: a full-speed device suspends once, and nothing else happens. */
+static void usb_idle_step(void) {
+    if (!usb_idle_end || global_cycle_count < usb_idle_end) return;
+    usb_idle_end = 0;
+    usb_state.sie_status |= USB_SIE_SUSPENDED;
+}
+
+static void usb_host_step(void) {
     /* First time enabled: start enumeration */
     if (usb_state.enum_state == USB_ENUM_DISABLED) {
         fprintf(stderr, "[USB] Enumeration starting\n");
@@ -769,6 +792,15 @@ void usb_step(void) {
         usb_handle_cdc();
         usb_cdc_rx_drain();
     }
+}
+
+void usb_step(void) {
+    /* Only active when controller is enabled */
+    if (!(usb_state.main_ctrl & USB_MAIN_CTRL_EN)) {
+        return;
+    }
+    if (usb_no_host) usb_idle_step();
+    else usb_host_step();
 
     /* Level-triggered IRQ: real HW keeps the line asserted while any
      * unmasked source is pending, so firmware that enables INTE/NVIC after
@@ -789,6 +821,7 @@ void usb_step(void) {
 
 void usb_init(void) {
     memset(&usb_state, 0, sizeof(usb_state_t));
+    usb_idle_end = usb_cycles_from_now(USB_IDLE_US);
     usb_state.ep0_max_packet = 64;
     usb_state.ep_abort_done = 0xFFFFFFFF;
 }

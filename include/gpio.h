@@ -90,6 +90,8 @@ typedef struct {
     uint32_t proc1_inte[6];  /* Interrupt enable for processor 1 */
     uint32_t proc1_intf[6];  /* Interrupt force for processor 1 */
     uint32_t proc1_ints[6];  /* Interrupt status for processor 1 */
+    uint32_t dormant_inte[6]; /* Events that end DORMANT */
+    uint32_t dormant_intf[6];
 
     /* Pad control registers */
     uint32_t pads[NUM_GPIO_PINS];
@@ -130,6 +132,12 @@ int gpio_irq_line_up(int core);
 /* `core` returns from exception `vector`: a level line still up pends
  * IO_IRQ_BANK0 again. */
 void gpio_irq_exception_return(int core, uint32_t vector);
+
+/* Does an event of a pin start the oscillators (DORMANT_WAKE_INTS)? */
+int gpio_wakes_dormant(void);
+/* The next gpio_init() resets the registers alone: the pads hold what they had
+ * until their ISO bits are cleared, as after a power-down of the RP2350. */
+void gpio_isolate(void);
 
 /* External state */
 extern gpio_state_t gpio_state;

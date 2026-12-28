@@ -61,6 +61,7 @@
 #define USB_INTR_TRANS_COMPLETE (1u << 3)
 #define USB_INTR_BUFF_STATUS    (1u << 4)
 #define USB_INTR_BUS_RESET      (1u << 12)
+#define USB_INTR_DEV_SUSPEND    (1u << 14)
 #define USB_INTR_SETUP_REQ      (1u << 16)
 #define USB_INTR_DEV_SOF        (1u << 17)
 
@@ -186,6 +187,10 @@ int      usb_irq_line(void);           /* level of USBCTRL_IRQ */
 
 /* Called from main loop to advance USB host simulation */
 void     usb_step(void);
+
+/* Is there a host at the other end of the cable (default: yes)? It outlives a
+ * reset of the chip. */
+void     usb_set_host(int connected);
 
 /* Push a byte into USB CDC OUT endpoint (for stdin bridging).
  * Returns 1 on success, 0 if the CDC console is not ready or its FIFO is full. */

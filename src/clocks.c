@@ -2,6 +2,7 @@
 #include <string.h>
 #include "clocks.h"
 #include "emulator.h"
+#include "power.h"
 #include "rp2350_rv/rp2350_periph.h"
 
 extern void *membus_rp2350_periph;
@@ -24,6 +25,12 @@ static inline uint32_t psm_proc1_mask(void) {
     return membus_rp2350_mode ? RP2350_PSM_FRCE_OFF_PROC1_BITS : RP2040_PSM_FRCE_OFF_PROC1_BITS;
 }
 
+/* The clocks there are in EN0 and EN1 */
+static uint32_t clock_enable_mask(int reg) {
+    if (!reg) return 0xFFFFFFFFu;
+    return membus_rp2350_mode ? 0x7FFFFFFFu : 0x7FFFu;
+}
+
 /* Initialize all clock-domain peripherals */
 void clocks_init(void) {
     clocks_reset();
@@ -31,6 +38,7 @@ void clocks_init(void) {
 
 /* Reset to power-on defaults */
 void clocks_reset(void) {
+    power_settle();
     memset(&clocks_state, 0, sizeof(clocks_state_t));
 
     /* RP2040 boots with all peripherals held in reset */
@@ -43,6 +51,9 @@ void clocks_reset(void) {
         clocks_state.clk_div[i] = membus_rp2350_mode ? 1u << 16 : 1u << 8;
     }
     clocks_state.rosc_random = 0x3f04b16du;
+    for (int i = 0; i < 2; i++)
+        clocks_state.wake_en[i] = clocks_state.sleep_en[i] = clock_enable_mask(i);
+    clocks_state.xosc_dormant = clocks_state.rosc_dormant = OSC_DORMANT_WAKE;
 
     /* XOSC defaults */
     clocks_state.xosc_startup = 0x00C4; /* Default startup delay */
@@ -60,6 +71,7 @@ void clocks_reset(void) {
     clocks_state.psm_frce_on = 0;
     clocks_state.psm_frce_off = 0;
     clocks_state.psm_wdsel = 0;
+    power_reset();
 }
 
 /* ========================================================================
@@ -122,8 +134,17 @@ static void resets_write(uint32_t addr, uint32_t val, uint32_t alias) {
  * Clocks Peripheral
  * ======================================================================== */
 
+/* WAKE_EN0/1, SLEEP_EN0/1, ENABLED0/1: 0-5, or -1 */
+static int clock_enable_register(uint32_t offset) {
+    uint32_t first = membus_rp2350_mode ? 0xACu : 0xA0u;
+    return offset >= first && offset < first + 24u ? (int)(offset - first) / 4 : -1;
+}
+
 static uint32_t clocks_domain_read(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
+    int en = clock_enable_register(offset);
+    if (en >= 4) en -= power_state == POWER_SLEEP ? 2 : 4; /* ENABLED shows those in force */
+    if (en >= 0) return en < 2 ? clocks_state.wake_en[en] : clocks_state.sleep_en[en - 2];
 
     /* Clock generator registers: 10 generators, stride 0x0C each */
     if (offset < NUM_CLOCK_GENERATORS * 0x0C) {
@@ -197,6 +218,13 @@ static uint32_t clocks_domain_read(uint32_t addr) {
 
 static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
     uint32_t offset = addr & 0xFFF;
+    int en = clock_enable_register(offset);
+    if (en >= 0) {
+        if (en >= 4) return; /* ENABLED is read-only */
+        uint32_t *reg = en < 2 ? &clocks_state.wake_en[en] : &clocks_state.sleep_en[en - 2];
+        *reg = apply_alias_write(*reg, val, alias) & clock_enable_mask(en & 1);
+        return;
+    }
 
     /* Clock generator registers */
     if (offset < NUM_CLOCK_GENERATORS * 0x0C) {
@@ -229,14 +257,23 @@ static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
  * XOSC
  * ======================================================================== */
 
+/* "An invalid write will also select WAKE" */
+static void osc_dormant_write(int osc, uint32_t *reg, uint32_t val, uint32_t alias) {
+    int stop = apply_alias_write(*reg, val, alias) == OSC_DORMANT_KEY;
+    *reg = stop ? OSC_DORMANT_KEY : OSC_DORMANT_WAKE;
+    power_osc_dormant(osc, stop);
+}
+
 static uint32_t xosc_read(uint32_t addr) {
     uint32_t offset = addr & 0xFFF;
     switch (offset) {
         case 0x00: /* CTRL */
             return clocks_state.xosc_ctrl;
-        case 0x04: /* STATUS */
-            /* Always report STABLE and ENABLED */
-            return XOSC_STATUS_STABLE | XOSC_STATUS_ENABLED;
+        case 0x04: /* STATUS: STABLE and ENABLED from the reset on */
+            return (power_osc_is_stable(OSC_XOSC) ? XOSC_STATUS_STABLE : 0u) |
+                   (power_osc_is_on(OSC_XOSC) ? XOSC_STATUS_ENABLED : 0u);
+        case 0x08: /* DORMANT */
+            return clocks_state.xosc_dormant;
         case 0x0C: /* STARTUP */
             return clocks_state.xosc_startup;
         case 0x1C: /* COUNT */
@@ -252,6 +289,10 @@ static void xosc_write(uint32_t addr, uint32_t val, uint32_t alias) {
         case 0x00: /* CTRL */
             clocks_state.xosc_ctrl = apply_alias_write(
                 clocks_state.xosc_ctrl, val, alias);
+            power_osc_enable(OSC_XOSC, clocks_state.xosc_ctrl);
+            break;
+        case 0x08: /* DORMANT */
+            osc_dormant_write(OSC_XOSC, &clocks_state.xosc_dormant, val, alias);
             break;
         case 0x0C: /* STARTUP */
             clocks_state.xosc_startup = apply_alias_write(
@@ -273,8 +314,8 @@ static void xosc_write(uint32_t addr, uint32_t val, uint32_t alias) {
 static uint32_t pll_read(pll_state_t *pll, uint32_t offset) {
     switch (offset) {
         case PLL_CS_OFFSET:
-            /* Always report LOCK=1 */
-            return pll->cs | PLL_CS_LOCK;
+            /* It locks at once when it is switched on. */
+            return pll->cs | (power_pll_is_on(pll) ? PLL_CS_LOCK : 0u);
         case PLL_PWR_OFFSET:
             return pll->pwr;
         case PLL_FBDIV_INT_OFFSET:
@@ -418,7 +459,8 @@ uint64_t clocks_ref_ticks(unsigned gen, uint64_t *phase, uint64_t sys_cycles,
  * the count. Debug pause and arbitrary clock-tree changes are outside this
  * model. */
 void watchdog_advance(uint64_t sys_cycles, uint32_t sys_mhz) {
-    if (watchdog_reboot_pending || !(clocks_state.wdog_ctrl & (1u << 30)))
+    if (watchdog_reboot_pending || !(clocks_state.wdog_ctrl & (1u << 30)) ||
+        (power_stopped & POWER_WATCHDOG))
         return;
     uint64_t ticks = clocks_ref_ticks(RP2350_TICK_WATCHDOG, &clocks_state.wdog_ref_phase,
                                       sys_cycles, sys_mhz);
@@ -502,12 +544,13 @@ static uint32_t rosc_read(uint32_t addr) {
     case 0x00: return clocks_state.rosc_ctrl;
     case 0x04: return clocks_state.rosc_freqa;
     case 0x08: return clocks_state.rosc_freqb;
+    case 0x0C: return clocks_state.rosc_dormant;
     case 0x10: return clocks_state.rosc_div;
     case 0x14: return clocks_state.rosc_phase;
     case 0x18: {
-        /* STATUS: bit 31=STABLE, bit 24=ENABLED, bit 12=DIV_RUNNING */
-        uint32_t enabled = ((clocks_state.rosc_ctrl >> 12) & 0xFFF) == 0xFAB ? 1 : 0;
-        return (1u << 31) | (enabled << 24) | (1u << 12);
+        /* STATUS: STABLE 31, BADWRITE 24, DIV_RUNNING 16, ENABLED 12 */
+        return (power_osc_is_stable(OSC_ROSC) ? 1u << 31 | 1u << 16 : 0u) |
+               (power_osc_is_on(OSC_ROSC) ? 1u << 12 : 0u);
     }
     case 0x1C: {
         /* RANDOMBIT: pseudo-random via LFSR */
@@ -532,12 +575,16 @@ static void rosc_write(uint32_t addr, uint32_t val, uint32_t alias) {
         break;
     case 0x00:
         clocks_state.rosc_ctrl = apply_alias_write(clocks_state.rosc_ctrl, val, alias);
+        power_osc_enable(OSC_ROSC, clocks_state.rosc_ctrl);
         break;
     case 0x04:
         clocks_state.rosc_freqa = apply_alias_write(clocks_state.rosc_freqa, val, alias);
         break;
     case 0x08:
         clocks_state.rosc_freqb = apply_alias_write(clocks_state.rosc_freqb, val, alias);
+        break;
+    case 0x0C:
+        osc_dormant_write(OSC_ROSC, &clocks_state.rosc_dormant, val, alias);
         break;
     case 0x10:
         clocks_state.rosc_div = apply_alias_write(clocks_state.rosc_div, val, alias);
@@ -609,7 +656,7 @@ uint32_t clocks_read32(uint32_t addr) {
     return 0;
 }
 
-void clocks_write32(uint32_t addr, uint32_t val) {
+static void clocks_write(uint32_t addr, uint32_t val) {
     uint32_t base_aligned = addr & ~0x3FFF;
     uint32_t alias = (addr >> 12) & 0x3;
     uint32_t canonical = base_aligned | (addr & 0xFFF);
@@ -649,4 +696,10 @@ void clocks_write32(uint32_t addr, uint32_t val) {
         psm_write(canonical, val, alias);
     else if (base_aligned == ROSC_BASE)
         rosc_write(canonical, val, alias);
+}
+
+void clocks_write32(uint32_t addr, uint32_t val) {
+    power_settle();
+    clocks_write(addr, val);
+    power_update();
 }

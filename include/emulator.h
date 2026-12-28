@@ -231,6 +231,10 @@ extern cpu_state_dual_t cores[NUM_CORES];
 /* WFE and SEV of the active core (ARMv6-M, B1.5.18). */
 void cpu_wait_for_event(void);
 void cpu_send_event(void);
+/* An event for one core: SCR.SEVONPEND */
+void cpu_event(int core);
+/* Processor cycles of both cores since the start, without those of a sleep */
+uint64_t cpu_awake_cycles(void);
 extern uint32_t shared_ram[SHARED_RAM_SIZE / 4];
 extern uint32_t spinlocks[SPINLOCK_SIZE];
 

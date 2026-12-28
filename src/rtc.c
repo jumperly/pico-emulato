@@ -16,6 +16,7 @@
 #include <string.h>
 #include "rtc.h"
 #include "nvic.h"
+#include "power.h"
 
 rtc_state_t rtc_state;
 
@@ -165,7 +166,7 @@ void rtc_write32(uint32_t offset, uint32_t val) {
 
 /* Tick RTC based on elapsed microseconds from timer */
 void rtc_tick(uint32_t elapsed_us) {
-    if (!(rtc_state.ctrl & RTC_CTRL_ENABLE)) return;
+    if (!(rtc_state.ctrl & RTC_CTRL_ENABLE) || (power_stopped & POWER_RTC)) return;
 
     rtc_state.tick_acc += elapsed_us;
 

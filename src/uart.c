@@ -3,6 +3,7 @@
 #include "emulator.h"
 #include "uart.h"
 #include "nvic.h"
+#include "power.h"
 #include "netbridge.h"
 #include "wire.h"
 #include "usb.h"
@@ -82,7 +83,7 @@ static uint32_t uart_rt_timeout(const uart_state_t *u) {
 void uart_advance(uint32_t cycles) {
     for (int i = 0; i < 2; i++) {
         uart_state_t *u = &uart_state[i];
-        if (u->rx_rt_ctr == 0) continue;
+        if (u->rx_rt_ctr == 0 || (power_stopped & POWER_UART(i))) continue;
         u->rx_rt_ctr = u->rx_rt_ctr > cycles ? u->rx_rt_ctr - cycles : 0;
         if (u->rx_rt_ctr == 0 && u->rx_count > 0 && !(u->ris & UART_INT_RT)) {
             cpu_outside++;

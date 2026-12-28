@@ -9,6 +9,8 @@
 #include "i2c.h"
 #include "i2c_bitbang.h"
 #include "pio.h"
+#include "power.h"
+#include "rp2350_rv/rp2350_periph.h"
 
 #ifdef __EMSCRIPTEN__
 /* A host-side ring captures every SIO/PIO output or output-enable edge in
@@ -76,6 +78,9 @@ static int gpio_wired;
 
 /* What the interrupt logic saw at its last check (gpio_refresh_levels). */
 static uint64_t gpio_seen;
+
+static int gpio_isolated;
+void gpio_isolate(void) { gpio_isolated = 1; }
 
 static void gpio_put_in(uint32_t pin, uint32_t level) {
     uint32_t *in = pin < 32 ? &gpio_state.gpio_in : &gpio_state.gpio_in_hi;
@@ -177,6 +182,10 @@ void gpio_init(void) {
 
 /* Reset GPIO to power-on defaults */
 void gpio_reset(void) {
+    const uint64_t input_on = gpio_input_on, given = gpio_given, outside = gpio_outside;
+    const uint32_t in = gpio_effective_pins(), in_hi = gpio_state.gpio_in_hi;
+    const int isolated = gpio_isolated;
+    gpio_isolated = 0;
     memset(&gpio_state, 0, sizeof(gpio_state_t));
     gpio_driven_mask = 0;
     gpio_given = gpio_outside = gpio_seen = 0;
@@ -194,6 +203,13 @@ void gpio_reset(void) {
         gpio_state.pins[i].ctrl = GPIO_FUNC_NULL;
         gpio_state.pads[i] = membus_rp2350_mode ? 0x116u : i >= 26 && i < 30 ? 0x16u : 0x56u;
         gpio_pad_changed(i);
+    }
+    if (isolated) {
+        gpio_input_on = input_on;
+        gpio_given = given;
+        gpio_outside = outside;
+        gpio_state.gpio_in = in;
+        gpio_state.gpio_in_hi = in_hi;
     }
     gpio_seen = gpio_buffered();
     gpio_state.voltage_select = 0x00000001;  /* L5: default 3V3 bank voltage */
@@ -220,9 +236,13 @@ static inline uint32_t gpio_nibble_spread(uint32_t b) {
  * since the last check latches the bit of its edge, whatever made it: the
  * outside, an output, a pull or the buffer itself, which reads 0 while it is
  * off. The RP2040 has GPIO 0-29: the INTR3 fields of 30 and 31 are reserved
- * and read 0 (RP2040 datasheet 2.19.6.1, INTR3). */
+ * and read 0 (RP2040 datasheet 2.19.6.1, INTR3). Without the clock of the
+ * block nothing of this happens; a DORMANT chip has none and hears the pins
+ * all the same, and so does POWMAN in every state. */
 static void gpio_refresh_levels(void) {
     uint64_t pins = gpio_buffered();
+    if (membus_rp2350_mode && membus_rp2350_periph) rp2350_pins_are(membus_rp2350_periph, pins);
+    if ((power_stopped & POWER_IO) && power_state != POWER_DORMANT) return;
     uint64_t changed = pins ^ gpio_seen;
     uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
     gpio_seen = pins;
@@ -296,6 +316,38 @@ void gpio_irq_exception_return(int core, uint32_t vector) {
         nvic_signal_irq_core(core, irq);
 }
 
+/* The groups of interrupt registers follow each other: from 0xF0 on with 4
+ * registers each on RP2040, from 0x230 on with 6 each on RP2350. A hybrid map
+ * (6 regs at RP2040 addresses) matches neither chip and silently misroutes
+ * guest IRQ setup (e.g. CYW43 HOST_WAKE on pin 24: guest INTE3@0x10C landed in
+ * our INTE1 on RP2040, so RX IRQs died). */
+enum {
+    GPIO_INTR, GPIO_PROC0_INTE, GPIO_PROC0_INTF, GPIO_PROC0_INTS,
+    GPIO_PROC1_INTE, GPIO_PROC1_INTF, GPIO_PROC1_INTS,
+    GPIO_DORMANT_INTE, GPIO_DORMANT_INTF, GPIO_DORMANT_INTS, GPIO_IRQ_GROUPS
+};
+
+static int gpio_irq_register(uint32_t off, int *idx) {
+    uint32_t first = membus_rp2350_mode ? 0x230u : 0xF0u, regs = membus_rp2350_mode ? 6u : 4u;
+    if (off < first || off >= first + GPIO_IRQ_GROUPS * regs * 4u) return -1;
+    uint32_t reg = (off - first) / 4u;
+    *idx = (int)(reg % regs);
+    return (int)(reg / regs);
+}
+
+/* DORMANT_WAKE_INTS: events of the pins for a stopped oscillator, which no
+ * processor hears of (RP2040 datasheet 2.11.5.3, RP2350 9.5) */
+static uint32_t gpio_dormant_ints(int reg) {
+    return (gpio_state.intr[reg] | gpio_state.dormant_intf[reg]) & gpio_state.dormant_inte[reg];
+}
+
+int gpio_wakes_dormant(void) {
+    uint32_t active = 0;
+    gpio_refresh_levels();
+    for (int i = 0; i < 6; i++) active |= gpio_dormant_ints(i);
+    return active != 0;
+}
+
 /* Compute effective pin values (what SIO_GPIO_IN would return).
  * Canonical model: a pin reads from OUT iff its OE bit is set, else
  * from IN. OE is the output-enable — OUT without OE does not drive.
@@ -364,14 +416,7 @@ uint32_t gpio_read32(uint32_t addr) {
         }
     }
 
-    /* IO_BANK0 interrupt registers. Layout differs per chip:
-     *   RP2040: INTR0-3 @0xF0,  P0INTE @0x100, P0INTF @0x110, P0INTS @0x120,
-     *           P1INTE @0x130, P1INTF @0x140, P1INTS @0x150 (4 regs each)
-     *   RP2350: INTR0-5 @0x230, P0INTE @0x248, P0INTF @0x260, P0INTS @0x278,
-     *           P1INTE @0x290, P1INTF @0x2A8, P1INTS @0x2C0 (6 regs each)
-     * A hybrid map (6 regs at RP2040 addresses) matches neither chip and
-     * silently misroutes guest IRQ setup (e.g. CYW43 HOST_WAKE on pin 24:
-     * guest INTE3@0x10C landed in our INTE1 on RP2040, so RX IRQs died). */
+    /* IO_BANK0 interrupt registers */
     {
         /* Active IO_BANK0 base: RP2350 guests (Arduino M33, SDK) use
          * 0x40028000, RP2040 guests use 0x40014000 (see gpio.h). */
@@ -384,41 +429,21 @@ uint32_t gpio_read32(uint32_t addr) {
         else if (addr >= iobase + REG_ALIAS_XOR_BITS && addr < iobase + REG_ALIAS_XOR_BITS + 0x400)
             base_addr -= REG_ALIAS_XOR_BITS;
 
-        uint32_t off = base_addr - iobase;
-        int rp2350 = membus_rp2350_mode;
-        /* (kind, index): 0=INTR 1=P0INTE 2=P0INTF 3=P0INTS 4=P1INTE 5=P1INTF 6=P1INTS */
-        int kind = -1, idx = 0;
-        if (!rp2350) {
-            if (off >= 0xF0 && off < 0x100)       { kind = 0; idx = (off - 0xF0) / 4; }
-            else if (off >= 0x100 && off < 0x110) { kind = 1; idx = (off - 0x100) / 4; }
-            else if (off >= 0x110 && off < 0x120) { kind = 2; idx = (off - 0x110) / 4; }
-            else if (off >= 0x120 && off < 0x130) { kind = 3; idx = (off - 0x120) / 4; }
-            else if (off >= 0x130 && off < 0x140) { kind = 4; idx = (off - 0x130) / 4; }
-            else if (off >= 0x140 && off < 0x150) { kind = 5; idx = (off - 0x140) / 4; }
-            else if (off >= 0x150 && off < 0x160) { kind = 6; idx = (off - 0x150) / 4; }
-        } else {
-            if (off >= 0x230 && off < 0x248)      { kind = 0; idx = (off - 0x230) / 4; }
-            else if (off >= 0x248 && off < 0x260) { kind = 1; idx = (off - 0x248) / 4; }
-            else if (off >= 0x260 && off < 0x278) { kind = 2; idx = (off - 0x260) / 4; }
-            else if (off >= 0x278 && off < 0x290) { kind = 3; idx = (off - 0x278) / 4; }
-            else if (off >= 0x290 && off < 0x2A8) { kind = 4; idx = (off - 0x290) / 4; }
-            else if (off >= 0x2A8 && off < 0x2C0) { kind = 5; idx = (off - 0x2A8) / 4; }
-            else if (off >= 0x2C0 && off < 0x2D8) { kind = 6; idx = (off - 0x2C0) / 4; }
-        }
+        int idx, kind = gpio_irq_register(base_addr - iobase, &idx);
         if (kind >= 0) {
-            int nreg = rp2350 ? 6 : 4;
-            if (idx >= 0 && idx < nreg) {
-                /* INTR and INTS show the current levels (no NVIC signal). */
-                if (kind == 0 || kind == 3 || kind == 6) gpio_update_ints();
-                switch (kind) {
-                case 0: return gpio_state.intr[idx];
-                case 1: return gpio_state.proc0_inte[idx];
-                case 2: return gpio_state.proc0_intf[idx];
-                case 3: return gpio_state.proc0_ints[idx];
-                case 4: return gpio_state.proc1_inte[idx];
-                case 5: return gpio_state.proc1_intf[idx];
-                case 6: return gpio_state.proc1_ints[idx];
-                }
+            /* INTR and INTS show the current levels (no NVIC signal). */
+            gpio_update_ints();
+            switch (kind) {
+            case GPIO_INTR:         return gpio_state.intr[idx];
+            case GPIO_PROC0_INTE:   return gpio_state.proc0_inte[idx];
+            case GPIO_PROC0_INTF:   return gpio_state.proc0_intf[idx];
+            case GPIO_PROC0_INTS:   return gpio_state.proc0_ints[idx];
+            case GPIO_PROC1_INTE:   return gpio_state.proc1_inte[idx];
+            case GPIO_PROC1_INTF:   return gpio_state.proc1_intf[idx];
+            case GPIO_PROC1_INTS:   return gpio_state.proc1_ints[idx];
+            case GPIO_DORMANT_INTE: return gpio_state.dormant_inte[idx];
+            case GPIO_DORMANT_INTF: return gpio_state.dormant_intf[idx];
+            case GPIO_DORMANT_INTS: return gpio_dormant_ints(idx);
             }
             return 0;
         }
@@ -628,45 +653,24 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             base_addr -= REG_ALIAS_XOR_BITS;
         }
 
-        /* Same arch-aware map as the read path (see gpio_read32). */
-        uint32_t off = base_addr - iobase;
-        int rp2350 = membus_rp2350_mode;
-        int kind = -1, idx = 0;
-        if (!rp2350) {
-            if (off >= 0xF0 && off < 0x100)       { kind = 0; idx = (off - 0xF0) / 4; }
-            else if (off >= 0x100 && off < 0x110) { kind = 1; idx = (off - 0x100) / 4; }
-            else if (off >= 0x110 && off < 0x120) { kind = 2; idx = (off - 0x110) / 4; }
-            else if (off >= 0x120 && off < 0x130) { kind = 3; idx = (off - 0x120) / 4; }
-            else if (off >= 0x130 && off < 0x140) { kind = 4; idx = (off - 0x130) / 4; }
-            else if (off >= 0x140 && off < 0x150) { kind = 5; idx = (off - 0x140) / 4; }
-            else if (off >= 0x150 && off < 0x160) { kind = 6; idx = (off - 0x150) / 4; }
-        } else {
-            if (off >= 0x230 && off < 0x248)      { kind = 0; idx = (off - 0x230) / 4; }
-            else if (off >= 0x248 && off < 0x260) { kind = 1; idx = (off - 0x248) / 4; }
-            else if (off >= 0x260 && off < 0x278) { kind = 2; idx = (off - 0x260) / 4; }
-            else if (off >= 0x278 && off < 0x290) { kind = 3; idx = (off - 0x278) / 4; }
-            else if (off >= 0x290 && off < 0x2A8) { kind = 4; idx = (off - 0x290) / 4; }
-            else if (off >= 0x2A8 && off < 0x2C0) { kind = 5; idx = (off - 0x2A8) / 4; }
-            else if (off >= 0x2C0 && off < 0x2D8) { kind = 6; idx = (off - 0x2C0) / 4; }
-        }
+        int idx, kind = gpio_irq_register(base_addr - iobase, &idx);
         if (kind >= 0) {
-            int nreg = rp2350 ? 6 : 4;
             uint32_t *reg_ptr = NULL;
-            if (idx >= 0 && idx < nreg) {
-                if (kind == 1 && idx == 3)
-                    fprintf(stderr, "[GPIO-TRACE] INTE3 write 0x%08X (alias=%u pc=0x%08X)\n",
-                            val, irq_alias, cpu.r[15]);
-                switch (kind) {
-                case 0: /* INTR - W1C regardless of alias; only the edge
-                         * bits clear, the level bits are read-only */
-                    gpio_state.intr[idx] &= ~(val & GPIO_INTR_EDGE_BITS);
-                    break;
-                case 1: reg_ptr = &gpio_state.proc0_inte[idx]; break;
-                case 2: reg_ptr = &gpio_state.proc0_intf[idx]; break;
-                case 4: reg_ptr = &gpio_state.proc1_inte[idx]; break;
-                case 5: reg_ptr = &gpio_state.proc1_intf[idx]; break;
-                default: break; /* INTS read-only */
-                }
+            if (kind == GPIO_PROC0_INTE && idx == 3)
+                fprintf(stderr, "[GPIO-TRACE] INTE3 write 0x%08X (alias=%u pc=0x%08X)\n",
+                        val, irq_alias, cpu.r[15]);
+            switch (kind) {
+            case GPIO_INTR: /* W1C regardless of alias; only the edge
+                             * bits clear, the level bits are read-only */
+                gpio_state.intr[idx] &= ~(val & GPIO_INTR_EDGE_BITS);
+                break;
+            case GPIO_PROC0_INTE:   reg_ptr = &gpio_state.proc0_inte[idx]; break;
+            case GPIO_PROC0_INTF:   reg_ptr = &gpio_state.proc0_intf[idx]; break;
+            case GPIO_PROC1_INTE:   reg_ptr = &gpio_state.proc1_inte[idx]; break;
+            case GPIO_PROC1_INTF:   reg_ptr = &gpio_state.proc1_intf[idx]; break;
+            case GPIO_DORMANT_INTE: reg_ptr = &gpio_state.dormant_inte[idx]; break;
+            case GPIO_DORMANT_INTF: reg_ptr = &gpio_state.dormant_intf[idx]; break;
+            default: break;
             }
             /* INTS is read-only */
 

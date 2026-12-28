@@ -4,6 +4,7 @@
 #include "timer.h"
 #include "emulator.h"
 #include "nvic.h"
+#include "power.h"
 
 /* Timer state */
 timer_state_t timer_state;
@@ -74,7 +75,7 @@ uint32_t timer_next_wakeup_us(void) {
 
 void timer_tick(uint32_t cycles) {
     cpu_outside++;
-    if (timer_state.paused) {
+    if (timer_state.paused || (power_stopped & POWER_TIMER0)) {
         return;
     }
 

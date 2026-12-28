@@ -11,6 +11,7 @@
 #include "rp2350_rv/rp2350_memmap.h"
 #include "emulator.h"
 #include "nvic.h"
+#include "power.h"
 
 static void powman_init(rp2350_powman_state_t *p);
 static void otp_init(rp2350_otp_state_t *o);
@@ -122,22 +123,38 @@ static void ticks_write(rp2350_ticks_state_t *t, uint32_t offset, uint32_t val) 
  * 0x5AFE in the upper half of the write; SCRATCH, BOOT and the interrupt
  * registers are plain (RP2350 datasheet 6.4). The always-on timer counts
  * milliseconds of the LPOSC (32.768 kHz) or the XOSC (12 MHz) through a 16.16
- * divider (12.10). The voltage regulator, the brown-out detector, the ticks
- * from a GPIO and the power-down of the domains have no model: their registers
- * read back.
+ * divider (12.10). The domains go down and up as STATE asks (6.2.3), at once:
+ * CHANGING is never seen. The voltage regulator, the brown-out detector, the
+ * ticks from a GPIO and the start through the vector of BOOT0-3 have no model:
+ * their registers read back.
  * ======================================================================== */
 
 enum {
     PM_BADPASSWD = 0x00, PM_VREG_STS = 0x08, PM_STATE = 0x38,
     PM_LPOSC_KHZ = 0x50, PM_XOSC_KHZ = 0x58, PM_SET_TIME = 0x60,
     PM_READ_UPPER = 0x70, PM_READ_LOWER = 0x74, PM_ALARM_TIME = 0x78,
-    PM_TIMER = 0x88, PM_LAST_PWRUP = 0xA0, PM_DBGCONFIG = 0xAC,
+    PM_TIMER = 0x88, PM_PWRUP = 0x8C, PM_PWRUP_REQ = 0x9C, PM_LAST_PWRUP = 0xA0, PM_DBGCONFIG = 0xAC,
     PM_INTR = 0xE0, PM_INTE = 0xE4, PM_INTF = 0xE8, PM_INTS = 0xEC,
 };
+/* STATE: REQ 7:4 and CURRENT 3:0, a set bit is a domain that is off */
+#define PM_SWCORE       (1u << 3)
+#define PM_XIP          (1u << 2)
+#define PM_SRAM         (1u << 1 | 1u << 0)
+#define PM_REQ_IGNORED  (1u << 8)
+#define PM_PWRUP_WHILE_WAITING (1u << 9)
+#define PM_BAD_SW_REQ   (1u << 10)
+#define PM_WAITING      (1u << 12)
+/* PWRUP0-3 */
+#define PM_PWRUP_ENABLE (1u << 6)
+#define PM_PWRUP_HIGH   (1u << 7)
+#define PM_PWRUP_EDGE   (1u << 8)
+#define PM_PWRUP_STATUS (1u << 9)
+#define PM_PWRUP_RAW    (1u << 10)
 /* TIMER */
 #define PM_RUN          (1u << 1)
 #define PM_CLEAR        (1u << 2)
 #define PM_ALARM_ENAB   (1u << 4)
+#define PM_PWRUP_ON_ALARM (1u << 5)
 #define PM_ALARM        (1u << 6)
 #define PM_USE_LPOSC    (1u << 8)
 #define PM_USE_XOSC     (1u << 9)
@@ -168,9 +185,28 @@ static uint64_t powman_time(const rp2350_powman_state_t *p, uint32_t offset) {
     return time;
 }
 
+/* INTR: PWRUP_WHILE_WAITING 3, STATE_REQ_IGNORED 2, TIMER 1 */
+static uint32_t powman_intr(const rp2350_powman_state_t *p) {
+    uint32_t state = PM_REG(p, PM_STATE) >> 6 & (PM_REQ_IGNORED | PM_PWRUP_WHILE_WAITING) >> 6;
+    return state | (PM_REG(p, PM_TIMER) & PM_ALARM ? PM_INT_TIMER : 0u);
+}
+
 static uint32_t powman_ints(const rp2350_powman_state_t *p) {
-    uint32_t intr = PM_REG(p, PM_TIMER) & PM_ALARM ? PM_INT_TIMER : 0u;
-    return (intr | PM_REG(p, PM_INTF)) & PM_REG(p, PM_INTE);
+    return (powman_intr(p) | PM_REG(p, PM_INTF)) & PM_REG(p, PM_INTE);
+}
+
+/* CURRENT_PWRUP_REQ: the pins that asked for it, the alarm while it is up */
+static uint32_t powman_requests(const rp2350_powman_state_t *p) {
+    const uint32_t alarm = PM_ALARM | PM_ALARM_ENAB | PM_PWRUP_ON_ALARM;
+    return PM_REG(p, PM_PWRUP_REQ) | ((PM_REG(p, PM_TIMER) & alarm) == alarm ? 1u << 6 : 0u);
+}
+
+/* "If there is a power up request while in STATE.WAITING, PWRUP_WHILE_WAITING
+ * is set, which can also raise an interrupt" (6.2.3.1) */
+static void powman_wait_ends(rp2350_powman_state_t *p) {
+    uint32_t *state = &PM_REG(p, PM_STATE);
+    if ((*state & PM_WAITING) && powman_requests(p))
+        *state = (*state & ~PM_WAITING) | PM_PWRUP_WHILE_WAITING;
 }
 
 /* The alarm stays due while the time is not before it. */
@@ -178,6 +214,7 @@ static void powman_update(rp2350_powman_state_t *p) {
     const uint32_t on = PM_RUN | PM_ALARM_ENAB;
     if ((PM_REG(p, PM_TIMER) & on) == on && p->time_ms >= powman_time(p, PM_ALARM_TIME))
         PM_REG(p, PM_TIMER) |= PM_ALARM;
+    powman_wait_ends(p);
     uint32_t ints = powman_ints(p);
     for (int c = 0; c < 2; c++) {
         nvic_set_line(c, RP2350_IRQ_POWMAN_IRQ_POW, (ints & ~PM_INT_TIMER) != 0);
@@ -185,14 +222,146 @@ static void powman_update(rp2350_powman_state_t *p) {
     }
 }
 
-static void powman_tick(rp2350_powman_state_t *p, uint32_t us) {
-    if (!(PM_REG(p, PM_TIMER) & PM_RUN)) return;
+/* The timer counts the source's kHz in 16.16 for each microsecond; a
+ * millisecond is a thousand times the divider. */
+static uint64_t powman_rate(const rp2350_powman_state_t *p) {
+    return p->xosc ? 12000ull << 16 : 32ull << 16 | 0xC49Cu;
+}
+
+static uint64_t powman_ms(const rp2350_powman_state_t *p) {
     uint32_t khz = p->xosc ? PM_XOSC_KHZ : PM_LPOSC_KHZ;
-    uint64_t divider = (uint64_t)PM_REG(p, khz) << 16 | PM_REG(p, khz + 4);
-    if (!divider) return;
-    /* the source's kHz in 16.16, for each microsecond */
-    p->phase += us * (p->xosc ? 12000ull << 16 : 32ull << 16 | 0xC49Cu);
-    uint64_t ms = divider * 1000u;
+    return ((uint64_t)PM_REG(p, khz) << 16 | PM_REG(p, khz + 4)) * 1000u;
+}
+
+/* The low power oscillator never stops; the crystal comes through clk_ref. */
+static int powman_counts(const rp2350_powman_state_t *p) {
+    return (PM_REG(p, PM_TIMER) & PM_RUN) && powman_ms(p) &&
+           !(p->xosc && (power_stopped & POWER_AON));
+}
+
+int rp2350_alarm_is_due(const rp2350_periph_state_t *state) {
+    const uint32_t due = PM_ALARM_ENAB | PM_ALARM;
+    return (PM_REG(&state->powman, PM_TIMER) & due) == due;
+}
+
+uint64_t rp2350_alarm_us(const rp2350_periph_state_t *state) {
+    const rp2350_powman_state_t *p = &state->powman;
+    if (!(PM_REG(p, PM_TIMER) & PM_ALARM_ENAB) || !powman_counts(p)) return UINT64_MAX;
+    uint64_t alarm = powman_time(p, PM_ALARM_TIME), left = alarm > p->time_ms ? alarm - p->time_ms : 0;
+    if (left > UINT32_MAX) return UINT64_MAX; /* 49 days */
+    uint64_t phase = left * powman_ms(p), rate = powman_rate(p);
+    return phase > p->phase ? (phase - p->phase + rate - 1u) / rate : 0;
+}
+
+/* ---- The domains ---- */
+
+/* SRAM0 is the banks 0-3, SRAM1 the banks 4-9 (6.2.1). What was in a memory that
+ * goes off is lost. */
+static void powman_lost(uint32_t domains) {
+    if (!rp2350_sram_ptr) return;
+    if (domains & 2u) memset(rp2350_sram_ptr, 0, 256u * 1024u);
+    if (domains & 1u) memset(rp2350_sram_ptr + 256u * 1024u, 0, 264u * 1024u);
+    if (domains & PM_SRAM) cpu_outside++;
+}
+
+/* A write to STATE.REQ (6.2.3.1). The memories follow at once; the switched core,
+ * and the memories that go with it, wait for both processors to sleep. */
+static void powman_ask(rp2350_powman_state_t *p, uint32_t req, uint32_t cleared) {
+    uint32_t *state = &PM_REG(p, PM_STATE), now = *state & 0xFu;
+    uint32_t flags = *state & (PM_REQ_IGNORED | PM_PWRUP_WHILE_WAITING) & ~cleared;
+    if (req != now && powman_requests(p)) {
+        *state = (*state & 0xFFu) | flags | PM_REQ_IGNORED;
+        return;
+    }
+    if (((req & ~now) && (now & ~req)) || (req & (PM_SWCORE | PM_XIP)) == PM_XIP) {
+        /* "It will then implement the power-up requests and ignore the power
+         * down requests." */
+        flags |= PM_BAD_SW_REQ;
+        now &= req;
+    } else if (req & PM_SWCORE) {
+        flags |= PM_WAITING;
+    } else {
+        powman_lost(req & ~now);
+        now = req;
+    }
+    *state = req << 4 | now | flags;
+}
+
+int rp2350_power_down_waits(const rp2350_periph_state_t *state) {
+    return (PM_REG(&state->powman, PM_STATE) & PM_WAITING) != 0;
+}
+
+void rp2350_power_down(rp2350_periph_state_t *state) {
+    rp2350_powman_state_t *p = &state->powman;
+    uint32_t req = PM_REG(p, PM_STATE) >> 4 & 0xFu;
+    powman_lost(req & ~PM_REG(p, PM_STATE));
+    PM_REG(p, PM_STATE) = req << 4 | req;
+    p->xosc = 0; /* "reverts to TIMER.USING_LPOSC before the XOSC stops" (12.10.5.3) */
+}
+
+uint32_t rp2350_power_up_asked(const rp2350_periph_state_t *state) {
+    return powman_requests(&state->powman);
+}
+
+uint64_t rp2350_power_up_us(const rp2350_periph_state_t *state) {
+    return PM_REG(&state->powman, PM_TIMER) & PM_PWRUP_ON_ALARM ? rp2350_alarm_us(state) : UINT64_MAX;
+}
+
+/* The boot ROM switches the memories on that SEQ_CFG left off (5.2.2). */
+void rp2350_power_up(rp2350_periph_state_t *state) {
+    rp2350_powman_state_t *p = &state->powman;
+    PM_REG(p, PM_LAST_PWRUP) = powman_requests(p);
+    PM_REG(p, POWMAN_CHIP_RESET) = POWMAN_HAD_SWCORE_PD;
+    PM_REG(p, PM_STATE) = 0;
+    powman_update(p);
+}
+
+int rp2350_sram_domains_on(const rp2350_periph_state_t *state) {
+    uint32_t off = PM_REG(&state->powman, PM_STATE);
+    return !(off & 2u) + !(off & 1u);
+}
+
+/* PWRUP0-3 look at the pins with the clock of the always-on domain. "Both types
+ * of event get latched into the current_pwrup_req register", an edge in STATUS
+ * too. */
+static void powman_look(rp2350_powman_state_t *p, uint64_t changed) {
+    for (uint32_t i = 0; i < 4; i++) {
+        uint32_t *reg = &PM_REG(p, PM_PWRUP + 4 * i), source = *reg & 0x3Fu;
+        if (!(*reg & PM_PWRUP_ENABLE) || source >= 48u) continue;
+        if ((p->pins >> source & 1u) != (*reg & PM_PWRUP_HIGH ? 1u : 0u)) continue;
+        if (*reg & PM_PWRUP_EDGE) {
+            if (!(changed >> source & 1u)) continue;
+            *reg |= PM_PWRUP_STATUS;
+        }
+        PM_REG(p, PM_PWRUP_REQ) |= 2u << i;
+        powman_update(p);
+    }
+}
+
+void rp2350_pins_are(rp2350_periph_state_t *state, uint64_t pins) {
+    uint64_t changed = pins ^ state->powman.pins;
+    state->powman.pins = pins;
+    if (changed) powman_look(&state->powman, changed);
+}
+
+/* A write to one of them: `next` is what it leaves there, `clears` the bits it
+ * wrote as 1. */
+static void powman_write_pwrup(rp2350_powman_state_t *p, uint32_t i, uint32_t next, uint32_t clears) {
+    uint32_t *reg = &PM_REG(p, PM_PWRUP + 4 * i);
+    *reg = (next & 0x1FFu) | (*reg & ~clears & PM_PWRUP_STATUS);
+    if (!(*reg & PM_PWRUP_ENABLE)) PM_REG(p, PM_PWRUP_REQ) &= ~(2u << i);
+    powman_look(p, 0);
+}
+
+static uint32_t powman_read_pwrup(const rp2350_powman_state_t *p, uint32_t val) {
+    uint32_t source = val & 0x3Fu;
+    return (val & PM_PWRUP_ENABLE) && source < 48u && (p->pins >> source & 1u) ? val | PM_PWRUP_RAW : val;
+}
+
+static void powman_tick(rp2350_powman_state_t *p, uint32_t us) {
+    if (!powman_counts(p)) return;
+    p->phase += us * powman_rate(p);
+    uint64_t ms = powman_ms(p);
     if (p->phase < ms) return;
     p->time_ms += p->phase / ms;
     p->phase %= ms;
@@ -206,7 +375,10 @@ static uint32_t powman_read(const rp2350_powman_state_t *p, uint32_t offset) {
     case PM_READ_LOWER: return (uint32_t)p->time_ms;
     case PM_TIMER:
         return val & PM_RUN ? val | (p->xosc ? PM_USING_XOSC : PM_USING_LPOSC) : val;
-    case PM_INTR: return PM_REG(p, PM_TIMER) & PM_ALARM ? PM_INT_TIMER : 0;
+    case PM_PWRUP: case PM_PWRUP + 4: case PM_PWRUP + 8: case PM_PWRUP + 12:
+        return powman_read_pwrup(p, val);
+    case PM_PWRUP_REQ: return powman_requests(p);
+    case PM_INTR: return powman_intr(p);
     case PM_INTS: return powman_ints(p);
     default: return val;
     }
@@ -240,17 +412,15 @@ static void powman_write(rp2350_powman_state_t *p, uint32_t offset, uint32_t val
     case PM_BADPASSWD:
         if (val & 1u) PM_REG(p, offset) = 0;
         return;
-    case PM_VREG_STS: case PM_READ_UPPER: case PM_READ_LOWER: case PM_LAST_PWRUP:
+    case PM_VREG_STS: case PM_READ_UPPER: case PM_READ_LOWER: case PM_PWRUP_REQ: case PM_LAST_PWRUP:
     case PM_INTR: case PM_INTS:
         return;
-    case PM_STATE: {
-        /* A set bit of REQ asks to power a domain down. The memories follow at
-         * once; the switched core waits for the processors to sleep and stays
-         * on here (WAITING). */
-        uint32_t req = next >> 4 & 0xFu;
-        PM_REG(p, offset) = req << 4 | (req & 8u ? cur & 0xFu : req) | (req & 8u ? 1u << 12 : 0u);
-        return;
-    }
+    case PM_STATE:
+        powman_ask(p, next >> 4 & 0xFu, alias == 0x2000u ? 0u : val);
+        break;
+    case PM_PWRUP: case PM_PWRUP + 4: case PM_PWRUP + 8: case PM_PWRUP + 12:
+        powman_write_pwrup(p, (offset - PM_PWRUP) / 4u, next, alias == 0x2000u ? 0u : val);
+        break;
     case PM_TIMER:
         powman_write_timer(p, next, (val & PM_ALARM) && alias != 0x2000u);
         break;
@@ -487,7 +657,7 @@ static void timer1_write(rp2350_timer1_state_t *t, uint32_t offset, uint32_t val
 
 void rp2350_timer1_tick(rp2350_periph_state_t *state, uint32_t us) {
     rp2350_timer1_state_t *t = &state->timer1;
-    if (t->paused || us == 0) return;
+    if (t->paused || us == 0 || (power_stopped & POWER_TIMER1)) return;
     /* Check alarms: ALARMn == TIMELR, as in timer_tick (timer.c) */
     uint32_t prev_lo = (uint32_t)t->time_us;
     t->time_us += us;

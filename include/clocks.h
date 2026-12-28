@@ -98,6 +98,10 @@
 #define XOSC_STATUS_STABLE      (1u << 31)
 #define XOSC_STATUS_ENABLED     (1u << 12)
 
+/* DORMANT of both oscillators: "coma" stops one, anything else reads "wake" */
+#define OSC_DORMANT_KEY         0x636F6D61u
+#define OSC_DORMANT_WAKE        0x77616B65u
+
 /* PLL_SYS (0x40028000) and PLL_USB (0x4002C000) */
 #define PLL_SYS_BASE            0x40028000
 #define PLL_USB_BASE            0x4002C000
@@ -164,11 +168,14 @@ typedef struct {
     /* Clocks */
     uint32_t clk_ctrl[NUM_CLOCK_GENERATORS];
     uint32_t clk_div[NUM_CLOCK_GENERATORS];
+    uint32_t wake_en[2];        /* WAKE_EN0/1: the gates in RUN */
+    uint32_t sleep_en[2];       /* SLEEP_EN0/1: the gates in SLEEP */
 
     /* XOSC */
     uint32_t xosc_ctrl;
     uint32_t xosc_startup;
     uint32_t xosc_count;
+    uint32_t xosc_dormant;
 
     /* PLLs */
     pll_state_t pll_sys;
@@ -195,6 +202,7 @@ typedef struct {
     uint32_t rosc_div;
     uint32_t rosc_phase;
     uint32_t rosc_count;
+    uint32_t rosc_dormant;
     uint32_t rosc_random_state;  /* LFSR for RANDOMBIT */
     uint32_t rosc_random;        /* RANDOM (RP2350) */
 } clocks_state_t;

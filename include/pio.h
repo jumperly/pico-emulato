@@ -200,6 +200,8 @@ void     pio_forced_step(void);
 uint64_t pio_quiet_cycles(void);
 /* `cycles` of the system clock, no more than that, went by without pio_step. */
 void     pio_rest(uint64_t cycles);
+/* Accounts for those cycles now: before a block loses or gets its clock. */
+void     pio_settle(void);
 /* Something a waiting state machine may see has changed. */
 void     pio_touch(void);
 /* The CYW43 model has served the last word of a gSPI transfer. */

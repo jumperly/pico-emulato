@@ -32,6 +32,11 @@
 #define SCB_AIRCR                   (SCB_BASE + 0x0C)     /* Application Interrupt and Reset Control */
 #define SCB_SCR                     (SCB_BASE + 0x10)     /* System Control Register */
 #define SCB_CCR                     (SCB_BASE + 0x14)     /* Configuration and Control */
+
+#define SCR_SLEEPONEXIT             (1u << 1)
+#define SCR_SLEEPDEEP               (1u << 2)
+#define SCR_SLEEPDEEPS              (1u << 3)             /* M33 */
+#define SCR_SEVONPEND               (1u << 4)
 #define SCB_SHPR1                   (SCB_BASE + 0x18)     /* System Handler Priority 1 (MemManage/BusFault/UsageFault, M33) */
 #define SCB_SHPR2                   (NVIC_BASE + 0xD1C)   /* System Handler Priority 2 (SVCall) */
 #define SCB_SHPR3                   (NVIC_BASE + 0xD20)   /* System Handler Priority 3 (PendSV, SysTick) */
@@ -244,6 +249,7 @@ typedef struct {
     uint32_t dwt_ctrl;              /* DWT_CTRL (M33) */
     uint32_t dwt_count;             /* CYCCNT while stopped, or at dwt_since */
     uint64_t dwt_since;             /* global_cycle_count when the counter last started */
+    uint32_t scr;                   /* SCR_* */
 } nvic_state_t;
 
 /* M33 MPU state: 8 regions, PMSAv8 RBAR/RLAR encoding. */
@@ -285,6 +291,10 @@ extern uint32_t nvic_cpuid_value;
 /* Functions */
 void nvic_init(void);
 void nvic_reset(void);
+
+/* 1 while `core` sleeps with SCR.SLEEPDEEP set: neither it nor its SysTick has
+ * a clock. */
+int nvic_sleeps_deep(int core);
 
 /* Interrupt control */
 void nvic_enable_irq(uint32_t irq);

@@ -7,6 +7,7 @@
 #include "timer.h"
 #include "nvic.h"
 #include "clocks.h"
+#include "power.h"
 #include "adc.h"
 #include "rom.h"
 #include "uart.h"
@@ -44,6 +45,9 @@
  * network services are required; all host callbacks are synchronous. */
 extern uint64_t global_cycle_count;
 
+typedef enum { ARCH_M0PLUS, ARCH_RV32, ARCH_M33 } arch_t;
+static int current_arch = 1;
+
 /* GPIO events carry the level and output-enable *after* each guest write.
  * One event can be timestamped at the instruction's start cycle; the
  * emulator's timing_tick increments the master timeline after execution. */
@@ -62,6 +66,9 @@ static int host_peripheral_tick;
 static int host_buses = 0, servicing_bus = 0;
 static unsigned host_next_core = 0;
 static uint32_t host_retired_offset[2];
+/* What restarted the chip from inside: 1 the watchdog, 2 POWMAN after a
+ * power-down, whose pads keep what they had (picoemu_restart) */
+enum { RESTART_WATCHDOG = 1, RESTART_POWER_UP = 2 };
 static int host_watchdog_reset = 0;
 int picoemu_bridge_take_watchdog_reset(void) {
     int reset = host_watchdog_reset;
@@ -76,6 +83,8 @@ int picoemu_bridge_pwm_take_dirty(void) {
     return dirty;
 }
 static uint32_t host_pad_out = 0, host_pad_oe = 0;
+/* A reset that takes the isolation latches of the pads with it */
+static int host_pads_reset;
 
 static void picoemu_gpio_event_clear(void) {
     picoemu_gpio_event_head = picoemu_gpio_event_tail = 0;
@@ -110,9 +119,13 @@ void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
             if (oeover == 1) oe = !oe;
             else if (oeover >= 2) oe = oeover == 3;
             if (gpio_state.pads[pin] & 128u) oe = 0;
-            /* RP2350 PADS ISO (bit 8): an isolated pad (the reset state, until
-             * the SDK configures it) drives nothing. */
-            if (membus_rp2350_mode && (gpio_state.pads[pin] & 256u)) oe = 0;
+            /* RP2350 PADS ISO (bit 8), set by a reset until the SDK configures
+             * the pad: it keeps what it did when the bit was set (9.7), which is
+             * nothing after a power-on. */
+            if (membus_rp2350_mode && (gpio_state.pads[pin] & 256u)) {
+                oe = !host_pads_reset && (old_oe & bit);
+                out = !!(old_out & bit);
+            }
             if (oe) {
                 new_oe |= bit;
                 if (out) new_out |= bit;
@@ -182,6 +195,7 @@ void picoemu_bridge_deferred_buses(int enabled) {
     gpio_set_wired(host_buses);
     dma_set_paced(host_buses);
     adc_set_timed(host_buses);
+    power_set_followed(host_buses && current_arch != ARCH_RV32);
     host_bus_count = host_bus_drops = 0;
     host_pad_out = host_pad_oe = 0;
     host_next_core = 0;
@@ -308,12 +322,9 @@ typedef struct {
 #define UF2_MAGIC_START1 0x9E5D5157
 #define UF2_MAGIC_END    0x0AB16F30
 
-typedef enum { ARCH_M0PLUS, ARCH_RV32, ARCH_M33 } arch_t;
-
 static rv_cpu_state_t rv_cores[2];
 static rv_membus_state_t rv_bus;
 static rv_icache_t rv_icache;
-static int current_arch = 1;
 
 /* WASM device instances (defined early for picoemu_step polling) */
 static sdcard_t wasm_sdcard;
@@ -543,6 +554,7 @@ void picoemu_bridge_reset(int cold) {
 }
 
 void picoemu_set_clock(int freq_mhz) {
+    power_settle();
     timing_set_clock_mhz((uint32_t)freq_mhz);
     /* RV CLINT latches its rate at init; keep it in sync so the clock
      * dropdown affects RV32 timer/mtime too (ARM paths read the global
@@ -597,7 +609,11 @@ static int port_saw_cr[2] = {0, 0};
 void picoemu_write_uart_port(int uart_num, int ch) {
     if (uart_num < 0 || uart_num > 1) return;
     uint8_t b = (uint8_t)ch;
-    if (host_buses) { uart_rx_push(uart_num, b); return; }
+    if (host_buses) {
+        /* Without its clock a UART does not see the line. */
+        if (!(power_stopped & POWER_UART(uart_num))) uart_rx_push(uart_num, b);
+        return;
+    }
     if (b == '\r') {
         uart_rx_push(uart_num, (uint8_t)'\n');
         port_saw_cr[uart_num] = 1;
@@ -613,6 +629,12 @@ void picoemu_write_uart_port(int uart_num, int ch) {
 int picoemu_write_usb(int ch) {
     return usb_cdc_rx_push((uint8_t)ch);
 }
+
+/* Is the cable plugged into a host? */
+void picoemu_usb_host(int connected) { usb_set_host(connected); }
+
+/* The blocks whose clock stands, POWER_* */
+uint32_t picoemu_clocks_stopped(void) { return power_stopped; }
 
 /* Port availability probes for the browser port dropdown. UART counts as
  * available once firmware enables it (UARTEN) or has emitted TX traffic;
@@ -728,8 +750,9 @@ void picoemu_mem_write32(uint32_t addr, uint32_t val) {
     mem_write32(addr, val);
 }
 
-/* WASM watchdog reboot (mirrors main.c reboot_from_watchdog, minus CLI paths) */
-static void picoemu_watchdog_reboot(void) {
+/* A restart from inside the chip (the watchdog mirrors main.c
+ * reboot_from_watchdog, minus CLI paths). The SRAM stays as it is. */
+static void picoemu_restart(int cause) {
     watchdog_reboot_pending = 0;
     uint32_t scratch[WATCHDOG_NUM_SCRATCH];
     memcpy(scratch, clocks_state.wdog_scratch, sizeof(scratch));
@@ -746,20 +769,27 @@ static void picoemu_watchdog_reboot(void) {
     rp2350_periph_state_t *periph = current_arch == ARCH_M33 ? membus_rp2350_periph : NULL;
     static rp2350_powman_state_t powman;
     if (periph) powman = periph->powman;
+    if (cause == RESTART_POWER_UP) gpio_isolate();
     reset_runtime_peripherals();
     if (periph) {
         periph->powman = powman;
-        periph->powman.regs[POWMAN_CHIP_RESET / 4] = POWMAN_HAD_WATCHDOG_RESET;
+        if (cause == RESTART_POWER_UP) rp2350_power_up(periph);
+        else periph->powman.regs[POWMAN_CHIP_RESET / 4] = POWMAN_HAD_WATCHDOG_RESET;
     }
     if (host_buses) {
-        memcpy(clocks_state.wdog_scratch, scratch, sizeof(scratch));
-        clocks_state.wdog_reason = reason;
+        /* The scratch registers of the watchdog go down with the core. */
+        if (cause == RESTART_WATCHDOG) {
+            memcpy(clocks_state.wdog_scratch, scratch, sizeof(scratch));
+            clocks_state.wdog_reason = reason;
+        }
         host_bus_count = 0;
         host_next_core = 0;
         host_pwm_dirty = 1;
-        host_watchdog_reset = 1;
+        host_watchdog_reset = cause;
         uart_rx_head = uart_rx_tail = 0;
+        host_pads_reset = cause == RESTART_WATCHDOG;
         picoemu_bridge_gpio_changed(0, 0, 0, 0);
+        host_pads_reset = 0;
     }
     picoemu_bridge_i2c_restore_after_watchdog();
     w5500_board_reattach();  /* spi_init cleared slots; board keeps state */
@@ -949,7 +979,7 @@ int picoemu_step(int n_instructions) {
                 if (wasm_sdcard_on) sdcard_flush(&wasm_sdcard);
                 if (wasm_emmc_on) emmc_flush(&wasm_emmc);
             }
-            if (watchdog_reboot_pending) picoemu_watchdog_reboot();
+            if (watchdog_reboot_pending) picoemu_restart(RESTART_WATCHDOG);
             if (rv_cores[0].csr[CSR_MCAUSE] == MCAUSE_BREAKPOINT && rv_cores[0].x[10] == 0x20026)
                 break;
             if (total >= n_instructions)
@@ -988,6 +1018,15 @@ int picoemu_step(int n_instructions) {
             if (cpu_is_halted_core(0) &&
                 (ncores <= 1 || cpu_is_halted_core(1)))
                 break;
+            if (power_state >= POWER_DORMANT) {
+                /* Nothing moves but the time of the host, up to what ends it. */
+                power_dormant(host_run_end == UINT64_MAX ? timing_config.cycles_per_us
+                                                         : host_run_end - global_cycle_count);
+                if (power_up_pending) picoemu_restart(RESTART_POWER_UP);
+                if (++total >= n_instructions || host_pwm_dirty || global_cycle_count >= host_run_end)
+                    break;
+                continue;
+            }
             uint64_t before_cycles = global_cycle_count;
             /* WFI fast-forward (native dual_core_step mirror): when every
              * active core is asleep, jump guest time to the next timer
@@ -997,7 +1036,14 @@ int picoemu_step(int n_instructions) {
             int c0sleep = cores[0].is_wfi || cpu_is_halted_core(0);
             int c1gone = (ncores <= 1 || cpu_is_halted_core(1) || cores[1].is_wfi);
             int asleep = c0sleep && c1gone;
-            if (c0sleep && c1gone) {
+            int next = asleep && power_can_shut() ? POWER_OFF
+                     : asleep && power_can_sleep() ? POWER_SLEEP : POWER_RUN;
+            if (next != POWER_RUN) {
+                power_enter(next);
+                if (host_pwm_dirty) break; /* the circuit sees the PWM stop first */
+                if (next == POWER_OFF) continue;
+            }
+            if (asleep) {
                 uint32_t chunk_us = timer_next_wakeup_us();
                 /* TIMER1 (RP2350 SDK alarm-pool home) has its own
                  * deadline: without the min() the chunk overshoots
@@ -1022,8 +1068,8 @@ int picoemu_step(int n_instructions) {
                     if (host_run_end - global_cycle_count < sleep_cycles)
                         sleep_cycles = (uint32_t)(host_run_end - global_cycle_count);
                 }
-                systick_tick_for_core(0, sleep_cycles);
-                if (ncores > 1) systick_tick_for_core(1, sleep_cycles);
+                for (int c = 0; c < ncores; c++)
+                    if (!nvic_sleeps_deep(c)) systick_tick_for_core(c, sleep_cycles);
                 uint32_t acc = timing_config.cycle_accumulator + sleep_cycles;
                 chunk_us = acc / cpus;
                 timing_config.cycle_accumulator = acc % cpus;
@@ -1049,10 +1095,11 @@ int picoemu_step(int n_instructions) {
                 /* Bounded spurious wakeup (native mirror): SDK WFE loops
                  * always re-check their condition, so waking core0 every
                  * ~5ms of fast-forwarded time is harmless and prevents
-                 * eternal sleep when no IRQ was ever programmed. */
+                 * eternal sleep when no IRQ was ever programmed. Not in the
+                 * product: a sleep lasts as long as on the chip. */
                 static uint32_t wasm_wfe_acc_us = 0;
                 wasm_wfe_acc_us += chunk_us;
-                if (wasm_wfe_acc_us >= 5000 && cores[0].is_wfi) {
+                if (!host_buses && wasm_wfe_acc_us >= 5000 && cores[0].is_wfi) {
                     wasm_wfe_acc_us = 0;
                     cores[0].is_wfi = 0;
                 }
@@ -1100,17 +1147,22 @@ int picoemu_step(int n_instructions) {
                     int saved = get_active_core();
                     set_active_core(c);
                     /* The SysTick of a core that sleeps beside the other one */
-                    if (!asleep) systick_tick((uint32_t)cycles);
+                    if (!asleep && !nvic_sleeps_deep(c)) systick_tick((uint32_t)cycles);
                     if (nvic_get_pending_irq() != 0xffffffffu || systick_states[c].pending)
                         cores[c].is_wfi = 0;
                     set_active_core(saved);
                 }
                 uart_advance((uint32_t)cycles);
+                if (power_osc_waits) power_poll();
+                /* A core that wakes brings the clocks of WAKE_EN back. */
+                if (power_state == POWER_SLEEP &&
+                    !(cores[0].is_wfi && (cpu_is_halted_core(1) || cores[1].is_wfi)))
+                    power_enter(POWER_RUN);
             } else {
                 pio_step();
                 uart_tick();
             }
-            usb_step();
+            if (!(power_stopped & POWER_USB)) usb_step();
             if ((total & 0x3FF) == 0) {
                 feed_uart_rx();
                 net_bridge_poll();
@@ -1139,7 +1191,7 @@ int picoemu_step(int n_instructions) {
             }
             if (watchdog_reboot_pending) {
                 cpu_leave_live();
-                picoemu_watchdog_reboot();
+                picoemu_restart(RESTART_WATCHDOG);
             }
             if (host_bus_count || (host_buses && (picoemu_gpio_events_pending() || host_pwm_dirty)) || total >= n_instructions)
                 break;

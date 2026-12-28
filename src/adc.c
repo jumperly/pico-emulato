@@ -3,6 +3,7 @@
 #include "adc.h"
 #include "emulator.h"
 #include "nvic.h"
+#include "power.h"
 
 /* Global ADC state */
 adc_state_t adc_state;
@@ -47,20 +48,20 @@ static void adc_begin(void) {
 }
 
 uint64_t adc_quiet_cycles(uint32_t sys_mhz) {
-    if (!timed || !remaining || !sys_mhz) return UINT64_MAX;
+    if (!timed || !remaining || !sys_mhz || (power_stopped & POWER_ADC)) return UINT64_MAX;
     uint64_t due = (uint64_t)remaining * sys_mhz;
     return due > phase ? (due - phase - 1u) / (48u * 256u) : 0;
 }
 
 void adc_rest(uint64_t cycles) {
-    if (timed && remaining) phase += cycles * 48u * 256u;
+    if (timed && remaining && !(power_stopped & POWER_ADC)) phase += cycles * 48u * 256u;
 }
 
 /* Keep the fractional divider in integer 1/256 ADC-clock ticks.
  * The first conversion takes 96 ADC clocks, subsequent starts are
  * separated by max(96, 1 + DIV.INT + DIV.FRAC/256). */
 void adc_tick(uint32_t sys_mhz) {
-    if (!timed || !remaining || !sys_mhz) return;
+    if (!timed || !remaining || !sys_mhz || (power_stopped & POWER_ADC)) return;
     phase += 48u * 256u;
     while (remaining && phase >= (uint64_t)remaining * sys_mhz) {
         phase -= (uint64_t)remaining * sys_mhz;

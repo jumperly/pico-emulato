@@ -29,6 +29,7 @@
 #include "timer.h"
 #include "gpio.h"
 #include "clocks.h"
+#include "power.h"
 #include "adc.h"
 #include "rom.h"
 #include "uart.h"
@@ -1253,17 +1254,21 @@ TEST(test_xosc_status_stable) {
     PASS();
 }
 
-TEST(test_pll_sys_lock) {
-    clocks_init();
-    ASSERT_TRUE(clocks_read32(PLL_SYS_BASE) & (1u << 31), "PLL_SYS LOCK");
-    PASS();
+/* CS.LOCK, "PLL is locked": 0 out of reset. pll_init() of the SDK leaves a PLL
+ * that shows it as it is, so one that is off must not. */
+#define PLL_LOCK_TEST(name, pll) \
+TEST(name) { \
+    clocks_init(); \
+    ASSERT_EQ(0, clocks_read32(pll) >> 31, "off after a reset"); \
+    clocks_write32((pll) + 0x8, 125); \
+    clocks_write32((pll) + REG_ALIAS_CLR_BITS + 0x4, 1u << 5 | 1u << 0); /* VCOPD, PD */ \
+    ASSERT_EQ(1, clocks_read32(pll) >> 31, "locked with its VCO on"); \
+    clocks_write32((pll) + REG_ALIAS_SET_BITS + 0x4, 1u << 5 | 1u << 0); \
+    ASSERT_EQ(0, clocks_read32(pll) >> 31, "off again"); \
+    PASS(); \
 }
-
-TEST(test_pll_usb_lock) {
-    clocks_init();
-    ASSERT_TRUE(clocks_read32(PLL_USB_BASE) & (1u << 31), "PLL_USB LOCK");
-    PASS();
-}
+PLL_LOCK_TEST(test_pll_sys_lock, PLL_SYS_BASE)
+PLL_LOCK_TEST(test_pll_usb_lock, PLL_USB_BASE)
 
 TEST(test_watchdog_reason_clean_boot) {
     clocks_init();
@@ -11852,6 +11857,8 @@ TEST(test_rv_clocks_pll_sys) {
     clocks_init();
     rv_membus_state_t bus;
     rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
+    rv_mem_write32(&bus, 0x40050004, 0); /* PWR: both are on */
+    rv_mem_write32(&bus, 0x40058004, 0);
     ASSERT_TRUE(rv_mem_read32(&bus, 0x40050000) & (1u << 31),
                 "PLL_SYS CS reports LOCK via RV bus");
     rv_mem_write32(&bus, 0x40050000, 0x00000001);
@@ -12052,8 +12059,10 @@ static void chip_begin(int rp2350) {
 static void chip_end(void) {
     dma_set_paced(0);
     gpio_set_wired(0);
+    power_set_followed(0);
     membus_rp2350_mode = membus_rp2350_arm = 0;
     membus_rp2350_periph = NULL;
+    rp2350_sram_ptr = NULL;
     reset_cpu();
     clocks_init();
 }
@@ -12790,6 +12799,727 @@ CHIP_TEST(test_always_on_timer, ON_RP2350) {
     ASSERT_EQ(0x10000u + 6000u, mem_read32(POWMAN(0x74)), "a second of the 32 kHz oscillator");
     PASS();
 }
+
+/* ------------------------------------------------------------------------
+ * Sleep: RP2040 datasheet 2.11, 2.15.3.5, 2.16, 2.17, 2.19.3; RP2350 6.5,
+ * 8.1.3.5, 8.2, 8.3, 9.5, 12.10
+ * ------------------------------------------------------------------------ */
+
+#define ALIAS_SET 0x2000u
+#define ALIAS_CLR 0x3000u
+#define SCR_SLEEPONEXIT (1u << 1)
+#define SCR_SLEEPDEEP   (1u << 2)
+#define SCR_SEVONPEND   (1u << 4)
+#define OSC_DORMANT 0x636F6D61u /* "coma" */
+#define OSC_DISABLE (0xD1Eu << 12 | 0xAA0u)
+#define OSC_ENABLE  (0xFABu << 12 | 0xAA0u)
+
+/* WAKE_EN0; WAKE_EN1, SLEEP_EN0/1 and ENABLED0/1 follow it */
+static uint32_t wake_en(void) { return by_chip(CLOCKS_BASE + 0xA0, RP2350_CLOCKS_BASE + 0xAC); }
+static uint32_t xosc(void) { return by_chip(XOSC_BASE, RP2350_XOSC_BASE); }
+static uint32_t rosc(void) { return by_chip(ROSC_BASE, RP2350_ROSC_BASE); }
+
+/* clk_ref and clk_sys from the crystal, 12 MHz, which starts in 47 * 256 cycles */
+static void run_from_xosc(void) {
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE);
+    power_set_followed(1);
+    timing_set_clock_mhz(12);
+    timing_config.cycle_accumulator = 0;
+    mem_write32(xosc() + 0x0C, 47);
+    mem_write32(xosc(), OSC_ENABLE);
+    mem_write32(clocks + 0x30, 2);
+    mem_write32(clocks + 0x3C, 0);
+    mem_write32(clocks + by_chip(0x54, 0x60), 1u << 11); /* clk_usb */
+}
+
+static void clock_enable_registers(void) {
+    uint32_t en = wake_en(), en1 = by_chip(0x7FFF, 0x7FFFFFFF);
+    for (int pair = 0; pair < 3; pair++) {
+        ASSERT_EQ(0xFFFFFFFF, mem_read32(en + 8 * pair), "EN0 after reset");
+        ASSERT_EQ(en1, mem_read32(en + 8 * pair + 4), "EN1 after reset");
+    }
+    mem_write32(en + ALIAS_CLR, 1u << 5);
+    mem_write32(en + 8, 0x12345678);
+    mem_write32(en + 12, 0xFFFFFFFF);
+    ASSERT_EQ(~(1u << 5), mem_read32(en), "WAKE_EN0");
+    ASSERT_EQ(0x12345678, mem_read32(en + 8), "SLEEP_EN0");
+    ASSERT_EQ(en1, mem_read32(en + 12), "SLEEP_EN1 has the bits of its clocks");
+    mem_write32(en + 16, 0);
+    ASSERT_EQ(~(1u << 5), mem_read32(en + 16), "ENABLED0 shows WAKE_EN0 while the chip is awake");
+    PASS();
+}
+CHIP_TEST(test_clock_enable_registers_rp2040, ON_RP2040) { clock_enable_registers(); }
+CHIP_TEST(test_clock_enable_registers_rp2350, ON_RP2350) { clock_enable_registers(); }
+
+/* "The clock enables ... are controlled by the WAKE_ENx registers" while awake */
+static void gated_blocks_stand(void) {
+    uint32_t en = wake_en();
+    uint32_t pwm = by_chip(PWM_BASE, RP2350_PWM_BASE);
+    power_set_followed(1);
+    mem_write32(pwm + PWM_CH_CSR, PWM_CSR_EN);
+    timer_tick(10);
+    pwm_tick(10);
+    ASSERT_EQ(10, timer_state.time_us, "the timer runs");
+    ASSERT_EQ(10, mem_read32(pwm + PWM_CH_CTR), "the PWM runs");
+
+    mem_write32(en + 4 + ALIAS_CLR, by_chip(1u << 5, 1u << 19));  /* CLK_SYS_TIMER */
+    mem_write32(en + ALIAS_CLR, by_chip(1u << 17, 1u << 25));     /* CLK_SYS_PWM */
+    timer_tick(10);
+    pwm_tick(10);
+    ASSERT_EQ(10, timer_state.time_us, "the timer stands without its clock");
+    ASSERT_EQ(10, mem_read32(pwm + PWM_CH_CTR), "so does the PWM");
+
+    mem_write32(en + 4 + ALIAS_SET, by_chip(1u << 5, 1u << 19));
+    mem_write32(en + ALIAS_SET, by_chip(1u << 17, 1u << 25));
+    timer_tick(10);
+    pwm_tick(10);
+    ASSERT_EQ(20, timer_state.time_us, "and goes on where it stood");
+    ASSERT_EQ(20, mem_read32(pwm + PWM_CH_CTR), "so does the PWM");
+
+    power_set_followed(0);
+    mem_write32(en + 4 + ALIAS_CLR, by_chip(1u << 5, 1u << 19));
+    timer_tick(10);
+    ASSERT_EQ(30, timer_state.time_us, "the bare core leaves the clocks on");
+    PASS();
+}
+CHIP_TEST(test_gated_blocks_stand_rp2040, ON_RP2040) { gated_blocks_stand(); }
+CHIP_TEST(test_gated_blocks_stand_rp2350, ON_RP2350) { gated_blocks_stand(); }
+
+CHIP_TEST(test_gated_rtc, ON_RP2040) {
+    run_from_xosc();
+    mem_write32(RTC_BASE + RTC_SETUP_1, 5);
+    mem_write32(RTC_BASE + RTC_CTRL, RTC_CTRL_LOAD);
+    mem_write32(RTC_BASE + RTC_CTRL, RTC_CTRL_ENABLE);
+    mem_write32(wake_en() + ALIAS_CLR, 1u << 21); /* CLK_RTC_RTC */
+    rtc_tick(1000000);
+    ASSERT_EQ(5, mem_read32(RTC_BASE + RTC_RTC_0) & 63u, "the clock stands");
+    mem_write32(wake_en() + ALIAS_SET, 1u << 21);
+    rtc_tick(1000000);
+    ASSERT_EQ(6, mem_read32(RTC_BASE + RTC_RTC_0) & 63u, "and goes on");
+    PASS();
+}
+
+/* CLK_REF_TICKS feeds the timers, the watchdog and the SysTick reference */
+CHIP_TEST(test_gated_reference_ticks, ON_RP2350) {
+    uint32_t en1 = wake_en() + 4;
+    run_from_xosc();
+    mem_write32(0x40108000 + 0x34, 12);  /* WATCHDOG_CYCLES */
+    mem_write32(0x40108000 + 0x30, 1);
+    watchdog_write(0x04, 1000, 0);
+    watchdog_write(0x00, 1u << 30, 0);
+    mem_write32(en1 + ALIAS_CLR, 1u << 17);
+    timer_tick(5);
+    rp2350_periph_tick(&chip_periph, 5);
+    watchdog_advance(12 * 5, 12);
+    ASSERT_EQ(0, timer_state.time_us, "TIMER0");
+    ASSERT_EQ(0, chip_periph.timer1.time_us, "TIMER1");
+    ASSERT_EQ(1000, watchdog_read(0x00) & 0xFFFFFFu, "the watchdog");
+    mem_write32(en1 + ALIAS_SET, 1u << 17);
+    mem_write32(en1 + ALIAS_CLR, 1u << 28 | 1u << 20); /* CLK_SYS_WATCHDOG, CLK_SYS_TIMER1 */
+    timer_tick(5);
+    rp2350_periph_tick(&chip_periph, 5);
+    watchdog_advance(12 * 5, 12);
+    ASSERT_EQ(5, timer_state.time_us, "TIMER0 again");
+    ASSERT_EQ(0, chip_periph.timer1.time_us, "TIMER1 has a clock of its own");
+    ASSERT_EQ(1000, watchdog_read(0x00) & 0xFFFFFFu, "and so has the watchdog");
+    PASS();
+}
+
+/* ARMv6-M B3.2.7, ARMv8-M D1.2.225 */
+static void system_control_register(void) {
+    ASSERT_EQ(0, mem_read32(SCB_SCR), "after reset");
+    mem_write32(SCB_SCR, 0xFFFFFFFF);
+    ASSERT_EQ(by_chip(0x16, 0x1E), mem_read32(SCB_SCR), "the bits there are");
+    set_active_core(CORE1);
+    ASSERT_EQ(0, mem_read32(SCB_SCR), "each core has its own");
+    set_active_core(CORE0);
+    mem_write32(SCB_SCR, 0);
+
+    instr_wfe(0xBF20);
+    nvic_signal_irq(3);
+    ASSERT_TRUE(cores[0].is_wfi, "an interrupt that is not enabled is no event");
+    nvic_clear_pending(3);
+    mem_write32(SCB_SCR, SCR_SEVONPEND);
+    nvic_signal_irq(3);
+    ASSERT_EQ(0, cores[0].is_wfi, "with SEVONPEND it is");
+    nvic_clear_pending(3);
+    PASS();
+}
+CHIP_TEST(test_system_control_register_rp2040, ON_RP2040) { system_control_register(); }
+CHIP_TEST(test_system_control_register_rp2350, ON_RP2350) { system_control_register(); }
+
+CHIP_TEST(test_sleep_on_exit, ON_RP2040) {
+    install_vector_handler(16, FLASH_BASE + 0x260);
+    install_vector_handler(17, FLASH_BASE + 0x260);
+    cpu_exception_entry(16);
+    cpu_exception_return(0xFFFFFFF9);
+    ASSERT_EQ(0, cores[0].is_wfi, "back in the program");
+    mem_write32(SCB_SCR, SCR_SLEEPONEXIT);
+    cpu_exception_entry(16);
+    cpu_exception_entry(17);
+    cpu_exception_return(0xFFFFFFF1);
+    ASSERT_EQ(0, cores[0].is_wfi, "back in the other handler");
+    cpu_exception_return(0xFFFFFFF9);
+    ASSERT_EQ(CORE_SLEEP_WFI, cores[0].is_wfi, "the last handler ends in a sleep");
+    PASS();
+}
+
+/* "both processors are in deep sleep ... there is no outstanding DMA transfer" */
+static void sleep_state(void) {
+    uint32_t en = wake_en();
+    run_from_xosc();
+    cores[CORE1].is_halted = 1; /* parked by the boot ROM, in deep sleep itself */
+    cores[CORE0].is_wfi = CORE_SLEEP_WFI;
+    ASSERT_EQ(0, power_can_sleep(), "SLEEPDEEP is clear");
+    nvic_states[CORE0].scr = SCR_SLEEPDEEP;
+    ASSERT_EQ(1, power_can_sleep(), "one core in deep sleep, the other parked");
+    cores[CORE1].is_halted = 0;
+    ASSERT_EQ(0, power_can_sleep(), "the other core runs");
+    cores[CORE1].is_wfi = CORE_SLEEP_WFE;
+    ASSERT_EQ(0, power_can_sleep(), "the other core sleeps lightly");
+    nvic_states[CORE1].scr = SCR_SLEEPDEEP;
+    ASSERT_EQ(1, power_can_sleep(), "both in deep sleep");
+    cores[CORE0].is_wfi = 0;
+    ASSERT_EQ(0, power_can_sleep(), "one core runs");
+
+    mem_write32(en + 12, by_chip(1u << 5, 1u << 17 | 1u << 19)); /* SLEEP_EN1: the timer */
+    mem_write32(en + 8, 0);
+    ASSERT_EQ(0, power_stopped, "awake everything runs");
+    power_enter(POWER_SLEEP);
+    ASSERT_EQ(0, mem_read32(en + 16), "ENABLED0 shows SLEEP_EN0");
+    ASSERT_TRUE(!(power_stopped & POWER_TIMER0), "the timer that wakes it");
+    ASSERT_TRUE(power_stopped & POWER_PWM, "the PWM stands");
+    ASSERT_TRUE(power_stopped & POWER_PIO(1), "the PIO stands");
+    ASSERT_TRUE(power_stopped & POWER_ADC, "the ADC stands");
+    ASSERT_TRUE(power_stopped & POWER_UART(0), "the UART stands");
+    ASSERT_TRUE(power_stopped & POWER_USB, "the USB controller stands");
+    power_enter(POWER_RUN);
+    ASSERT_EQ(0, power_stopped, "awake again");
+    mem_write32(by_chip(CLOCKS_BASE + 0x54, RP2350_CLOCKS_BASE + 0x60) + ALIAS_CLR, 1u << 11);
+    ASSERT_EQ(POWER_USB, power_stopped, "without clk_usb the controller stands awake too");
+    PASS();
+}
+CHIP_TEST(test_sleep_state_rp2040, ON_RP2040) { sleep_state(); }
+CHIP_TEST(test_sleep_state_rp2350, ON_RP2350) { sleep_state(); }
+
+CHIP_TEST(test_dma_keeps_the_chip_awake, ON_RP2040) {
+    run_from_xosc();
+    cores[CORE1].is_halted = 1;
+    cores[CORE0].is_wfi = CORE_SLEEP_WFI;
+    nvic_states[CORE0].scr = SCR_SLEEPDEEP;
+    mem_write32(DMA_BASE + 0x00, RAM_BASE);
+    mem_write32(DMA_BASE + 0x04, RAM_BASE + 0x100);
+    mem_write32(DMA_BASE + 0x08, 4);
+    mem_write32(DMA_BASE + 0x0C, 0x10u << 15 | 2u << 2 | 1u); /* paced by the SPI0 TX request */
+    ASSERT_TRUE(dma_is_busy(), "a transfer waits for its request");
+    ASSERT_EQ(0, power_can_sleep(), "no sleep before it ends");
+    dma_init();
+    ASSERT_EQ(1, power_can_sleep(), "none left");
+    PASS();
+}
+
+/* XOSC and ROSC STATUS: STABLE 31, DIV_RUNNING 16 (ROSC), ENABLED 12 */
+static void oscillator_status(void) {
+    const uint32_t stable = 1u << 31, enabled = 1u << 12;
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE);
+    uint32_t rosc_status = rosc() + by_chip(0x18, 0x1C);
+    ASSERT_EQ(stable | 1u << 16 | enabled, mem_read32(rosc_status), "the ring oscillator runs from the reset on");
+    run_from_xosc();
+    mem_write32(rosc(), OSC_DISABLE);
+    ASSERT_EQ(0, mem_read32(rosc_status), "ROSC off");
+    ASSERT_EQ(POWER_RUN, power_state, "it does not drive the processor");
+    mem_write32(rosc(), OSC_ENABLE);
+    ASSERT_EQ(0, mem_read32(rosc_status) & stable, "ROSC starts");
+    global_cycle_count += 12;
+    ASSERT_EQ(stable | 1u << 16 | enabled, mem_read32(rosc_status), "in a microsecond");
+
+    mem_write32(clocks + 0x30, 0); /* clk_ref from the ring oscillator */
+    mem_write32(xosc(), OSC_DISABLE);
+    ASSERT_EQ(0, mem_read32(xosc() + 4), "XOSC off");
+    mem_write32(xosc(), OSC_ENABLE);
+    ASSERT_EQ(enabled, mem_read32(xosc() + 4), "XOSC starts");
+    global_cycle_count += 47 * 256 - 1;
+    ASSERT_EQ(enabled, mem_read32(xosc() + 4), "for 256 cycles times STARTUP.DELAY");
+    global_cycle_count += 1;
+    ASSERT_EQ(stable | enabled, mem_read32(xosc() + 4), "XOSC is stable");
+    PASS();
+}
+CHIP_TEST(test_oscillator_status_rp2040, ON_RP2040) { oscillator_status(); }
+CHIP_TEST(test_oscillator_status_rp2350, ON_RP2350) { oscillator_status(); }
+
+/* IO_BANK0 DORMANT_WAKE_INTE, INTF, INTS after those of the processors */
+static uint32_t dormant_wake(int kind, int reg) {
+    return by_chip(IO_BANK0_BASE + 0x160 + 0x10 * kind, IO_BANK0_BASE_RP2350 + 0x2D8 + 0x18 * kind) + 4 * reg;
+}
+
+/* The input buffer of a pad is on after the reset of the RP2040 only. */
+static void input_pad(int pin) {
+    mem_write32(by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * pin, 0x56);
+}
+
+static void dormant_wake_registers(void) {
+    uint32_t inte = dormant_wake(0, 1), intf = dormant_wake(1, 1), ints = dormant_wake(2, 1);
+    input_pad(9);
+    gpio_set_input_pin(9, 0);
+    ASSERT_EQ(0, mem_read32(inte), "INTE after reset");
+    mem_write32(inte + ALIAS_SET, GPIO_INTR_LEVEL_HIGH << 4);
+    ASSERT_EQ(GPIO_INTR_LEVEL_HIGH << 4, mem_read32(inte), "INTE");
+    ASSERT_EQ(0, mem_read32(ints), "the pin is low");
+    gpio_set_input_pin(9, 1);
+    ASSERT_EQ(GPIO_INTR_LEVEL_HIGH << 4, mem_read32(ints), "the pin is high");
+    mem_write32(inte + ALIAS_CLR, GPIO_INTR_LEVEL_HIGH << 4);
+    ASSERT_EQ(0, mem_read32(ints), "switched off");
+    mem_write32(inte, GPIO_INTR_LEVEL_LOW);
+    mem_write32(intf, GPIO_INTR_LEVEL_LOW);
+    ASSERT_EQ(GPIO_INTR_LEVEL_LOW, mem_read32(ints), "INTF");
+    ASSERT_TRUE(!pends(CORE0, nvic_rp2350_irq(IRQ_IO_IRQ_BANK0)), "no processor hears of it");
+    PASS();
+}
+CHIP_TEST(test_dormant_wake_registers_rp2040, ON_RP2040) { dormant_wake_registers(); }
+CHIP_TEST(test_dormant_wake_registers_rp2350, ON_RP2350) { dormant_wake_registers(); }
+
+/* "The XOSC can be placed in a dormant state to conserve power ... ungates the
+ * oscillator output once it is stable" */
+static void dormant_until_a_pin(void) {
+    run_from_xosc();
+    input_pad(5);
+    gpio_set_input_pin(5, 1);
+    mem_write32(by_chip(IO_BANK0_BASE + 0xF0, IO_BANK0_BASE_RP2350 + 0x230), GPIO_INTR_EDGE_HIGH << 20);
+    mem_write32(dormant_wake(0, 0), GPIO_INTR_EDGE_LOW << 20);
+    timer_tick(1);
+    mem_write32(xosc() + 8, 0x12345678);
+    ASSERT_EQ(POWER_RUN, power_state, "another value than the key wakes");
+    mem_write32(xosc() + 8, OSC_DORMANT);
+    ASSERT_EQ(POWER_DORMANT, power_state, "the crystal drives the processor");
+    uint64_t began = global_cycle_count;
+    ASSERT_EQ(120000, power_dormant(120000), "10 ms pass outside");
+    ASSERT_EQ(120000, global_cycle_count - began, "for the host");
+    ASSERT_EQ(POWER_DORMANT, power_state, "nothing has happened to the pin");
+    ASSERT_EQ(0, mem_read32(xosc() + 4) & (1u << 31), "the crystal stands");
+    timer_tick(1);
+    ASSERT_EQ(1, timer_state.time_us, "and the timer with it");
+
+    gpio_set_input_pin(5, 0);
+    ASSERT_EQ(47 * 256, power_dormant(1000000), "the edge starts the crystal");
+    ASSERT_EQ(POWER_RUN, power_state, "the program goes on when it is stable");
+    ASSERT_TRUE(mem_read32(xosc() + 4) & (1u << 31), "STABLE");
+    ASSERT_EQ(0, power_stopped, "the clocks run");
+    PASS();
+}
+CHIP_TEST(test_dormant_until_a_pin_rp2040, ON_RP2040) { dormant_until_a_pin(); }
+CHIP_TEST(test_dormant_until_a_pin_rp2350, ON_RP2350) { dormant_until_a_pin(); }
+
+/* A state machine that switches GPIO0 every cycle */
+CHIP_TEST(test_gated_pio, ON_RP2040) {
+    run_from_xosc();
+    gpio_set_function(0, GPIO_FUNC_PIO0);
+    pio_write32(0, PIO_INSTR_MEM0, 0xE081);     /* set pindirs, 1 */
+    pio_write32(0, PIO_INSTR_MEM0 + 4, 0xE001); /* set pins, 1 */
+    pio_write32(0, PIO_INSTR_MEM0 + 8, 0xE000); /* set pins, 0 */
+    pio_write32(0, PIO_SM0_PINCTRL, 1u << 26);  /* SET_COUNT */
+    pio_write32(0, PIO_SM0_EXECCTRL, 2u << 12 | 1u << 7); /* wrap 1..2 */
+    pio_write32(0, PIO_CTRL, 1);
+    pio_step();
+    pio_step();
+    ASSERT_EQ(1, gpio_get_pin(0), "the pin goes up");
+    ASSERT_EQ(0, pio_quiet_cycles(), "the next cycle has an edge");
+    mem_write32(wake_en() + ALIAS_CLR, 1u << 12); /* CLK_SYS_PIO0 */
+    ASSERT_TRUE(pio_quiet_cycles() == UINT64_MAX, "none without the clock");
+    pio_step();
+    ASSERT_EQ(1, gpio_get_pin(0), "the pin stays");
+    pio_rest(1001);
+    mem_write32(wake_en() + ALIAS_SET, 1u << 12);
+    ASSERT_EQ(1, gpio_get_pin(0), "however long");
+    pio_step();
+    ASSERT_EQ(0, gpio_get_pin(0), "and the program goes on where it stood");
+    PASS();
+}
+
+/* The edges and the levels of the pins are taken by the clock of IO_BANK0: a
+ * sleep that shuts it, as lightsleep(ms) of MicroPython, does not hear them. */
+static void gated_pins(void) {
+    uint32_t io = by_chip(1u << 8, 1u << 13); /* CLK_SYS_IO */
+    uint32_t bank = by_chip(IO_BANK0_BASE + 0xF0, IO_BANK0_BASE_RP2350 + 0x230);
+    uint32_t irq = nvic_rp2350_irq(IRQ_IO_IRQ_BANK0);
+    run_from_xosc();
+    input_pad(5);
+    gpio_set_input_pin(5, 1);
+    mem_write32(bank, 0xFFFFFFFF);
+    mem_write32(bank + by_chip(0x10, 0x18), (GPIO_INTR_EDGE_LOW | GPIO_INTR_EDGE_HIGH) << 20);
+    mem_write32(wake_en() + ALIAS_CLR, io);
+    gpio_set_input_pin(5, 0);
+    gpio_set_input_pin(5, 1);
+    mem_write32(wake_en() + ALIAS_SET, io);
+    ASSERT_TRUE(!pends(CORE0, irq), "a pulse has passed unseen");
+    mem_write32(wake_en() + ALIAS_CLR, io);
+    gpio_set_input_pin(5, 0);
+    ASSERT_TRUE(!pends(CORE0, irq), "so does an edge");
+    mem_write32(wake_en() + ALIAS_SET, io);
+    ASSERT_TRUE(pends(CORE0, irq), "until the clock is back");
+    ASSERT_EQ((GPIO_INTR_EDGE_LOW | GPIO_INTR_LEVEL_LOW) << 20, mem_read32(bank) & 0xFu << 20, "one edge");
+    PASS();
+}
+CHIP_TEST(test_gated_pins_rp2040, ON_RP2040) { gated_pins(); }
+CHIP_TEST(test_gated_pins_rp2350, ON_RP2350) { gated_pins(); }
+
+/* The way of embassy-rp and the SDK's sleep_run_from_rosc() */
+CHIP_TEST(test_dormant_on_the_ring_oscillator, ON_RP2040) {
+    run_from_xosc();
+    mem_write32(CLOCKS_BASE + 0x30, 0);
+    mem_write32(xosc(), OSC_DISABLE);
+    mem_write32(rosc() + 0x0C, OSC_DORMANT);
+    ASSERT_EQ(POWER_DORMANT, power_state, "the ring oscillator drives the processor");
+    ASSERT_EQ(5000, power_dormant(5000), "nothing wakes it");
+    gpio_set_input_pin(5, 1);
+    mem_write32(dormant_wake(0, 0), GPIO_INTR_LEVEL_HIGH << 20);
+    ASSERT_EQ(12, power_dormant(5000), "up in a microsecond");
+    ASSERT_EQ(POWER_RUN, power_state, "awake");
+    ASSERT_EQ(0, mem_read32(xosc() + 4), "the crystal is still off");
+    PASS();
+}
+
+/* "It does not restart any other oscillators": switched off under the
+ * processor, the crystal stops it for good. */
+CHIP_TEST(test_the_driving_oscillator_switched_off, ON_RP2040) {
+    run_from_xosc();
+    gpio_set_input_pin(5, 1);
+    mem_write32(dormant_wake(0, 0), GPIO_INTR_LEVEL_HIGH << 20);
+    mem_write32(xosc(), OSC_DISABLE);
+    ASSERT_EQ(POWER_DORMANT, power_state, "no clock for the processor");
+    ASSERT_EQ(1000000, power_dormant(1000000), "and no way back");
+    ASSERT_EQ(POWER_DORMANT, power_state, "but a reset");
+    clocks_init();
+    ASSERT_EQ(POWER_RUN, power_state, "reset");
+    PASS();
+}
+
+/* The crystal asleep under a PLL: the PLL goes on without its reference, and
+ * what counts clk_ref stands until the pin wakes the crystal. */
+CHIP_TEST(test_dormant_crystal_under_a_pll, ON_RP2040) {
+    run_from_xosc();
+    mem_write32(CLOCKS_BASE + 0x3C, 1); /* clk_sys from PLL_SYS */
+    mem_write32(dormant_wake(0, 0), GPIO_INTR_LEVEL_HIGH << 20);
+    gpio_set_input_pin(5, 0);
+    mem_write32(xosc() + 8, OSC_DORMANT);
+    ASSERT_EQ(POWER_RUN, power_state, "the processor runs on");
+    power_poll();
+    ASSERT_EQ(0, mem_read32(xosc() + 4) & (1u << 31), "waits for STABLE");
+    timer_tick(5);
+    ASSERT_EQ(0, timer_state.time_us, "the timer has no tick");
+    gpio_set_input_pin(5, 1);
+    power_poll();
+    ASSERT_EQ(0, mem_read32(xosc() + 4) & (1u << 31), "the crystal starts");
+    global_cycle_count += 47 * 256;
+    power_poll();
+    ASSERT_TRUE(mem_read32(xosc() + 4) & (1u << 31), "STABLE");
+    timer_tick(5);
+    ASSERT_EQ(5, timer_state.time_us, "the timer counts");
+    PASS();
+}
+
+/* RP2350 datasheet 6.5.3.1 and 12.10: the alarm of the always-on timer ends
+ * DORMANT if the timer counts the low power oscillator. */
+CHIP_TEST(test_dormant_until_the_alarm, ON_RP2350) {
+    const uint32_t timer = POWMAN(0x88);
+    run_from_xosc();
+    mem_write32(POWMAN(0x84), POWMAN_KEY(100));             /* ALARM_TIME 15:0 */
+    mem_write32(timer + ALIAS_SET, POWMAN_KEY(1u << 8 | 1u << 1 | 1u << 4)); /* USE_LPOSC, RUN, ALARM_ENAB */
+    mem_write32(xosc() + 8, OSC_DORMANT);
+    ASSERT_EQ(12 * 40000, power_dormant(12 * 40000), "40 ms");
+    ASSERT_EQ(40, mem_read32(POWMAN(0x74)), "the always-on timer counts");
+    uint64_t rest = power_dormant(12 * 1000000);
+    rest += power_dormant(12 * 1000000);
+    ASSERT_EQ(12 * 60000 + 47 * 256, rest, "the alarm and the start of the crystal");
+    ASSERT_EQ(POWER_RUN, power_state, "awake");
+
+    mem_write32(timer + ALIAS_CLR, POWMAN_KEY(1u << 4));
+    mem_write32(timer + ALIAS_CLR, POWMAN_KEY(1u << 6));
+    mem_write32(timer + ALIAS_CLR, POWMAN_KEY(1u << 1));
+    mem_write32(timer + ALIAS_SET, POWMAN_KEY(1u << 9 | 1u << 1 | 1u << 4)); /* USE_XOSC */
+    mem_write32(xosc() + 8, OSC_DORMANT);
+    power_dormant(12 * 1000000);
+    ASSERT_EQ(0, mem_read32(POWMAN(0x74)), "on the crystal it stands");
+    ASSERT_EQ(POWER_DORMANT, power_state, "and wakes nobody");
+    PASS();
+}
+
+/* Power-down of the domains: RP2350 datasheet 6.2.2, 6.2.3, 6.4, 12.10.5.3. A set bit of
+ * STATE.REQ, 7:4, asks one off, CURRENT, 3:0, shows it off. */
+#define PM_STATE_REG    POWMAN(0x38)
+#define PM_PWRUP_REG(n) POWMAN(0x8C + 4 * (n))
+#define PM_REQUESTS     POWMAN(0x9C)
+#define SWCORE_OFF 8u
+#define XIP_OFF    4u
+#define SRAM0_OFF  2u
+#define SRAM1_OFF  1u
+#define REQ_IGNORED (1u << 8)
+#define PWRUP_WHILE_WAITING (1u << 9)
+#define BAD_SW_REQ  (1u << 10)
+#define WAITING     (1u << 12)
+#define PWRUP_ENABLE (1u << 6)
+#define PWRUP_HIGH   (1u << 7)
+#define PWRUP_EDGE   (1u << 8)
+#define PWRUP_STATUS (1u << 9)
+#define PWRUP_RAW    (1u << 10)
+
+static void domains_off(uint32_t domains) { mem_write32(PM_STATE_REG, POWMAN_KEY(domains << 4)); }
+
+/* The processors of a program that asked for a power-down and waits for it */
+static void both_wait(void) {
+    cores[CORE1].is_halted = 1; /* parked by the boot ROM */
+    cores[CORE0].is_wfi = CORE_SLEEP_WFI;
+}
+
+CHIP_TEST(test_power_state_of_the_memories, ON_RP2350) {
+    static uint8_t sram[520 * 1024];
+    memset(sram, 0x55, sizeof(sram));
+    rp2350_sram_ptr = sram;
+    domains_off(SRAM1_OFF);
+    ASSERT_EQ(SRAM1_OFF << 4 | SRAM1_OFF, mem_read32(PM_STATE_REG), "SRAM1 goes down at once");
+    ASSERT_EQ(0x55, sram[0x3FFFF], "SRAM0 keeps what it has");
+    ASSERT_EQ(0, sram[0x40000], "SRAM1 forgets it");
+    ASSERT_EQ(0, sram[0x81FFF], "with the banks 8 and 9");
+    domains_off(SRAM0_OFF);
+    ASSERT_EQ(SRAM0_OFF << 4 | BAD_SW_REQ, mem_read32(PM_STATE_REG), "one up and one down: up only");
+    ASSERT_EQ(0x55, sram[0], "SRAM0 stays on");
+    domains_off(XIP_OFF);
+    ASSERT_EQ(XIP_OFF << 4 | BAD_SW_REQ, mem_read32(PM_STATE_REG), "the core needs its boot RAM");
+    domains_off(0);
+    ASSERT_EQ(0, mem_read32(PM_STATE_REG), "all on");
+    PASS();
+}
+
+CHIP_TEST(test_power_down, ON_RP2350) {
+    static uint8_t sram[520 * 1024];
+    memset(sram, 0x55, sizeof(sram));
+    run_from_xosc();
+    rp2350_sram_ptr = sram;
+    domains_off(SWCORE_OFF | XIP_OFF | SRAM1_OFF);
+    ASSERT_EQ(0xD0u | WAITING, mem_read32(PM_STATE_REG), "the core waits for the processors");
+    ASSERT_EQ(0x55, sram[0x40000], "and the memories with it");
+    cores[CORE1].is_halted = 1;
+    ASSERT_EQ(0, power_can_shut(), "the program runs");
+    cores[CORE0].is_wfi = CORE_SLEEP_WFI;
+    ASSERT_EQ(1, power_can_shut(), "a WFI is enough, without SLEEPDEEP");
+    cores[CORE1].is_halted = 0;
+    ASSERT_EQ(0, power_can_shut(), "core 1 runs");
+    cores[CORE1].is_halted = 1;
+    domains_off(0);
+    ASSERT_EQ(0, mem_read32(PM_STATE_REG), "the request can be taken back");
+    ASSERT_EQ(0, power_can_shut(), "nothing waits");
+
+    domains_off(SWCORE_OFF | XIP_OFF | SRAM1_OFF);
+    power_enter(POWER_OFF);
+    ASSERT_EQ(0xDDu, mem_read32(PM_STATE_REG), "P1.5");
+    ASSERT_EQ(0xFFFFFFFFu, power_stopped, "no clock runs");
+    ASSERT_EQ(0x55, sram[0], "SRAM0 is kept");
+    ASSERT_EQ(0, sram[0x40000], "SRAM1 is lost");
+    ASSERT_EQ(12000000, power_dormant(12000000), "a second passes");
+    ASSERT_EQ(0, power_up_pending, "nothing wakes it");
+    PASS();
+}
+
+/* TIMER: USE_XOSC 9, USE_LPOSC 8, PWRUP_ON_ALARM 5, ALARM_ENAB 4, RUN 1 */
+CHIP_TEST(test_power_up_by_the_alarm, ON_RP2350) {
+    const uint32_t timer = POWMAN(0x88);
+    run_from_xosc();
+    mem_write32(POWMAN(0x84), POWMAN_KEY(100)); /* ALARM_TIME 15:0 */
+    mem_write32(timer + ALIAS_SET, POWMAN_KEY(1u << 9 | 1u << 1 | 1u << 4));
+    ASSERT_TRUE(mem_read32(timer) & (1u << 16), "the timer counts the crystal");
+    domains_off(0xF);
+    both_wait();
+    power_enter(POWER_OFF);
+    ASSERT_TRUE(mem_read32(timer) & (1u << 17), "now the low power oscillator");
+    ASSERT_EQ(12 * 200000, power_dormant(12 * 200000), "200 ms");
+    ASSERT_EQ(200, mem_read32(POWMAN(0x74)), "the timer goes on");
+    ASSERT_EQ(0, power_up_pending, "an alarm alone wakes nobody");
+
+    mem_write32(timer + ALIAS_CLR, POWMAN_KEY(1u << 4));
+    mem_write32(timer + ALIAS_CLR, POWMAN_KEY(1u << 6));
+    mem_write32(POWMAN(0x84), POWMAN_KEY(250));
+    mem_write32(timer + ALIAS_SET, POWMAN_KEY(1u << 5 | 1u << 4));
+    uint64_t rest = power_dormant(12 * 1000000);
+    ASSERT_TRUE(rest > 12 * 49990 && rest <= 12 * 50040, "up to the alarm");
+    ASSERT_EQ(1, power_up_pending, "PWRUP_ON_ALARM");
+    ASSERT_EQ(1u << 6, mem_read32(PM_REQUESTS), "alarm_pwrup");
+
+    rp2350_power_up(&chip_periph);
+    ASSERT_EQ(0, mem_read32(PM_STATE_REG), "every domain is on");
+    ASSERT_EQ(1u << 6, mem_read32(POWMAN(0xA0)), "LAST_SWCORE_PWRUP");
+    ASSERT_EQ(1u << 25, mem_read32(POWMAN(0x2C)), "CHIP_RESET: HAD_SWCORE_PD");
+    ASSERT_EQ(250, mem_read32(POWMAN(0x74)), "the time goes on");
+    domains_off(0xF);
+    ASSERT_EQ(REQ_IGNORED, mem_read32(PM_STATE_REG), "no way down while the alarm asks up");
+    mem_write32(timer + ALIAS_CLR, POWMAN_KEY(1u << 4));
+    ASSERT_EQ(0, mem_read32(PM_REQUESTS), "without ALARM_ENAB it does not");
+    mem_write32(PM_STATE_REG + ALIAS_CLR, POWMAN_KEY(REQ_IGNORED));
+    ASSERT_EQ(0, mem_read32(PM_STATE_REG) & REQ_IGNORED, "write 1 to clear");
+    PASS();
+}
+
+CHIP_TEST(test_power_up_by_a_pin, ON_RP2350) {
+    run_from_xosc();
+    input_pad(14);
+    gpio_set_input_pin(14, 1);
+    mem_write32(PM_PWRUP_REG(1), POWMAN_KEY(14)); /* a low level */
+    ASSERT_EQ(14, mem_read32(PM_PWRUP_REG(1)), "off");
+    mem_write32(PM_PWRUP_REG(1) + ALIAS_SET, POWMAN_KEY(PWRUP_ENABLE));
+    ASSERT_EQ(PWRUP_RAW | PWRUP_ENABLE | 14, mem_read32(PM_PWRUP_REG(1)), "RAW_STATUS shows the pin");
+    domains_off(0xF);
+    both_wait();
+    ASSERT_EQ(1, power_can_shut(), "the button is up");
+    power_enter(POWER_OFF);
+    ASSERT_EQ(12000, power_dormant(12000), "a millisecond");
+    ASSERT_EQ(0, power_up_pending, "nothing yet");
+    gpio_set_input_pin(14, 0);
+    power_dormant(12000);
+    ASSERT_EQ(1, power_up_pending, "the button is down");
+    rp2350_power_up(&chip_periph);
+    ASSERT_EQ(1u << 2, mem_read32(POWMAN(0xA0)), "LAST_SWCORE_PWRUP: pwrup1");
+    gpio_set_input_pin(14, 1);
+    ASSERT_EQ(1u << 2, mem_read32(PM_REQUESTS), "the request stays");
+    mem_write32(PM_PWRUP_REG(1) + ALIAS_CLR, POWMAN_KEY(PWRUP_ENABLE));
+    ASSERT_EQ(0, mem_read32(PM_REQUESTS), "until the source is off");
+    PASS();
+}
+
+CHIP_TEST(test_power_up_by_an_edge, ON_RP2350) {
+    run_from_xosc();
+    input_pad(5);
+    gpio_set_input_pin(5, 1);
+    mem_write32(PM_PWRUP_REG(0), POWMAN_KEY(PWRUP_EDGE | PWRUP_HIGH | 5));
+    mem_write32(PM_PWRUP_REG(0) + ALIAS_SET, POWMAN_KEY(PWRUP_ENABLE));
+    domains_off(0xF);
+    both_wait();
+    ASSERT_EQ(1, power_can_shut(), "the level is no edge");
+    mem_write32(wake_en() + ALIAS_CLR, 1u << 13); /* CLK_SYS_IO: the always-on domain has its own */
+    gpio_set_input_pin(5, 0);
+    ASSERT_EQ(1, power_can_shut(), "nor is a falling one");
+    gpio_set_input_pin(5, 1);
+    gpio_set_input_pin(5, 0);
+    ASSERT_EQ(0, power_can_shut(), "a rising one is, however short");
+    ASSERT_EQ(PWRUP_WHILE_WAITING, mem_read32(PM_STATE_REG) & (PWRUP_WHILE_WAITING | WAITING),
+              "it ends the wait");
+    ASSERT_EQ(1u << 3, mem_read32(POWMAN(0xE0)), "INTR shows it");
+    ASSERT_EQ(PWRUP_STATUS, mem_read32(PM_PWRUP_REG(0)) & (PWRUP_STATUS | PWRUP_RAW), "STATUS is latched");
+    mem_write32(PM_PWRUP_REG(0) + ALIAS_CLR, POWMAN_KEY(PWRUP_STATUS));
+    ASSERT_EQ(0, mem_read32(PM_PWRUP_REG(0)) & PWRUP_STATUS, "write 1 to clear");
+    PASS();
+}
+
+/* USB 2.0 7.1.7.6: 3 ms of an idle bus suspend a device */
+CHIP_TEST(test_usb_without_a_host, ON_RP2040) {
+    const uint32_t usb = USBCTRL_REGS_BASE, suspend = 1u << 14;
+    run_from_xosc();
+    usb_init();
+    usb_set_host(0);
+    mem_write32(usb + USB_MAIN_CTRL, 1);
+    mem_write32(usb + USB_SIE_CTRL, USB_SIE_CTRL_PULLUP_EN);
+    mem_write32(usb + USB_INTE, suspend | USB_INTR_BUS_RESET);
+    for (int ms = 0; ms < 2; ms++) {
+        usb_step();
+        global_cycle_count += 12000;
+    }
+    usb_step();
+    ASSERT_EQ(0, mem_read32(usb + USB_INTS), "2 ms");
+    global_cycle_count += 12000;
+    usb_step();
+    ASSERT_EQ(suspend, mem_read32(usb + USB_INTS), "3 ms: DEV_SUSPEND");
+    ASSERT_TRUE(mem_read32(usb + USB_SIE_STATUS) & USB_SIE_SUSPENDED, "SUSPENDED");
+    ASSERT_TRUE(pends(CORE0, IRQ_USBCTRL_IRQ_ACPI), "the interrupt");
+    mem_write32(usb + USB_SIE_STATUS, USB_SIE_SUSPENDED);
+    for (int ms = 0; ms < 100; ms++) {
+        usb_step();
+        global_cycle_count += 12000;
+    }
+    ASSERT_EQ(0, mem_read32(usb + USB_INTS), "once, and nobody resets the bus");
+    ASSERT_EQ(0, usb_cdc_rx_push('a'), "nobody types");
+
+    usb_set_host(1);
+    for (int i = 0; i < 2000 && !mem_read32(usb + USB_INTS); i++) {
+        usb_step();
+        global_cycle_count += 1200;
+    }
+    ASSERT_EQ(USB_INTR_BUS_RESET, mem_read32(usb + USB_INTS), "the host of a plugged cable resets the bus");
+    usb_init();
+    PASS();
+}
+
+static int power_use_us(int what) { return (int)(picoemu_power_use(what) + 0.5); }
+
+/* What the board draws follows from it */
+static void use_of_the_clocks(void) {
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE);
+    uint32_t pll = by_chip(PLL_SYS_BASE, RP2350_PLL_SYS_BASE);
+    run_from_xosc();
+    for (int i = 0; i < 8; i++) picoemu_power_use(i);
+    global_cycle_count += 12 * 1000;
+    ASSERT_EQ(1000, power_use_us(0), "us awake");
+    ASSERT_EQ(0, power_use_us(1), "us dormant");
+    ASSERT_EQ(0, power_use_us(2), "PLL_SYS is off");
+    ASSERT_EQ(0, power_use_us(4), "nothing on a PLL");
+    ASSERT_EQ(12000, power_use_us(5), "MHz us of the whole clock tree on the crystal");
+    ASSERT_EQ(0, power_use_us(6), "nothing is shut");
+    ASSERT_EQ(0, power_use_us(0), "each question starts anew");
+
+    mem_write32(pll, 1);              /* REFDIV */
+    mem_write32(pll + 8, 100);        /* VCO 1200 MHz */
+    mem_write32(pll + 12, 6u << 16 | 2u << 12);
+    mem_write32(pll + 4, 0);          /* 100 MHz */
+    mem_write32(clocks + 0x3C, 1);
+    timing_set_clock_mhz(100);
+    for (int i = 0; i < 8; i++) picoemu_power_use(i);
+    global_cycle_count += 100 * 500;
+    mem_write32(xosc() + 8, 0);       /* nothing changes */
+    power_enter(POWER_SLEEP);
+    global_cycle_count += 100 * 500;
+    power_enter(POWER_RUN);
+    ASSERT_EQ(1000, power_use_us(0), "us awake or in SLEEP");
+    ASSERT_EQ(1000, power_use_us(2), "us of PLL_SYS");
+    ASSERT_EQ(0, power_use_us(3), "PLL_USB is off");
+    ASSERT_EQ(100000, power_use_us(4), "SLEEP_EN is all ones: nothing is shut");
+    ASSERT_EQ(0, power_use_us(5), "nothing on the crystal alone");
+
+    mem_write32(wake_en() + 8, 0);
+    mem_write32(wake_en() + 12, 0);
+    power_enter(POWER_SLEEP);
+    global_cycle_count += 100 * 1000;
+    power_enter(POWER_RUN);
+    ASSERT_EQ(1000, power_use_us(0), "us in SLEEP");
+    ASSERT_EQ(0, power_use_us(4), "no clock is open");
+    ASSERT_EQ(100000, power_use_us(6), "all are shut");
+    PASS();
+}
+CHIP_TEST(test_use_of_the_clocks_rp2040, ON_RP2040) { use_of_the_clocks(); }
+CHIP_TEST(test_use_of_the_clocks_rp2350, ON_RP2350) { use_of_the_clocks(); }
+
+CHIP_TEST(test_use_of_a_dormant_chip, ON_RP2040) {
+    run_from_xosc();
+    for (int i = 0; i < 8; i++) picoemu_power_use(i);
+    mem_write32(xosc() + 8, OSC_DORMANT);
+    power_dormant(12 * 700);
+    ASSERT_EQ(0, power_use_us(0), "us awake");
+    ASSERT_EQ(700, power_use_us(1), "us dormant");
+    ASSERT_EQ(0, power_use_us(5), "no clock runs");
+    PASS();
+}
+
+CHIP_TEST(test_use_of_a_chip_powered_down, ON_RP2350) {
+    run_from_xosc();
+    mem_write32(RP2350_PLL_SYS_BASE + 4, 0); /* left on by the program */
+    domains_off(SWCORE_OFF | XIP_OFF | SRAM1_OFF);
+    both_wait();
+    for (int i = 0; i < 10; i++) picoemu_power_use(i);
+    power_enter(POWER_OFF);
+    power_dormant(12 * 700);
+    ASSERT_EQ(0, power_use_us(0), "us awake");
+    ASSERT_EQ(0, power_use_us(1), "us dormant");
+    ASSERT_EQ(0, power_use_us(2), "no PLL runs");
+    ASSERT_EQ(700, power_use_us(8), "us powered down");
+    ASSERT_EQ(700, power_use_us(9), "us of each memory that is kept: SRAM0");
+    PASS();
+}
+
 
 /* What the lookup of the boot ROM finds, run as the firmware runs it */
 static uint32_t rom_find(uint32_t lookup, uint32_t r0, uint32_t r1) {
@@ -14580,6 +15310,41 @@ int main(void) {
     RUN_TEST(test_i2c_abort_holds_the_fifo);
     RUN_TEST(test_rtc_alarm);
     RUN_TEST(test_always_on_timer);
+    RUN_TEST(test_clock_enable_registers_rp2040);
+    RUN_TEST(test_clock_enable_registers_rp2350);
+    RUN_TEST(test_gated_blocks_stand_rp2040);
+    RUN_TEST(test_gated_blocks_stand_rp2350);
+    RUN_TEST(test_gated_rtc);
+    RUN_TEST(test_gated_reference_ticks);
+    RUN_TEST(test_system_control_register_rp2040);
+    RUN_TEST(test_system_control_register_rp2350);
+    RUN_TEST(test_sleep_on_exit);
+    RUN_TEST(test_sleep_state_rp2040);
+    RUN_TEST(test_sleep_state_rp2350);
+    RUN_TEST(test_dma_keeps_the_chip_awake);
+    RUN_TEST(test_oscillator_status_rp2040);
+    RUN_TEST(test_oscillator_status_rp2350);
+    RUN_TEST(test_dormant_wake_registers_rp2040);
+    RUN_TEST(test_dormant_wake_registers_rp2350);
+    RUN_TEST(test_dormant_until_a_pin_rp2040);
+    RUN_TEST(test_dormant_until_a_pin_rp2350);
+    RUN_TEST(test_gated_pio);
+    RUN_TEST(test_gated_pins_rp2040);
+    RUN_TEST(test_gated_pins_rp2350);
+    RUN_TEST(test_dormant_on_the_ring_oscillator);
+    RUN_TEST(test_the_driving_oscillator_switched_off);
+    RUN_TEST(test_dormant_crystal_under_a_pll);
+    RUN_TEST(test_dormant_until_the_alarm);
+    RUN_TEST(test_power_state_of_the_memories);
+    RUN_TEST(test_power_down);
+    RUN_TEST(test_power_up_by_the_alarm);
+    RUN_TEST(test_power_up_by_a_pin);
+    RUN_TEST(test_power_up_by_an_edge);
+    RUN_TEST(test_usb_without_a_host);
+    RUN_TEST(test_use_of_the_clocks_rp2040);
+    RUN_TEST(test_use_of_the_clocks_rp2350);
+    RUN_TEST(test_use_of_a_dormant_chip);
+    RUN_TEST(test_use_of_a_chip_powered_down);
     RUN_TEST(test_rom_finds_rp2350);
     RUN_TEST(test_rom_usb_boot);
     RUN_TEST(test_rom_float_tables);

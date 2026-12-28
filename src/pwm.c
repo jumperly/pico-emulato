@@ -4,6 +4,7 @@
 #include "dma.h"
 #include "gpio.h"
 #include "emulator.h"
+#include "power.h"
 #include "rp2350_rv/rp2350_memmap.h"
 
 pwm_state_t pwm_state;
@@ -277,6 +278,7 @@ uint32_t pwm_wrap_cycles(int slice) {
 
 uint32_t pwm_irq_cycles(void) {
     uint32_t left = UINT32_MAX;
+    if (power_stopped & POWER_PWM) return left;
     uint32_t slices = (pwm_state.inte | (membus_rp2350_mode ? pwm_state.inte1 : 0u)) & ~pwm_state.intr;
     for (; slices; slices &= slices - 1) {
         uint32_t cycles = pwm_wrap_cycles(__builtin_ctz(slices));
@@ -288,7 +290,7 @@ uint32_t pwm_irq_cycles(void) {
 /* Counter progression from shared system-clock cycles. Hardware
  * double-buffering of CC and TOP remains separate work. */
 void pwm_tick(uint32_t cycles) {
-    if (!cycles) return;
+    if (!cycles || !pwm_state.en || (power_stopped & POWER_PWM)) return;
     for (uint32_t on = pwm_state.en; on; on &= on - 1) {
         int i = __builtin_ctz(on);
         pwm_slice_t *s = &pwm_state.slice[i];
@@ -317,7 +319,7 @@ void pwm_tick(uint32_t cycles) {
         pwm_state.intr |= 1u << i;
         dma_pwm_wraps((unsigned)i, wraps);
     }
-    if (pwm_state.en) pwm_signal_irq();
+    pwm_signal_irq();
 }
 
 /* JS tap: frequency/duty readback (see pwm.h). DIV is 8.4 fixed-point:

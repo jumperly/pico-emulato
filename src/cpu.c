@@ -1048,12 +1048,14 @@ void cpu_wait_for_event(void) {
     else cores[c].is_wfi = CORE_SLEEP_WFE;
 }
 
+void cpu_event(int core) {
+    if (cores[core].is_wfi == CORE_SLEEP_WFE) cores[core].is_wfi = 0;
+    else cores[core].event = 1;
+}
+
 void cpu_send_event(void) {
     cpu_effects++;
-    for (int i = 0; i < NUM_CORES; i++) {
-        if (cores[i].is_wfi == CORE_SLEEP_WFE) cores[i].is_wfi = 0;
-        else cores[i].event = 1;
-    }
+    for (int i = 0; i < NUM_CORES; i++) cpu_event(i);
 }
 
 void cpu_exception_entry(uint32_t vector_num) {
@@ -1436,6 +1438,10 @@ void cpu_exception_return(uint32_t lr_value) {
         /* FAULTMASK auto-clears on exception return (ARMv6-M spec) */
         cpu.faultmask = 0;
 
+        /* The last handler ends as WFI does (ARMv6-M, B1.5.17). */
+        if (cpu.current_irq == 0xFFFFFFFF && (nvic_states[ac].scr & SCR_SLEEPONEXIT))
+            cores[ac].is_wfi = CORE_SLEEP_WFI;
+
         if (cpu.debug_enabled) {
             printf("[CPU] <<< EXCEPTION RETURN COMPLETE\n");
         }
@@ -1484,6 +1490,8 @@ void cpu_bx_write_pc(uint32_t target) {
 
 /* Processor cycles of each core, for the cost of a waiting loop. */
 static uint64_t core_cycles[NUM_CORES];
+
+uint64_t cpu_awake_cycles(void) { return core_cycles[CORE0] + core_cycles[CORE1]; }
 
 static void __attribute__((hot)) timing_tick(uint32_t cycles) {
     /* Timer and RTC: advance from Core 0 in the normal case, but let the
@@ -2140,7 +2148,7 @@ uint32_t cpu_quiet_cycles(uint32_t passed) {
  * none to count. */
 static uint32_t systick_left(int core) {
     const systick_state_t *st = &systick_states[core];
-    if (!(st->csr & 1)) return UINT32_MAX;
+    if (!(st->csr & 1) || nvic_sleeps_deep(core)) return UINT32_MAX;
     if (!(st->csr & 4)) return 0;
     if (st->cvr) return st->cvr;
     return st->rvr & 0x00FFFFFFu ? (st->rvr & 0x00FFFFFFu) + 1u : UINT32_MAX;

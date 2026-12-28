@@ -25,6 +25,7 @@ extern int membus_rp2350_mode;
 pio_block_t pio_state[PIO_NUM_BLOCKS];
 
 #include "nvic.h"
+#include "power.h"
 
 /* Forward declare FIFO helpers needed by pio_compute_intr */
 static int fifo_full(pio_fifo_t *f);
@@ -769,10 +770,14 @@ static uint32_t sm_ahead(int b, int sm, pio_sm_t *s, uint32_t most, int known) {
     return t;
 }
 
+/* A block without a clock keeps its machines where they are. */
+static int pio_stands(int b) { return (power_stopped & POWER_PIO(b)) != 0; }
+
 /* Before anything reads the machines or changes what they depend on. */
 static void pio_catch_up(void) {
     if (!pio_rest_cycles) return;
-    for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b)
+    for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
+        if (pio_stands(b)) continue;
         for (int sm = 0; sm < PIO_NUM_SM; ++sm) {
             pio_sm_t *s = &pio_state[b].sm[sm];
             if (!(pio_state[b].ctrl & (1u << sm))) continue;
@@ -784,8 +789,11 @@ static void pio_catch_up(void) {
             sm_ahead(b, sm, s, (uint32_t)ticks, 1);
             s->quiet -= (uint32_t)ticks;
         }
+    }
     pio_rest_cycles = 0;
 }
+
+void pio_settle(void) { pio_catch_up(); }
 
 /* 1 while nothing but a change from outside can move this state machine. */
 static int sm_is_waiting(int b, int sm) {
@@ -857,6 +865,7 @@ uint64_t pio_quiet_cycles(void) {
     uint64_t least = UINT64_MAX;
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); ++b) {
         pio_block_t *p = &pio_state[b];
+        if (pio_stands(b)) continue;
         uint32_t enabled = p->ctrl;
         if (p->sm[0].exec_pending | p->sm[1].exec_pending | p->sm[2].exec_pending | p->sm[3].exec_pending)
             return 0;
@@ -895,6 +904,7 @@ void pio_step(void) {
     pio_catch_up();
     for (int b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2); b++) {
         pio_block_t *p = &pio_state[b];
+        if (pio_stands(b)) continue;
         for (int sm = 0; sm < PIO_NUM_SM; sm++) {
             pio_sm_t *s = &p->sm[sm];
 

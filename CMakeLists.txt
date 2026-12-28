@@ -35,6 +35,7 @@ set(EMU_SOURCES
     src/timer.c
     src/nvic.c
     src/clocks.c
+    src/power.c
     src/adc.c
     src/rom.c
     src/uart.c
