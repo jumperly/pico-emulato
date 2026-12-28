@@ -105,11 +105,20 @@ void gpio_reset(void);
 uint32_t gpio_read32(uint32_t addr);
 void gpio_write32(uint32_t addr, uint32_t val);
 
-/* GPIO pin operations */
+/* GPIO pin operations; gpio_set_pin and gpio_set_direction write the registers
+ * of the SIO. */
 void gpio_set_pin(uint8_t pin, uint8_t value);
 uint8_t gpio_get_pin(uint8_t pin);
 void gpio_set_input_pin(uint8_t pin, uint8_t value);
 int gpio_input_level(uint8_t pin);
+/* The same for all GPIOs of the chip at once. */
+uint64_t gpio_input_levels(void);
+/* A block of the PIO has these levels and directions in its output registers,
+ * by GPIO: they show on the pins whose function it is. */
+void gpio_pio_drives(int pio_num, uint64_t out, uint64_t oe);
+/* What the chip puts on its pads and which of them it drives. An isolated pad
+ * of the RP2350 does what it did before. */
+void gpio_drivers(uint64_t *out, uint64_t *oe, uint64_t *isolated);
 uint32_t gpio_hi_in(void);
 void gpio_set_direction(uint8_t pin, uint8_t output);
 void gpio_set_function(uint8_t pin, uint8_t func);

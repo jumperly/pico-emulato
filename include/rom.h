@@ -43,6 +43,7 @@
 /* bootrom_state_reset(flags): resets bootrom global/per-core state
  * (permissions, callbacks). No secure state exists in emulation → no-op. */
 #define ROM_FUNC_BOOTROM_STATE_RESET    ROM_TABLE_CODE('S', 'R')
+#define ROM_FUNC_FLASH_SELECT_XIP       ROM_TABLE_CODE('X', 'M')
 
 /* ROM data table codes */
 #define ROM_DATA_SOFT_FLOAT  ROM_TABLE_CODE('S', 'F')
@@ -90,6 +91,7 @@ enum {
 #define ROM_FLASH_RANGE_PROGRAM_ADDR 0x03BC
 #define ROM_FLASH_FLUSH_CACHE_ADDR   0x03C0
 #define ROM_FLASH_ENTER_CMD_XIP_ADDR 0x03C4
+#define ROM_FLASH_SELECT_XIP_ADDR    0x07D0  /* RP2350 only */
 
 /* ROM image buffer */
 extern uint8_t rom_image[ROM_SIZE];

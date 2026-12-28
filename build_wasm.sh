@@ -53,7 +53,7 @@ EXPORTS='[
   "_picoemu_init","_picoemu_reset",
   "_picoemu_load_uf2","_picoemu_load_elf",
   "_picoemu_step","_picoemu_run","_picoemu_bridge_skip_waits","_picoemu_set_clock",
-  "_picoemu_power_use","_picoemu_clocks_stopped","_picoemu_usb_host",
+  "_picoemu_power_use","_picoemu_clocks_stopped","_picoemu_clock_mhz","_picoemu_clock_output","_picoemu_usb_host",
   "_picoemu_read_uart","_picoemu_read_uart_bulk","_picoemu_write_uart","_picoemu_serial_pop","_picoemu_serial_drops","_picoemu_instruction_count",
   "_picoemu_bridge_deferred_buses","_picoemu_bridge_bus_pending","_picoemu_bridge_bus_drops","_picoemu_bridge_bus_service",
   "_picoemu_write_uart_port","_picoemu_write_usb",

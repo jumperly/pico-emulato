@@ -32,6 +32,15 @@ static uint32_t clock_enable_mask(int reg) {
     return membus_rp2350_mode ? 0x7FFFFFFFu : 0x7FFFu;
 }
 
+/* clk_peri of the RP2040 has no divider. */
+uint32_t clocks_div_bits(int gen) {
+    static const uint32_t bits[2][NUM_CLOCK_GENERATORS] = {
+        { ~0u, ~0u, ~0u, ~0u, 0x300, ~0u, 0, 0x300, 0x300, ~0u },
+        { ~0u, ~0u, ~0u, ~0u, 0xFF0000, ~0u, 0x30000, 0x30000, 0xF0000, 0xF0000 },
+    };
+    return bits[membus_rp2350_mode ? 1 : 0][gen];
+}
+
 static const pll_state_t pll_off = { .cs = 1, .pwr = 0x2D, .prim = 0x77000 };
 
 /* Initialize all clock-domain peripherals */
@@ -51,9 +60,21 @@ void clocks_reset(void) {
      * RP2350. A HAL that leaves a divider alone (embassy-rp, CLK_PERI)
      * counts on it: the baud rates follow clk_peri. */
     for (int i = 0; i < NUM_CLOCK_GENERATORS; i++) {
-        clocks_state.clk_div[i] = membus_rp2350_mode ? 1u << 16 : 1u << 8;
+        clocks_state.clk_div[i] = (membus_rp2350_mode ? 1u << 16 : 1u << 8) & clocks_div_bits(i);
     }
     clocks_state.rosc_random = 0x3f04b16du;
+    clocks_state.rosc_ctrl = 0xFABu << 12 | 0xAA0u; /* on, FREQ_RANGE LOW */
+    clocks_state.rosc_div = 0xAA0u + 16u;
+    clocks_state.rosc_phase = 1u << 3;
+    if (membus_rp2350_mode) {
+        /* From A3 on clk_sys takes the ring oscillator itself, of random drive
+         * strength, and the boot ROM makes it four times as fast, clk_ref not
+         * (RP2350 datasheet 8.3.1, C.2). */
+        clocks_state.rosc_freqa = 1u << 7 | 1u << 3;
+        clocks_state.rosc_div = 0xAA00u + 2u;
+        clocks_state.clk_div[CLK_REF] = 4u << 16;
+        clocks_state.clk_ctrl[CLK_SYS] = 2u << 5 | 1u;
+    }
     for (int i = 0; i < 2; i++)
         clocks_state.wake_en[i] = clocks_state.sleep_en[i] = clock_enable_mask(i);
     clocks_state.xosc_dormant = clocks_state.rosc_dormant = OSC_DORMANT_WAKE;
@@ -200,7 +221,9 @@ static uint32_t clocks_domain_read(uint32_t addr) {
         uint32_t reg = offset % 0x0C;
         switch (reg) {
             case CLK_CTRL_OFFSET:
-                return clocks_state.clk_ctrl[gen];
+                return clocks_state.clk_ctrl[gen] |
+                       (membus_rp2350_mode && gen != CLK_REF && gen != CLK_SYS && power_generator_mhz((int)gen) > 0
+                            ? CLK_CTRL_ENABLED : 0);
             case CLK_DIV_OFFSET:
                 return clocks_state.clk_div[gen];
             case CLK_SELECTED_OFFSET:
@@ -210,13 +233,9 @@ static uint32_t clocks_domain_read(uint32_t addr) {
                 if (gen == CLK_SYS) {
                     return 1u << (clocks_state.clk_ctrl[gen] & 0x1u);
                 }
-                /* Other clocks are aux-selected: SELECTED has one bit per
-                 * source, set when the glitchless mux locks. Report the
-                 * configured AUXSRC bit (SDK clock_configure spins until
-                 * its source bit appears; hardwired 0x1 hung firmware
-                 * using any nonzero source, e.g. littleos_pico2 GPOUT).
-                 * CTRL=0 (reset) still yields 0x1, as before. */
-                return 1u << ((clocks_state.clk_ctrl[gen] >> 5) & 0xFu);
+                /* "This slice does not have a glitchless mux ... so this
+                 * register is hardwired to 0x1": the SDK polls the two that do. */
+                return 1;
             default:
                 return 0;
         }
@@ -246,22 +265,15 @@ static void clocks_domain_write(uint32_t addr, uint32_t val, uint32_t alias) {
         switch (reg) {
             case CLK_CTRL_OFFSET:
                 clocks_state.clk_ctrl[gen] = apply_alias_write(
-                    clocks_state.clk_ctrl[gen], val, alias);
+                    clocks_state.clk_ctrl[gen], val, alias) & ~CLK_CTRL_ENABLED;
                 break;
             case CLK_DIV_OFFSET:
                 clocks_state.clk_div[gen] = apply_alias_write(
-                    clocks_state.clk_div[gen], val, alias);
+                    clocks_state.clk_div[gen], val, alias) & clocks_div_bits((int)gen);
                 break;
             default:
                 break;
         }
-#ifdef __EMSCRIPTEN__
-        /* The host sets the rate of the system clock: from this instruction on. */
-        if (gen == CLK_REF || gen == CLK_SYS) {
-            extern void picoemu_bridge_pwm_changed(void);
-            picoemu_bridge_pwm_changed();
-        }
-#endif
     }
     /* Other writes silently accepted */
 }
@@ -327,8 +339,8 @@ static void xosc_write(uint32_t addr, uint32_t val, uint32_t alias) {
 static uint32_t pll_read(pll_state_t *pll, uint32_t offset) {
     switch (offset) {
         case PLL_CS_OFFSET:
-            /* It locks at once when it is switched on. */
-            return pll->cs | (power_pll_is_on(pll) ? PLL_CS_LOCK : 0u);
+            /* It locks at once when it is switched on, to a crystal that runs. */
+            return pll->cs | (power_pll_is_on(pll) && power_clock_mhz(FROM_XOSC) > 0 ? PLL_CS_LOCK : 0u);
         case PLL_PWR_OFFSET:
             return pll->pwr;
         case PLL_FBDIV_INT_OFFSET:

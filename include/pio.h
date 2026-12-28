@@ -1,15 +1,16 @@
 /*
- * RP2040 PIO (Programmable I/O) Emulation
- *
- * Two PIO blocks (PIO0, PIO1), each with:
+ * PIO (Programmable I/O): version 0 of the RP2040, two blocks, and version 1
+ * of the RP2350, three blocks. Each has:
  * - 4 state machines (SM0-SM3)
  * - 32-word shared instruction memory
  * - Per-SM: CLKDIV, EXECCTRL, SHIFTCTRL, ADDR, INSTR, PINCTRL
  * - Per-SM: TX/RX FIFOs (4-deep each)
  * - Global: CTRL, FSTAT, FDEBUG, FLEVEL, IRQ, IRQ_FORCE
+ * - registers of its own for the levels and directions of its pins
  *
- * Instruction execution, FIFO joins and DREQ levels are modeled.
- * Timing/IO are approximations, not a complete silicon PIO model.
+ * The state machines run cycle by cycle as the data sheets have it. Not
+ * modeled: the two cycles of the input synchronisers (INPUT_SYNC_BYPASS) and
+ * the Secure / Non-secure split of the RP2350.
  */
 
 #ifndef PIO_H
@@ -62,7 +63,12 @@
 #define PIO_SM0_PINCTRL      0x0DC
 #define PIO_SM_STRIDE        0x018  /* 6 registers * 4 bytes */
 
-/* Interrupt registers */
+/* RP2350 only: the storage of the RX FIFOs, 4 words of each state machine, and
+ * the GPIO of the chip that is GPIO 0 of the block */
+#define PIO_RXF0_PUTGET0    0x128
+#define PIO_GPIOBASE        0x168
+
+/* Interrupt registers, on the RP2350 0x44 further up */
 #define PIO_INTR            0x128
 #define PIO_IRQ0_INTE       0x12C
 #define PIO_IRQ0_INTF       0x130
@@ -78,6 +84,19 @@
 #define PIO_CTRL_SM_ENABLE_MASK     0x0F
 #define PIO_CTRL_SM_RESTART_MASK    (0x0F << 4)
 #define PIO_CTRL_CLKDIV_RESTART_MASK (0x0F << 8)
+/* RP2350: the same for machines of the blocks beside this one */
+#define PIO_CTRL_PREV_PIO_MASK_SHIFT 16
+#define PIO_CTRL_NEXT_PIO_MASK_SHIFT 20
+#define PIO_CTRL_NEXTPREV_SM_ENABLE  (1u << 24)
+#define PIO_CTRL_NEXTPREV_SM_DISABLE (1u << 25)
+#define PIO_CTRL_NEXTPREV_CLKDIV_RESTART (1u << 26)
+
+/* EXECCTRL and SHIFTCTRL bits */
+#define PIO_EXECCTRL_OUT_STICKY     (1u << 17)
+#define PIO_EXECCTRL_INLINE_OUT_EN  (1u << 18)
+#define PIO_SHIFTCTRL_FJOIN_RX_GET  (1u << 14)  /* RP2350 */
+#define PIO_SHIFTCTRL_FJOIN_RX_PUT  (1u << 15)  /* RP2350 */
+#define PIO_SHIFTCTRL_FJOIN         (3u << 30)
 
 /* ========================================================================
  * FSTAT bits (per-SM FIFO status, 4 bits each)
@@ -139,9 +158,16 @@ typedef struct {
     uint8_t  pc;             /* Program counter (0-31) */
     uint8_t  stalled;        /* SM is stalled (waiting) */
     uint8_t  exec_pending;   /* Force-exec instruction pending */
+    uint8_t  latched;        /* `latch` runs next: OUT EXEC or MOV EXEC left it there */
+    uint16_t latch;
     uint8_t  delay_count;    /* Delay cycles remaining (delay/side-set field) */
     uint8_t  irq_waiting;
-    uint32_t settled;        /* pio_epoch of the last retry that changed nothing */
+    uint8_t  held_dirs;      /* OUT_STICKY asserts `held_value` in every cycle: on levels or directions, ... */
+    uint32_t held_mask;      /* ... on these pins of the block (0: nothing) */
+    uint32_t held_value;
+    uint32_t settled;        /* pio_epoch of the last retry that changed nothing ... */
+    uint32_t again_mask;     /* ... but wrote this side-set once more */
+    uint32_t again;
     uint32_t quiet;          /* Ticks ahead that change only this machine ... */
     uint32_t quiet_epoch;    /* ... as seen in this pio_epoch */
 
@@ -150,8 +176,10 @@ typedef struct {
     pio_fifo_t rx_fifo;     /* RX: SM pushes, CPU reads */
 
     /* Clock divider: 1/256 system cycles since the last tick, below 0 while a
-     * period longer than the present one runs out */
+     * period longer than the present one runs out. It runs free: that of a
+     * disabled machine is as it was in cycle `clock_at` of the block. */
     int32_t clk_frac_acc;
+    uint64_t clock_at;
 } pio_sm_t;
 
 /* ========================================================================
@@ -164,6 +192,9 @@ typedef struct {
     uint32_t irq;
     uint32_t irq_force;
     uint32_t input_sync_bypass;
+    uint32_t out, oe;       /* what the block drives, by its own pin numbers */
+    uint32_t gpio_base;     /* GPIOBASE: 0 or 16 */
+    uint64_t cycles;        /* system cycles of the block so far */
 
     /* Instruction memory */
     uint32_t instr_mem[PIO_INSTR_MEM_SIZE];
@@ -196,7 +227,8 @@ int      pio_irq_line(int pio_num, int n);  /* level of PIOx_IRQ_n */
 void     pio_forced_step(void);
 /* The cycles that may pass without pio_step: no state machine does anything
  * that shows outside it. UINT64_MAX: not before a register, a FIFO, an IRQ
- * flag or a pin changes. */
+ * flag or a pin changes. While the machines are busy it may say 0 for a few
+ * cycles that are quiet: a look costs more than a step. */
 uint64_t pio_quiet_cycles(void);
 /* `cycles` of the system clock, no more than that, went by without pio_step. */
 void     pio_rest(uint64_t cycles);
@@ -215,7 +247,7 @@ int picoemu_pio_rx_pop(int block, int sm, uint32_t *word);
 int picoemu_pio_state(int block, int sm, uint32_t *pc, uint32_t *txlevel,
                       uint32_t *rxlevel, int *stalled);
 
-/* Execute one PIO instruction on a specific SM */
+/* Runs one instruction on a state machine at once, as if its program had it. */
 void     pio_sm_exec(int pio_num, int sm_num, uint16_t instr);
 
 #endif /* PIO_H */

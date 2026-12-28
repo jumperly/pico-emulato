@@ -42,7 +42,11 @@
 #define CLK_CTRL_OFFSET         0x00
 #define CLK_DIV_OFFSET          0x04
 #define CLK_SELECTED_OFFSET     0x08
-#define CLK_CTRL_ENABLE         (1u << 11) /* of all but clk_ref and clk_sys */
+/* CTRL of all but clk_ref and clk_sys */
+#define CLK_CTRL_KILL           (1u << 10)
+#define CLK_CTRL_ENABLE         (1u << 11)
+#define CLK_CTRL_DC50           (1u << 12) /* of clk_gpout0-3 */
+#define CLK_CTRL_ENABLED        (1u << 28) /* RP2350, read-only */
 
 /* Additional clocks registers */
 #define CLK_SYS_RESUS_CTRL      (CLOCKS_BASE + 0x78)
@@ -127,6 +131,11 @@ enum { FC0_REF_KHZ, FC0_MIN_KHZ, FC0_MAX_KHZ, FC0_DELAY, FC0_INTERVAL, FC0_SRC, 
 
 /* PLL CS bits */
 #define PLL_CS_LOCK             (1u << 31)
+
+/* PLL PWR bits: what is powered down */
+#define PLL_PWR_PD              (1u << 0)
+#define PLL_PWR_POSTDIVPD       (1u << 3)
+#define PLL_PWR_VCOPD           (1u << 5)
 
 /* Watchdog (0x40058000) */
 /* The bootrom's reboot(): the watchdog resets the chip in `us` microseconds. */
@@ -229,6 +238,8 @@ typedef struct {
 /* Functions */
 void clocks_init(void);
 void clocks_reset(void);
+/* The bits there are in CLK_x_DIV of the generator, 0 without a divider */
+uint32_t clocks_div_bits(int gen);
 uint32_t clocks_read32(uint32_t addr);
 void clocks_write32(uint32_t addr, uint32_t val);
 /* PSM direct access (shared by ARM bus and RV bus; RV must bypass the

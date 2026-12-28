@@ -94,48 +94,21 @@ static void picoemu_gpio_event_clear(void) {
     host_pad_out = host_pad_oe = 0;
 }
 
-void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
-                                 uint32_t new_out, uint32_t new_oe) {
+void picoemu_bridge_gpio_changed(void) {
+    uint64_t out, oe, isolated;
+    gpio_drivers(&out, &oe, &isolated);
+    uint32_t new_out = (uint32_t)out, new_oe = (uint32_t)oe;
     if (host_buses) {
-        old_out = host_pad_out;
-        old_oe = host_pad_oe;
-        new_out = new_oe = 0;
-        for (unsigned pin = 0; pin < 30; ++pin) {
-            uint32_t ctrl = gpio_state.pins[pin].ctrl;
-            uint32_t bit = 1u << pin;
-            unsigned fn = ctrl & 31u;
-            /* Upstream PIO uses the shared GPIO latch. Preserve that existing
-             * path; separate PIO and SIO source latches need further work.
-             * RP2040 and RP2350 share SIO = 5, PIO0 = 6, PIO1 = 7; RP2350
-             * adds PIO2 = 8 (on RP2040, 8 is a clock output). */
-            int routed = fn == 5 || fn == 6 || fn == 7 || (membus_rp2350_mode && fn == 8);
-            int out = routed && !!(gpio_state.gpio_out & bit);
-            int oe = routed && !!(gpio_state.gpio_oe & bit);
-            /* GPIO_CTRL: RP2040 OUTOVER 9:8, OEOVER 13:12; RP2350 OUTOVER 13:12,
-             * OEOVER 15:14 (RP2350 datasheet IO_BANK0 GPIO0_CTRL). */
-            unsigned outover = (ctrl >> (membus_rp2350_mode ? 12 : 8)) & 3u;
-            unsigned oeover = (ctrl >> (membus_rp2350_mode ? 14 : 12)) & 3u;
-            if (outover == 1) out = !out;
-            else if (outover >= 2) out = outover == 3;
-            if (oeover == 1) oe = !oe;
-            else if (oeover >= 2) oe = oeover == 3;
-            if (gpio_state.pads[pin] & 128u) oe = 0;
-            /* RP2350 PADS ISO (bit 8), set by a reset until the SDK configures
-             * the pad: it keeps what it did when the bit was set (9.7), which is
-             * nothing after a power-on. */
-            if (membus_rp2350_mode && (gpio_state.pads[pin] & 256u)) {
-                oe = !host_pads_reset && (old_oe & bit);
-                out = !!(old_out & bit);
-            }
-            if (oe) {
-                new_oe |= bit;
-                if (out) new_out |= bit;
-            }
-        }
-        host_pad_out = new_out;
-        host_pad_oe = new_oe;
+        /* RP2350 PADS ISO, set by a reset until the SDK configures the pad: it
+         * keeps what it did when the bit was set (9.7), which is nothing after a
+         * power-on. */
+        uint32_t held = (uint32_t)isolated;
+        new_oe = ((new_oe & ~held) | (host_pads_reset ? 0u : host_pad_oe & held)) & ((1u << 30) - 1u);
+        new_out = ((new_out & ~held) | (host_pad_out & held)) & new_oe;
     }
-    uint32_t changed = (old_out ^ new_out) | (old_oe ^ new_oe);
+    uint32_t changed = (host_pad_out ^ new_out) | (host_pad_oe ^ new_oe);
+    host_pad_out = new_out;
+    host_pad_oe = new_oe;
     while (changed) {
         uint32_t pin = (uint32_t)__builtin_ctz(changed);
         uint32_t next = (picoemu_gpio_event_head + 1u) % PICOEMU_GPIO_EVENT_CAP;
@@ -640,6 +613,18 @@ void picoemu_usb_host(int connected) { usb_set_host(connected); }
 /* The blocks whose clock stands, POWER_* */
 uint32_t picoemu_clocks_stopped(void) { return power_stopped; }
 
+/* A clock by its number of FC0_SRC, FROM_*: its frequency in MHz, 0 while it stands */
+double picoemu_clock_mhz(int from) { return power_clock_mhz(from); }
+
+/* The clock outputs, clk_gpout0-3: the frequency in MHz, 0 while the output
+ * stands, or the part of the period that is high */
+double picoemu_clock_output(int n, int part) {
+    double high, mhz;
+    if (n < CLK_GPOUT0 || n > CLK_GPOUT3) return 0;
+    mhz = power_gpout_mhz(n, &high);
+    return part ? high : mhz;
+}
+
 /* Port availability probes for the browser port dropdown. UART counts as
  * available once firmware enables it (UARTEN) or has emitted TX traffic;
  * USB counts once CDC is enumerated with both bulk endpoints found. */
@@ -797,7 +782,7 @@ static void picoemu_restart(int cause) {
         host_watchdog_reset = usb_boot && cause == RESTART_WATCHDOG ? RESTART_USB_BOOT : cause;
         uart_rx_head = uart_rx_tail = 0;
         host_pads_reset = cause == RESTART_WATCHDOG;
-        picoemu_bridge_gpio_changed(0, 0, 0, 0);
+        picoemu_bridge_gpio_changed();
         host_pads_reset = 0;
     }
     picoemu_bridge_i2c_restore_after_watchdog();

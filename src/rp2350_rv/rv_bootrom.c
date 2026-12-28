@@ -224,7 +224,7 @@ uint32_t rv_bootrom_init(uint8_t *rom, uint32_t rom_size,
     rom_w16(rom, 0x0004, 0xA001);
 
     /* 0x0010: Magic and table pointers (RP2350 ROM header) */
-    rom[0x10] = 'R'; rom[0x11] = 'P'; rom[0x12] = 0x02; rom[0x13] = 0x00;
+    rom[0x10] = 'M'; rom[0x11] = 'u'; rom[0x12] = 2; rom[0x13] = 4;  /* the version: A4 silicon */
     rom_w32(rom, 0x14, 0x0100);  /* Function table at 0x0100 */
     rom_w32(rom, 0x18, RV_ROM_DATA_TABLE_BASE);  /* Data table */
     rom_w32(rom, 0x1C, RV_ROM_FN_TABLE_LOOKUP); /* Lookup function */

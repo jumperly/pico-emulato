@@ -118,44 +118,88 @@ static double open_share(void) {
  * Sources of the clocks
  * ======================================================================== */
 
-/* The ring oscillator has no exact frequency: nominal, RP2040 datasheet 2.17
- * and RP2350 datasheet 8.3. */
-static double rosc_mhz(void) { return membus_rp2350_mode ? 11.0 : 6.5; }
+/* The ring oscillator has no exact frequency: a nominal one of 6.5 MHz divided
+ * by 16 (RP2040 datasheet 2.17), of 11 MHz divided by 8 (RP2350 datasheet 8.3,
+ * C.2.2), with all eight stages in the ring. A value of DIV without its password
+ * divides by the most there is. */
+static double rosc_mhz(void) {
+    static const uint8_t stages[4] = { 8, 6, 2, 4 }; /* LOW, MEDIUM, TOOHIGH, HIGH */
+    uint32_t range = clocks_state.rosc_ctrl & 0xFFFu, div = clocks_state.rosc_div;
+    double ring, by;
+    if (membus_rp2350_mode) {
+        ring = 11.0 * 8;
+        by = (div & 0xFF00u) == 0xAA00u && (div & 0xFFu) ? div & 0xFFu : 256;
+    } else {
+        ring = 6.5 * 16;
+        by = (div & 0xFE0u) != 0xAA0u ? 31 : (div & 0x1Fu) ? div & 0x1Fu : 32;
+    }
+    if ((range & 0xFFCu) == 0xFA4u) ring = ring * 8 / stages[range & 3u];
+    return ring / by;
+}
 
 int power_pll_is_on(const pll_state_t *pll) {
-    return !(pll->pwr & (1u << 5 | 1u << 0)); /* VCOPD, PD */
+    return !(pll->pwr & (PLL_PWR_VCOPD | PLL_PWR_PD));
 }
 
 static double pll_mhz(const pll_state_t *pll) {
     uint32_t refdiv = pll->cs & 0x3Fu, one = pll->prim >> 16 & 7u, two = pll->prim >> 12 & 7u;
-    if (!power_pll_is_on(pll)) return 0;
+    if (!power_pll_is_on(pll) || (pll->pwr & PLL_PWR_POSTDIVPD)) return 0;
     return (double)XOSC_MHZ * (pll->fbdiv & 0xFFFu) / ((refdiv ? refdiv : 1u) * (one ? one : 1u) * (two ? two : 1u));
 }
 
-/* CLK_x_DIV: 24.8 on the RP2040, 16.16 on the RP2350, INT 0 is the longest */
-static double divided(double mhz, uint32_t div) {
-    double by = div / (membus_rp2350_mode ? 65536.0 : 256.0);
-    return mhz / (by < 1 ? 65536.0 : by);
+/* CLK_x_DIV: 24.8 on the RP2040, 16.16 on the RP2350. INT 0 divides by 2^16,
+ * on the RP2350 by one more than the most the field holds. */
+static double divisor(int gen, double *part) {
+    const int point = membus_rp2350_mode ? 16 : 8;
+    uint32_t bits = clocks_div_bits(gen), div = clocks_state.clk_div[gen], whole = div >> point;
+    *part = (div & ((1u << point) - 1u)) / (double)(1u << point);
+    if (!bits) return 1;
+    if (!whole) whole = membus_rp2350_mode ? (bits >> point) + 1u : 1u << 16;
+    return whole;
 }
 
-/* The generators from FROM_REF to FROM_RTC on each chip: the number of their
- * registers and what the values of AUXSRC choose */
-typedef struct {
-    uint8_t number, aux[8];
-} generator_t;
-
+/* What the values of AUXSRC choose, by the number of the registers of a generator */
+#define AUX_OUT_RP2040 { FROM_PLL_SYS, FROM_GPIN0, FROM_GPIN1, FROM_PLL_USB, FROM_ROSC, FROM_XOSC, \
+                         FROM_SYS, FROM_USB, FROM_ADC, FROM_RTC, FROM_REF }
+#define AUX_OUT_RP2350 { FROM_PLL_SYS, FROM_GPIN0, FROM_GPIN1, FROM_PLL_USB, 0, FROM_ROSC, FROM_XOSC, \
+                         FROM_LPOSC, FROM_SYS, FROM_USB, FROM_ADC, FROM_REF, FROM_PERI, FROM_RTC }
 #define AUX_REF  { FROM_PLL_USB, FROM_GPIN0, FROM_GPIN1 }
 #define AUX_SYS  { FROM_PLL_SYS, FROM_PLL_USB, FROM_ROSC, FROM_XOSC, FROM_GPIN0, FROM_GPIN1 }
 #define AUX_PERI { FROM_SYS, FROM_PLL_SYS, FROM_PLL_USB, FROM_ROSC_PH, FROM_XOSC, FROM_GPIN0, FROM_GPIN1 }
 #define AUX_USB  { FROM_PLL_USB, FROM_PLL_SYS, FROM_ROSC_PH, FROM_XOSC, FROM_GPIN0, FROM_GPIN1 }
 #define AUX_HSTX { FROM_SYS, FROM_PLL_SYS, FROM_PLL_USB, FROM_GPIN0, FROM_GPIN1 }
 
-static const generator_t generators[2][FROM_RTC - FROM_REF + 1] = {
-    { { CLK_REF, AUX_REF }, { CLK_SYS, AUX_SYS }, { CLK_PERI, AUX_PERI },
-      { CLK_USB, AUX_USB }, { CLK_ADC, AUX_USB }, { CLK_RTC, AUX_USB } },
-    { { CLK_REF, AUX_REF }, { CLK_SYS, AUX_SYS }, { CLK_PERI, AUX_PERI },
-      { RP2350_CLK_USB, AUX_USB }, { RP2350_CLK_ADC, AUX_USB }, { RP2350_CLK_HSTX, AUX_HSTX } },
+static const uint8_t aux_sources[2][NUM_CLOCK_GENERATORS][16] = {
+    { AUX_OUT_RP2040, AUX_OUT_RP2040, AUX_OUT_RP2040, AUX_OUT_RP2040,
+      AUX_REF, AUX_SYS, AUX_PERI, AUX_USB, AUX_USB, AUX_USB },
+    { AUX_OUT_RP2350, AUX_OUT_RP2350, AUX_OUT_RP2350, AUX_OUT_RP2350,
+      AUX_REF, AUX_SYS, AUX_PERI, AUX_HSTX, AUX_USB, AUX_USB },
 };
+
+/* The generators of the clocks from FROM_REF to FROM_RTC */
+static const uint8_t generators[2][FROM_RTC - FROM_REF + 1] = {
+    { CLK_REF, CLK_SYS, CLK_PERI, CLK_USB, CLK_ADC, CLK_RTC },
+    { CLK_REF, CLK_SYS, CLK_PERI, RP2350_CLK_USB, RP2350_CLK_ADC, RP2350_CLK_HSTX },
+};
+
+static uint32_t source(int from, double *mhz);
+
+/* What a generator makes, as source() has it */
+static uint32_t generated(int gen, double *mhz) {
+    uint32_t ctrl = clocks_state.clk_ctrl[gen];
+    int chosen = aux_sources[membus_rp2350_mode ? 1 : 0][gen][ctrl >> 5 & (gen <= CLK_GPOUT3 ? 15u : 7u)];
+    *mhz = 0;
+    if (gen == CLK_REF) {
+        static const uint8_t src[4] = { FROM_ROSC_PH, 0, FROM_XOSC, FROM_LPOSC };
+        if (src[ctrl & 3u]) chosen = src[ctrl & 3u];
+    } else if (gen == CLK_SYS) {
+        if (!(ctrl & 1u)) chosen = FROM_REF;
+    } else if ((ctrl & (CLK_CTRL_ENABLE | CLK_CTRL_KILL)) != CLK_CTRL_ENABLE) return 0;
+    double part, whole = divisor(gen, &part);
+    uint32_t osc = source(chosen, mhz);
+    *mhz /= whole + part;
+    return osc;
+}
 
 /* The oscillator that a source stands and falls with, and the frequency it gives
  * then. 0 for a PLL, which goes on without its reference, for the low power
@@ -170,23 +214,30 @@ static uint32_t source(int from, double *mhz) {
     case FROM_LPOSC: if (membus_rp2350_mode) *mhz = 0.032768; return 0;
     }
     if (from < FROM_REF || from > FROM_RTC) return 0;
-    const generator_t *g = &generators[membus_rp2350_mode ? 1 : 0][from - FROM_REF];
-    uint32_t ctrl = clocks_state.clk_ctrl[g->number];
-    int chosen = g->aux[ctrl >> 5 & 7u];
-    if (from == FROM_REF) {
-        static const uint8_t src[4] = { FROM_ROSC_PH, 0, FROM_XOSC, FROM_LPOSC };
-        if (src[ctrl & 3u]) chosen = src[ctrl & 3u];
-    } else if (from == FROM_SYS) {
-        if (!(ctrl & 1u)) chosen = FROM_REF;
-    } else if (!(ctrl & CLK_CTRL_ENABLE)) return 0;
-    uint32_t osc = source(chosen, mhz);
-    *mhz = divided(*mhz, clocks_state.clk_div[g->number]);
-    return osc;
+    return generated(generators[membus_rp2350_mode ? 1 : 0][from - FROM_REF], mhz);
 }
+
+static int stands(uint32_t osc) { return (osc & (osc_disabled | osc_dormant | osc_starting)) != 0; }
 
 double power_clock_mhz(int from) {
     double mhz;
-    return source(from, &mhz) & (osc_disabled | osc_dormant | osc_starting) ? 0 : mhz;
+    return stands(source(from, &mhz)) ? 0 : mhz;
+}
+
+double power_generator_mhz(int gen) {
+    double mhz;
+    return stands(generated(gen, &mhz)) ? 0 : mhz;
+}
+
+/* "The divider operates on the rising edge of the input clock": of an odd number
+ * of cycles one more is low than high, unless DC50 moves the falling edge by half
+ * a cycle. A fraction takes turns between two divisors. */
+double power_gpout_mhz(int n, double *high) {
+    double part, whole = divisor(n, &part);
+    uint32_t cycles = (uint32_t)whole;
+    *high = cycles < 2 || (clocks_state.clk_ctrl[n] & CLK_CTRL_DC50) ? 0.5
+          : (cycles / 2 * (1 - part) + (cycles + 1) / 2 * part) / (whole + part);
+    return power_generator_mhz(n);
 }
 
 /* ========================================================================
@@ -212,7 +263,36 @@ static uint32_t standing(void) {
     return power_state == POWER_DORMANT ? stands | ~rtc : stands;
 }
 
+#ifdef __EMSCRIPTEN__
+/* The host hears at once of another clk_sys, whose rate it sets, and of the clock
+ * outputs, which the circuit sees. */
+static void clocks_tell(void) {
+    extern void picoemu_bridge_pwm_changed(void);
+    static double told[CLK_GPOUT3 + 2][2];
+    for (int n = CLK_GPOUT0; n <= CLK_GPOUT3 + 1; n++) {
+        double high = 0, mhz = n > CLK_GPOUT3 ? power_clock_mhz(FROM_SYS) : power_gpout_mhz(n, &high);
+        if (mhz == told[n][0] && high == told[n][1]) continue;
+        told[n][0] = mhz;
+        told[n][1] = high;
+        picoemu_bridge_pwm_changed();
+    }
+}
+#endif
+
+/* clk_sys comes from an oscillator that stands or has not started yet. */
+static int clk_sys_waits(void) {
+    double mhz;
+    return power_state < POWER_DORMANT && stands(source(FROM_SYS, &mhz));
+}
+
 void power_update(void) {
+    if (followed && clk_sys_waits()) {
+        power_enter(POWER_DORMANT);
+        return;
+    }
+#ifdef __EMSCRIPTEN__
+    clocks_tell();
+#endif
     const uint32_t pio = POWER_PIO(0) | POWER_PIO(1) | POWER_PIO(2);
     uint32_t next = standing(), changed = next ^ power_stopped;
     if (!changed) return;
@@ -284,12 +364,10 @@ static void osc_start(uint32_t which) {
 
 /* An oscillator stops; the chip with it if it drives the processors. */
 static void osc_stop(uint32_t osc, uint32_t *how) {
-    double mhz;
     *how |= osc;
     osc_starting &= ~osc;
     power_osc_waits = osc_dormant | osc_starting;
-    if (source(FROM_SYS, &mhz) == osc) power_enter(POWER_DORMANT);
-    else power_update();
+    power_update();
 }
 
 void power_osc_enable(int osc, uint32_t ctrl) {
@@ -416,7 +494,8 @@ double picoemu_power_use(int what) {
 void power_reset(void) {
     power_state = POWER_RUN;
     power_up_pending = 0;
-    osc_disabled = osc_dormant = osc_starting = power_osc_waits = 0;
+    osc_disabled = followed ? OSC_XOSC : 0;
+    osc_dormant = osc_starting = power_osc_waits = 0;
     osc_ready[0] = osc_ready[1] = 0;
     power_update();
 }

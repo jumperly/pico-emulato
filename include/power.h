@@ -22,6 +22,10 @@
  * keeps its state. global_cycle_count is the time of the host: it goes on in
  * all of them. Not modelled: the gates of the DMA, SPI, I2C, SHA-256, TRNG and
  * HSTX while the chip is awake, the resuscitation of clk_sys.
+ *
+ * clk_sys taken from an oscillator that stands stops the processors as well:
+ * the chip is DORMANT until the oscillator is stable, for good if nobody has
+ * started it. After a reset the crystal is off.
  * ======================================================================== */
 
 enum { POWER_RUN, POWER_SLEEP, POWER_DORMANT, POWER_OFF };
@@ -67,8 +71,13 @@ enum {
     FROM_LPOSC      /* RP2350 */
 };
 /* Its frequency now, MHz: 0 while it stands. The ring oscillator has its nominal
- * one whatever FREQA, FREQB and DIV say, a clock on a pin has none. */
+ * one by DIV and FREQ_RANGE, whatever FREQA and FREQB say; a clock on a pin has
+ * none. */
 double power_clock_mhz(int from);
+/* The same of what a clock generator makes, by the number of its registers */
+double power_generator_mhz(int gen);
+/* And of the clock output n, clk_gpout0-3, with the part of its period that is high */
+double power_gpout_mhz(int n, double *high);
 
 /* 1 while both processors ask for SLEEP */
 int power_can_sleep(void);

@@ -12,7 +12,11 @@
 #include "emulator.h"
 #include "nvic.h"
 #include "power.h"
+#include "rom.h"
 
+extern uint64_t global_cycle_count;  /* of devtools.h, whose ticks_read() and otp_read() are others */
+
+static void qmi_init(rp2350_qmi_state_t *q);
 static void powman_init(rp2350_powman_state_t *p);
 static void otp_init(rp2350_otp_state_t *o);
 
@@ -21,10 +25,13 @@ static void otp_init(rp2350_otp_state_t *o);
  * ======================================================================== */
 
 void rp2350_periph_init(rp2350_periph_state_t *state, int for_arm) {
-    /* ARM: bx lr (0x4770) in Thumb. RISC-V: jalr x0, 0(ra) (0x00008067) */
-    static const uint32_t bootram_stub_arm = 0x00004770u;
-    static const uint32_t bootram_stub_rv  = 0x00008067u;
-    const uint32_t bootram_xip_reentry_stub = for_arm ? bootram_stub_arm : bootram_stub_rv;
+    /* flash_select_xip_read_mode(3, 3), and the return alone for RISC-V */
+    static const uint32_t xip_setup_arm[3] = {
+        0x21032003u,  /* movs r0, #3; movs r1, #3 */
+        0x47104A00u,  /* ldr r2, [pc, #0]; bx r2 */
+        ROM_FLASH_SELECT_XIP_ADDR | 1u,
+    };
+    static const uint32_t xip_setup_rv[3] = { 0x00008067u };  /* jalr x0, 0(ra) */
 
     memset(state, 0, sizeof(*state));
 
@@ -37,19 +44,17 @@ void rp2350_periph_init(rp2350_periph_state_t *state, int for_arm) {
 
     powman_init(&state->powman);
 
-    /* QMI: default flash read command (03h, standard SPI) */
-    state->qmi.m0_rcmd = 0x03000000;
-    state->qmi.direct_csr = 0x01;  /* EN=1 */
+    qmi_init(&state->qmi);
 
     otp_init(&state->otp);
 
     /* BOOTRAM: cleared */
     memset(state->bootram, 0, BOOTRAM_SIZE);
     state->bootram_bootlock_stat = 0xFF;  /* All bootlocks start unclaimed. */
-    /* The RP2350 SDK later copies BOOTRAM_BASE into a RAM buffer and calls it
-     * to "re-enter XIP". In the emulator XIP stays accessible, so a simple
-     * return stub is sufficient and avoids jumping into zero-filled RAM. */
-    memcpy(state->bootram, &bootram_xip_reentry_stub, sizeof(bootram_xip_reentry_stub));
+    /* "The bootrom writes a default XIP setup function to this address before
+     * entering the flash image" (datasheet 5.2.7). The SDK copies it into RAM
+     * and calls it after each use of the serial commands. */
+    memcpy(state->bootram, for_arm ? xip_setup_arm : xip_setup_rv, sizeof(xip_setup_arm));
 
     /* Timer1: starts at 0 */
     state->timer1.time_us = 0;
@@ -446,49 +451,147 @@ static void powman_write(rp2350_powman_state_t *p, uint32_t offset, uint32_t val
 
 /* ========================================================================
  * QMI (0x400D0000)
+ *
+ * Reads through the XIP window do not pass here: the registers of the windows
+ * and of the address translation keep what is written. In direct mode
+ * (datasheet 12.14.5) the program exchanges frames with the flash chip, which
+ * is in membus.c, and each of them takes the time of its bits. A frame of two
+ * or four lines takes its time and brings zeros. On the chip an access to the
+ * XIP window is a bus fault while direct mode is on, here it still reads.
  * ======================================================================== */
 
-static uint32_t qmi_read(rp2350_qmi_state_t *q, uint32_t offset) {
-    switch (offset) {
-    case 0x00: return q->direct_csr | 0x00040000;  /* BUSY=0, EN=1 */
-    case 0x04: return q->direct_tx;
-    case 0x08: return q->direct_rx;
-    case 0x0C: return q->m0_timing;
-    case 0x10: return q->m0_rfmt;
-    case 0x14: return q->m0_rcmd;
-    case 0x18: return q->m0_wfmt;
-    case 0x1C: return q->m0_wcmd;
-    case 0x20: return q->m1_timing;
-    case 0x24: return q->m1_rfmt;
-    case 0x28: return q->m1_rcmd;
-    case 0x2C: return q->m1_wfmt;
-    case 0x30: return q->m1_wcmd;
-    default:
-        if (offset >= 0x34 && offset < 0x54)
-            return q->atrans[(offset - 0x34) / 4];
-        return 0;
+#define QMI_DIRECT_CSR  0x00u
+#define QMI_DIRECT_TX   0x04u
+#define QMI_DIRECT_RX   0x08u
+#define QMI_M0_TIMING   0x0Cu
+#define QMI_ATRANS0     0x34u
+
+/* DIRECT_CSR: 31:30 RXDELAY, 29:22 CLKDIV, then the state of the FIFOs */
+#define QMI_EN          (1u << 0)
+#define QMI_BUSY        (1u << 1)
+#define QMI_ASSERT_CS0N (1u << 2)
+#define QMI_AUTO_CS0N   (1u << 6)
+#define QMI_WRITABLE    0xFFC000CDu
+/* DIRECT_TX: data in 15:0, the width of the interface in 17:16 */
+#define QMI_DWIDTH      (1u << 18)
+#define QMI_NOPUSH      (1u << 20)
+
+static uint32_t qmi_clkdiv(const rp2350_qmi_state_t *q) {
+    uint32_t div = q->direct_csr >> 22 & 0xFFu;
+    return div ? div : 256u;
+}
+
+/* "Data is currently being shifted in/out (or would be if the interface were not
+ * stalled on the RX FIFO)", and half a clock more */
+static int qmi_busy(const rp2350_qmi_state_t *q) {
+    return q->shifting || ((q->direct_csr & QMI_EN) && q->tx_count) || global_cycle_count < q->quiet_at;
+}
+
+static void qmi_drive_select(const rp2350_qmi_state_t *q) {
+    nor_chip_select((q->direct_csr & QMI_ASSERT_CS0N) || ((q->direct_csr & QMI_AUTO_CS0N) && qmi_busy(q)));
+}
+
+/* The next frame begins when there is one to send and room for its answer. */
+static void qmi_begin_frame(rp2350_qmi_state_t *q, uint64_t at) {
+    if (q->shifting || !(q->direct_csr & QMI_EN) || !q->tx_count || q->rx_count >= QMI_FIFO_DEPTH) return;
+    q->frame = q->tx_fifo[q->tx_head];
+    q->tx_head = (uint8_t)((q->tx_head + 1u) % QMI_FIFO_DEPTH);
+    q->tx_count--;
+    q->shifting = 1;
+    q->frame_end = at + ((q->frame & QMI_DWIDTH ? 16u : 8u) >> (q->frame >> 16 & 3u)) * qmi_clkdiv(q);
+}
+
+/* The low byte goes first, both ways. */
+static uint32_t qmi_exchange(uint32_t frame) {
+    if (frame >> 16 & 3u) return 0;
+    uint32_t in = nor_exchange((uint8_t)frame);
+    return frame & QMI_DWIDTH ? in | (uint32_t)nor_exchange((uint8_t)(frame >> 8)) << 8 : in;
+}
+
+void rp2350_qmi_run(rp2350_qmi_state_t *q) {
+    while (q->shifting && q->frame_end <= global_cycle_count) {
+        uint32_t in = qmi_exchange(q->frame);
+        if (!(q->frame & QMI_NOPUSH))
+            q->rx_fifo[(q->rx_head + q->rx_count++) % QMI_FIFO_DEPTH] = in;
+        q->shifting = 0;
+        q->quiet_at = q->frame_end + (qmi_clkdiv(q) + 1u) / 2u;
+        qmi_begin_frame(q, q->frame_end);
     }
+    qmi_drive_select(q);
+}
+
+/* The program has changed something: a frame may begin now. */
+static void qmi_go_on(rp2350_qmi_state_t *q) {
+    qmi_begin_frame(q, global_cycle_count);
+    qmi_drive_select(q);
+}
+
+static uint32_t qmi_read(rp2350_qmi_state_t *q, uint32_t offset) {
+    rp2350_qmi_run(q);
+    if (offset >= QMI_M0_TIMING && offset < QMI_ATRANS0)
+        return q->window[(offset - QMI_M0_TIMING) / 20u][(offset - QMI_M0_TIMING) % 20u / 4u];
+    if (offset >= QMI_ATRANS0 && offset < QMI_ATRANS0 + 32u) return q->atrans[(offset - QMI_ATRANS0) / 4u];
+    if (offset == QMI_DIRECT_CSR)
+        return q->direct_csr | (qmi_busy(q) ? QMI_BUSY : 0u) |
+               (uint32_t)(q->tx_count >= QMI_FIFO_DEPTH) << 10 | (uint32_t)!q->tx_count << 11 |
+               (uint32_t)q->tx_count << 12 | (uint32_t)!q->rx_count << 16 |
+               (uint32_t)(q->rx_count >= QMI_FIFO_DEPTH) << 17 | (uint32_t)q->rx_count << 18;
+    if (offset != QMI_DIRECT_RX || !q->rx_count) return 0;
+    uint32_t word = q->rx_fifo[q->rx_head];
+    q->rx_head = (uint8_t)((q->rx_head + 1u) % QMI_FIFO_DEPTH);
+    q->rx_count--;
+    qmi_go_on(q);
+    return word;
 }
 
 static void qmi_write(rp2350_qmi_state_t *q, uint32_t offset, uint32_t val) {
-    switch (offset) {
-    case 0x00: q->direct_csr = val; break;
-    case 0x04: q->direct_tx = val; break;
-    case 0x0C: q->m0_timing = val; break;
-    case 0x10: q->m0_rfmt = val; break;
-    case 0x14: q->m0_rcmd = val; break;
-    case 0x18: q->m0_wfmt = val; break;
-    case 0x1C: q->m0_wcmd = val; break;
-    case 0x20: q->m1_timing = val; break;
-    case 0x24: q->m1_rfmt = val; break;
-    case 0x28: q->m1_rcmd = val; break;
-    case 0x2C: q->m1_wfmt = val; break;
-    case 0x30: q->m1_wcmd = val; break;
-    default:
-        if (offset >= 0x34 && offset < 0x54)
-            q->atrans[(offset - 0x34) / 4] = val;
-        break;
+    rp2350_qmi_run(q);
+    if (offset >= QMI_M0_TIMING && offset < QMI_ATRANS0) {
+        q->window[(offset - QMI_M0_TIMING) / 20u][(offset - QMI_M0_TIMING) % 20u / 4u] = val;
+    } else if (offset >= QMI_ATRANS0 && offset < QMI_ATRANS0 + 32u) {
+        q->atrans[(offset - QMI_ATRANS0) / 4u] = val;
+    } else if (offset == QMI_DIRECT_CSR) {
+        q->direct_csr = val & QMI_WRITABLE;
+        qmi_go_on(q);
+    } else if (offset == QMI_DIRECT_TX && q->tx_count < QMI_FIFO_DEPTH) {
+        q->tx_fifo[(q->tx_head + q->tx_count++) % QMI_FIFO_DEPTH] = val;
+        qmi_go_on(q);
     }
+}
+
+/* One of the read modes of the boot ROM for both windows, its divisor for direct
+ * mode too, and direct mode off. The datasheet has the commands, the lines and
+ * the wait cycles; the rest is as the public source of the ROM writes it: a
+ * cooldown of 64 cycles, breaks at pages of 1024 bytes, 7 cycles between two
+ * commands, the sample a cycle late. */
+void rp2350_qmi_select_xip(rp2350_qmi_state_t *q, uint32_t mode, uint32_t clkdiv) {
+    static const struct { uint32_t rfmt, rcmd; } modes[4] = {
+        { 0x00001000u, 0x03u },  /* serial */
+        { 0x00021000u, 0x0Bu },  /* serial, 8 wait cycles */
+        { 0x00009154u, 0xBBu },  /* address and data on two lines */
+        { 0x000492A8u, 0xEBu },  /* on four */
+    };
+    const uint32_t div = clkdiv & 0xFFu;
+    rp2350_qmi_run(q);
+    q->direct_csr = div << 22;
+    qmi_go_on(q);
+    for (int i = 0; i < 2; i++) {
+        q->window[i][0] = 1u << 30 | 2u << 28 | 7u << 12 | 2u << 8 | div;
+        q->window[i][1] = modes[mode & 3u].rfmt;
+        q->window[i][2] = modes[mode & 3u].rcmd;
+    }
+}
+
+/* As the boot ROM starts a program: the first of its modes works with this chip,
+ * EBh at a third of clk_sys (datasheet 5.2.7). The flash is where it is, and
+ * writes are the serial 02h of the reset. */
+static void qmi_init(rp2350_qmi_state_t *q) {
+    rp2350_qmi_select_xip(q, 3, 3);
+    for (int i = 0; i < 2; i++) {
+        q->window[i][3] = 0x00001000u;
+        q->window[i][4] = 0x0000A002u;
+    }
+    for (uint32_t i = 0; i < 8; i++) q->atrans[i] = 0x400u << 16 | (i % 4u) * 0x400u;
 }
 
 /* ========================================================================
@@ -797,6 +900,8 @@ void rp2350_periph_write32(rp2350_periph_state_t *state, uint32_t addr, uint32_t
      * same rule as the shared RP2040 timer path in membus.c). */
     uint32_t alias = addr & 0x3000u;
     uint32_t base = addr & ~0x3000u;
+
+    if (base == RP2350_QMI_BASE + QMI_DIRECT_RX) return;  /* a read, as below, takes a word away */
 
     /* POWMAN looks for its password before the bits are combined. */
     if (base >= RP2350_POWMAN_BASE && base < RP2350_POWMAN_BASE + 0x100) {

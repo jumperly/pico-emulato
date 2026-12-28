@@ -1198,11 +1198,11 @@ TEST(test_rp2350_clocks_base_collision) {
     int saved_mode = membus_rp2350_mode;
     membus_rp2350_mode = 1;
     clocks_init();
-    ASSERT_EQ(1, clocks_read32(RP2350_CLOCKS_BASE + 0x44) & 0x1,
-              "RP2350 CLK_SYS_SELECTED bit0 set (ROSC selected)");
+    ASSERT_EQ(2, clocks_read32(RP2350_CLOCKS_BASE + 0x44),
+              "RP2350 CLK_SYS_SELECTED: the auxiliary source, ROSC");
     clocks_write32(RP2350_CLOCKS_BASE + 0x3000 + 0x3C, 0x1);
-    ASSERT_EQ(1, clocks_read32(RP2350_CLOCKS_BASE + 0x44) & 0x1,
-              "SELECTED still 1 after CLR of SYS ENABLE (reached CLOCKS, not PSM)");
+    ASSERT_EQ(1, clocks_read32(RP2350_CLOCKS_BASE + 0x44),
+              "clk_ref after CLR of SRC (reached CLOCKS, not PSM)");
     clocks_write32(RP2350_PLL_USB_BASE + PLL_FBDIV_INT_OFFSET, 125);
     ASSERT_EQ(125, clocks_read32(RP2350_PLL_USB_BASE + PLL_FBDIV_INT_OFFSET),
               "RP2350 PLL_USB FBDIV roundtrips (not RP2040 WATCHDOG)");
@@ -1228,17 +1228,18 @@ TEST(test_clocks_ctrl_write_read) {
     PASS();
 }
 
+/* "This slice does not have a glitchless mux ... so this register is hardwired to 0x1": RP2040
+ * datasheet Table 211, RP2350 Table 578. clk_ref and clk_sys have one. */
 TEST(test_clocks_selected_auxsrc) {
-    /* Aux-selected clocks report the configured AUXSRC bit in SELECTED
-     * (SDK clock_configure spins until its source bit appears).
-     * CTRL=0 still yields 0x1. */
     clocks_init();
-    /* GPOUT0 (gen 0) SELECTED at CLOCKS+0x08, default = 1. */
-    ASSERT_EQ(1, clocks_read32(CLOCKS_BASE + 0x08), "SELECTED defaults to 1");
-    /* Configure AUXSRC=5 (bits[8:5]=101): ENABLE bit11 + auxsrc. */
-    clocks_write32(CLOCKS_BASE + 0x00, (1u << 11) | (5u << 5));
-    ASSERT_EQ(1u << 5, clocks_read32(CLOCKS_BASE + 0x08),
-              "SELECTED follows AUXSRC bit");
+    clocks_write32(CLOCKS_BASE + 0x00, (1u << 11) | (5u << 5)); /* clk_gpout0, AUXSRC 5 */
+    ASSERT_EQ(1, clocks_read32(CLOCKS_BASE + 0x08), "clk_gpout0 has no glitchless mux");
+    clocks_write32(CLOCKS_BASE + 0x48, (1u << 11) | (4u << 5)); /* clk_peri, AUXSRC 4 */
+    ASSERT_EQ(1, clocks_read32(CLOCKS_BASE + 0x50), "nor has clk_peri");
+    clocks_write32(CLOCKS_BASE + 0x30, 2);
+    ASSERT_EQ(1u << 2, clocks_read32(CLOCKS_BASE + 0x38), "clk_ref shows its SRC, one-hot");
+    clocks_write32(CLOCKS_BASE + 0x3C, 1);
+    ASSERT_EQ(1u << 1, clocks_read32(CLOCKS_BASE + 0x44), "and so does clk_sys");
     PASS();
 }
 
@@ -2422,7 +2423,7 @@ TEST(test_pwm_readback_tap) {
     timing_set_clock_mhz(125);
     mem_write32(PWM_BASE + PWM_CH_DIV, 0x10);   /* div 1.0 */
     mem_write32(PWM_BASE + PWM_CH_TOP, 999);
-    mem_write32(PWM_BASE + PWM_CH_CC, (250u << 16) | 750u);
+    mem_write32(PWM_BASE + PWM_CH_CC, (750u << 16) | 250u);  /* B 31:16, A 15:0 */
     mem_write32(PWM_BASE + PWM_CH_CSR, 1);      /* CSR_EN */
     mem_write32(PWM_BASE + PWM_EN, 1);          /* global slice-0 enable */
     {
@@ -2619,7 +2620,7 @@ TEST(test_pwm_rp2350_slices_8_11) {
 
 TEST(test_dma_n_channels) {
     reset_cpu();
-    ASSERT_EQ(DMA_NUM_CHANNELS, mem_read32(DMA_BASE + DMA_N_CHANNELS), "DMA N_CHANNELS");
+    ASSERT_EQ(12, mem_read32(DMA_BASE + DMA_N_CHANNELS), "the RP2040 has 12 channels");
     PASS();
 }
 
@@ -2852,33 +2853,6 @@ TEST(test_dma_atomic_set_clr) {
     PASS();
 }
 
-TEST(test_dma_channels_12_15) {
-    reset_cpu();
-    /* Channel 15 register block: 15 * 0x40 = 0x3C0 */
-    mem_write32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_READ_ADDR, 0x20000100);
-    mem_write32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_WRITE_ADDR, 0x20000200);
-    mem_write32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_TRANS_COUNT, 16);
-    ASSERT_EQ(0x20000100, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_READ_ADDR), "DMA ch15 READ_ADDR");
-    ASSERT_EQ(0x20000200, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_WRITE_ADDR), "DMA ch15 WRITE_ADDR");
-    ASSERT_EQ(16, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_TRANS_COUNT), "DMA ch15 TRANS_COUNT");
-    /* N_CHANNELS reports the full RP2350 complement */
-    ASSERT_EQ(16, mem_read32(DMA_BASE + DMA_N_CHANNELS), "DMA N_CHANNELS = 16");
-    /* Real transfer on channel 12 */
-    uint32_t src = RAM_BASE + 0x3000;
-    uint32_t dst = RAM_BASE + 0x4000;
-    mem_write32(src, 0xA5A5A5A5);
-    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_READ_ADDR, src);
-    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_WRITE_ADDR, dst);
-    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_TRANS_COUNT, 1);
-    uint32_t ctrl = DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT);
-    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_CTRL_TRIG, ctrl);
-    ASSERT_EQ(0xA5A5A5A5, mem_read32(dst), "DMA ch12 word copy");
-    /* CHAIN_TO default = self on upper channels */
-    uint32_t chain_to = (dma_state.ch[15].ctrl & DMA_CTRL_CHAIN_TO_MASK) >> DMA_CTRL_CHAIN_TO_SHIFT;
-    ASSERT_EQ(15, chain_to, "DMA ch15 CHAIN_TO defaults to self");
-    PASS();
-}
-
 /* RP2350 paced DMA (the product bridge): CTRL fields at RP2350 positions
  * (datasheet 12.6.10, CH0_CTRL_TRIG), one beat per dma_tick(). */
 #define RP2350_DMA_WORD   (DMA_CTRL_EN | (DMA_SIZE_WORD << DMA_CTRL_DATA_SIZE_SHIFT))
@@ -2899,6 +2873,33 @@ static void rp2350_dma_end(void) {
 
 static void rp2350_dma_run(int beats) {
     for (int i = 0; i < beats; i++) dma_tick();
+}
+
+/* The RP2350 has 16 channels, four more than the RP2040. */
+TEST(test_dma_channels_12_15) {
+    rp2350_dma_begin();
+    /* Channel 15 register block: 15 * 0x40 = 0x3C0 */
+    mem_write32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_READ_ADDR, 0x20000100);
+    mem_write32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_WRITE_ADDR, 0x20000200);
+    mem_write32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_TRANS_COUNT, 16);
+    ASSERT_EQ(0x20000100, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_READ_ADDR), "DMA ch15 READ_ADDR");
+    ASSERT_EQ(0x20000200, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_WRITE_ADDR), "DMA ch15 WRITE_ADDR");
+    ASSERT_EQ(16, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_TRANS_COUNT), "DMA ch15 TRANS_COUNT");
+    ASSERT_EQ(16, mem_read32(DMA_BASE + 0x468), "DMA N_CHANNELS = 16");
+    /* Real transfer on channel 12 */
+    uint32_t src = RAM_BASE + 0x3000;
+    uint32_t dst = RAM_BASE + 0x4000;
+    mem_write32(src, 0xA5A5A5A5);
+    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_READ_ADDR, src);
+    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_WRITE_ADDR, dst);
+    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_TRANS_COUNT, 1);
+    mem_write32(DMA_BASE + 12 * DMA_CH_STRIDE + DMA_CH_CTRL_TRIG, RP2350_DMA_WORD | 12u << 13 | RP2350_DMA_TREQ(0x3F));
+    rp2350_dma_run(4);
+    ASSERT_EQ(0xA5A5A5A5, mem_read32(dst), "DMA ch12 word copy");
+    /* CHAIN_TO default = self on upper channels */
+    ASSERT_EQ(15, mem_read32(DMA_BASE + 15 * DMA_CH_STRIDE + DMA_CH_CTRL_TRIG) >> 13 & 15u, "DMA ch15 CHAIN_TO defaults to self");
+    rp2350_dma_end();
+    PASS();
 }
 
 TEST(test_dma_rp2350_write_ring) {
@@ -3081,19 +3082,6 @@ TEST(test_pio_ctrl_enable) {
     /* Enable SM0 and SM2 */
     mem_write32(PIO0_BASE + PIO_CTRL, 0x05);
     ASSERT_EQ(0x05, mem_read32(PIO0_BASE + PIO_CTRL), "PIO CTRL SM0+SM2 enabled");
-    PASS();
-}
-
-TEST(test_pio_dbg_cfginfo) {
-    reset_cpu();
-    uint32_t cfginfo = mem_read32(PIO0_BASE + PIO_DBG_CFGINFO);
-    /* RP2040: 4 FIFO depth (bits 21:16), 32 instr mem (bits 13:8), 4 SMs (bits 3:0) */
-    uint32_t fifo_depth = (cfginfo >> 16) & 0x3F;
-    uint32_t imem_size = (cfginfo >> 8) & 0x3F;
-    uint32_t n_sm = cfginfo & 0x0F;
-    ASSERT_EQ(4, fifo_depth, "DBG_CFGINFO FIFO depth");
-    ASSERT_EQ(PIO_INSTR_MEM_SIZE, imem_size, "DBG_CFGINFO instr mem size");
-    ASSERT_EQ(PIO_NUM_SM, n_sm, "DBG_CFGINFO num SMs");
     PASS();
 }
 
@@ -4541,8 +4529,8 @@ TEST(test_pio_set_x) {
     pio_block_t *p = &pio_state[0];
     pio_sm_t *s = &p->sm[0];
 
-    /* SET X, 15 (opcode=7, dest=5 for X, data=15) */
-    uint16_t instr = pio_enc(PIO_OP_SET, 0, (5 << 5) | 15);
+    /* SET X, 15 (opcode=7, dest=1 for X, data=15) */
+    uint16_t instr = pio_enc(PIO_OP_SET, 0, (1 << 5) | 15);
     pio_sm_exec(0, 0, instr);
     ASSERT_EQ(15, s->x, "SET X, 15");
     PASS();
@@ -4552,7 +4540,7 @@ TEST(test_pio_set_y) {
     reset_cpu();
     pio_sm_t *s = &pio_state[0].sm[0];
 
-    uint16_t instr = pio_enc(PIO_OP_SET, 0, (6 << 5) | 23);
+    uint16_t instr = pio_enc(PIO_OP_SET, 0, (2 << 5) | 23);
     pio_sm_exec(0, 0, instr);
     ASSERT_EQ(23, s->y, "SET Y, 23");
     PASS();
@@ -4692,7 +4680,8 @@ TEST(test_pio_sideset_plain) {
     memset(s, 0, sizeof(*s));
     s->pinctrl = (1u << 29) | (25u << 10) | (1u << 26) | (25u << 5);
     s->execctrl = 0;
-    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (1 << 5) | 1)); /* SET PINDIRS,1 */
+    gpio_set_function(25, GPIO_FUNC_PIO0);
+    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (4 << 5) | 1)); /* SET PINDIRS,1 */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (0 << 5) | 0)); /* SET PINS,0 */
     ASSERT_EQ(0, gpio_get_pin(25), "baseline pin low");
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0x13, (0 << 5) | 1));
@@ -4706,19 +4695,20 @@ TEST(test_pio_sideset_opt) {
     reset_cpu();
     pio_sm_t *s = &pio_state[0].sm[0];
     memset(s, 0, sizeof(*s));
-    s->pinctrl = (1u << 29) | (25u << 10) | (1u << 26) | (25u << 5);
+    s->pinctrl = (2u << 29) | (25u << 10) | (1u << 26) | (25u << 5);  /* the enable bit and one pin */
     s->execctrl = (1u << 30);
-    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (1 << 5) | 1)); /* OE */
+    gpio_set_function(25, GPIO_FUNC_PIO0);
+    pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (4 << 5) | 1)); /* OE */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (0 << 5) | 0)); /* OUT 0 */
     /* NOP (mov y,y) with enable+data+delay */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_MOV, 0x1D, (2 << 5) | (0 << 3) | 2));
     ASSERT_EQ(1, gpio_get_pin(25), "enabled side-set drives pin");
     ASSERT_EQ(5, s->delay_count, "low 3 bits are delay");
-    /* Same data without enable bit: pin untouched, delay is low 4 bits */
+    /* Same data without enable bit: pin untouched, delay is low 3 bits still */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_SET, 0, (0 << 5) | 0)); /* OUT 0 */
     pio_sm_exec(0, 0, pio_enc(PIO_OP_MOV, 0x0D, (2 << 5) | (0 << 3) | 2));
     ASSERT_EQ(0, gpio_get_pin(25), "disabled side-set leaves pin");
-    ASSERT_EQ(13, s->delay_count, "delay is full low nibble");
+    ASSERT_EQ(5, s->delay_count, "the delay keeps its 3 bits");
     PASS();
 }
 
@@ -4730,8 +4720,8 @@ TEST(test_pio_delay_burn) {
     pio_sm_t *s = &p->sm[0];
     s->clkdiv = (1u << 16);
     s->execctrl = 0; /* wrap 0..0 */
-    p->ctrl = 1u;
-    p->instr_mem[0] = pio_enc(PIO_OP_SET, 3, (5 << 5) | 7); /* SET X,7 dly3 */
+    pio_write32(0, PIO_CTRL, 1u);
+    p->instr_mem[0] = pio_enc(PIO_OP_SET, 3, (1 << 5) | 7); /* SET X,7 dly3 */
     pio_step();
     ASSERT_EQ(7u, s->x, "executes on first step");
     ASSERT_EQ(3, s->delay_count, "delay latched");
@@ -4745,23 +4735,6 @@ TEST(test_pio_delay_burn) {
     pio_step();
     ASSERT_EQ(3, s->delay_count, "re-executes after delay");
     p->ctrl = 0;
-    PASS();
-}
-
-TEST(test_pio_autopull_refill) {
-    /* OUT with autopull refills an empty OSR from TX FIFO first. */
-    reset_cpu();
-    pio_sm_t *s = &pio_state[0].sm[0];
-    memset(s, 0, sizeof(*s));
-    s->shiftctrl = (1u << 17) | (8u << 25) | (1u << 19); /* autopull, thr 8, shr */
-    s->tx_fifo.data[0] = 0xDEADBEEFu;
-    s->tx_fifo.count = 1;
-    s->osr = 0;
-    s->osr_count = 32;
-    pio_sm_exec(0, 0, pio_enc(PIO_OP_OUT, 0, (1 << 5) | 8)); /* OUT X, 8 */
-    ASSERT_EQ(0, (int)s->tx_fifo.count, "FIFO drained by refill");
-    ASSERT_EQ(0xEFu, s->x, "low 8 bits to X");
-    ASSERT_EQ(0xDEADBEu, s->osr, "OSR shifted");
     PASS();
 }
 
@@ -4814,7 +4787,7 @@ TEST(test_pio_wrap) {
     s->pc = 5;
 
     /* Execute NOP (SET X, 0) to trigger PC advance with wrap */
-    uint16_t nop = pio_enc(PIO_OP_SET, 0, (5 << 5) | 0);
+    uint16_t nop = pio_enc(PIO_OP_SET, 0, (1 << 5) | 0);
     pio_sm_exec(0, 0, nop);
     ASSERT_EQ(2, s->pc, "PC should wrap from 5 back to 2");
     PASS();
@@ -4875,9 +4848,9 @@ TEST(test_pio_sm_enable_step) {
     pio_sm_t *s = &p->sm[0];
 
     /* Load a simple program: SET X, 7 at addr 0 */
-    p->instr_mem[0] = pio_enc(PIO_OP_SET, 0, (5 << 5) | 7);
+    p->instr_mem[0] = pio_enc(PIO_OP_SET, 0, (1 << 5) | 7);
     /* SET Y, 3 at addr 1 */
-    p->instr_mem[1] = pio_enc(PIO_OP_SET, 0, (6 << 5) | 3);
+    p->instr_mem[1] = pio_enc(PIO_OP_SET, 0, (2 << 5) | 3);
 
     s->pc = 0;
     s->execctrl = (31u << 12);  /* wrap_top=31 */
@@ -4902,16 +4875,26 @@ TEST(test_pio_sm_restart_clears_state) {
 
     s->x = 42;
     s->y = 99;
+    s->osr = 0x1234;
     s->pc = 15;
     s->isr = 0xFFFF;
+    s->isr_count = 7;
+    s->osr_count = 7;
+    s->delay_count = 7;
 
     /* Write CTRL with SM_RESTART bit for SM0 (bit 4) */
     pio_write32(0, PIO_CTRL, (1u << 4));
 
-    ASSERT_EQ(0, s->x, "X should be 0 after restart");
-    ASSERT_EQ(0, s->y, "Y should be 0 after restart");
-    ASSERT_EQ(0, s->pc, "PC should be 0 after restart");
     ASSERT_EQ(0, s->isr, "ISR should be 0 after restart");
+    ASSERT_EQ(0, s->isr_count, "ISR should count as empty after restart");
+    ASSERT_EQ(32, s->osr_count, "OSR should count as empty after restart");
+    ASSERT_EQ(0, s->delay_count, "no delay is left after restart");
+    /* "The contents of the output shift register and the X/Y scratch registers
+     * are not affected"; the SDK jumps to the program itself. */
+    ASSERT_EQ(42, s->x, "X should stay");
+    ASSERT_EQ(99, s->y, "Y should stay");
+    ASSERT_EQ(0x1234, s->osr, "OSR should stay");
+    ASSERT_EQ(15, s->pc, "PC should stay");
     PASS();
 }
 
@@ -4941,16 +4924,16 @@ TEST(test_pio_clkdiv_default_runs_every_cycle) {
     /* Default clkdiv should be 1.0 (INT=1, FRAC=0) — execute every cycle */
     ASSERT_EQ(1u << 16, s->clkdiv, "Default CLKDIV should be 1.0");
 
-    /* SET X, N: opcode=7, dest=5(X), data=N => pio_enc(7, 0, (5<<5)|N) */
-    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 5);
-    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 6);
+    /* SET X, N: opcode=7, dest=1(X), data=N => pio_enc(7, 0, (1<<5)|N) */
+    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 5);
+    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (1 << 5) | 6);
     p->instr_mem[0] = set_x_5;
     p->instr_mem[1] = set_x_6;
     s->pc = 0;
     s->execctrl = (1u << 12);  /* wrap_top=1 */
 
     /* Enable SM0 */
-    p->ctrl = 1;
+    pio_write32(0, PIO_CTRL, 1);
 
     /* One step should execute SET X, 5 */
     pio_step();
@@ -4959,138 +4942,6 @@ TEST(test_pio_clkdiv_default_runs_every_cycle) {
     /* Next step should execute SET X, 6 */
     pio_step();
     ASSERT_EQ(6, s->x, "X should be 6 after second step at clkdiv=1");
-    PASS();
-}
-
-TEST(test_pio_clkdiv_divide_by_2) {
-    reset_cpu();
-    pio_block_t *p = &pio_state[0];
-    pio_sm_t *s = &p->sm[0];
-
-    /* Set CLKDIV to 2.0 (INT=2, FRAC=0) — execute every other cycle */
-    s->clkdiv = 2u << 16;
-    s->clk_frac_acc = 0;
-
-    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 5);
-    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 6);
-    p->instr_mem[0] = set_x_5;
-    p->instr_mem[1] = set_x_6;
-    s->pc = 0;
-    s->execctrl = (1u << 12);  /* wrap_top=1 */
-
-    /* Enable SM0 */
-    p->ctrl = 1;
-
-    /* First step: accumulator=256, divisor=512, not time yet */
-    pio_step();
-    ASSERT_EQ(0, s->x, "X should still be 0 after 1st step at clkdiv=2");
-
-    /* Second step: accumulator=512 >= 512, executes SET X, 5 */
-    pio_step();
-    ASSERT_EQ(5, s->x, "X should be 5 after 2nd step at clkdiv=2");
-
-    /* Third step: accumulator=256, not time yet */
-    pio_step();
-    ASSERT_EQ(5, s->x, "X should still be 5 after 3rd step");
-
-    /* Fourth step: executes SET X, 6 */
-    pio_step();
-    ASSERT_EQ(6, s->x, "X should be 6 after 4th step at clkdiv=2");
-    PASS();
-}
-
-TEST(test_pio_clkdiv_fractional) {
-    reset_cpu();
-    pio_block_t *p = &pio_state[0];
-    pio_sm_t *s = &p->sm[0];
-
-    /* Set CLKDIV to 1.5 (INT=1, FRAC=128 which is 128/256=0.5) */
-    /* Fixed-point divisor = (1 << 8) | 128 = 384 */
-    s->clkdiv = (1u << 16) | (128u << 8);
-    s->clk_frac_acc = 0;
-
-    uint16_t set_x_5 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 5);
-    uint16_t set_x_6 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 6);
-    uint16_t set_x_7 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 7);
-    p->instr_mem[0] = set_x_5;
-    p->instr_mem[1] = set_x_6;
-    p->instr_mem[2] = set_x_7;
-    s->pc = 0;
-    s->execctrl = (2u << 12);  /* wrap_top=2 */
-
-    p->ctrl = 1;
-
-    /* Step 1: acc=256 >= 384? No */
-    pio_step();
-    ASSERT_EQ(0, s->x, "Step 1: X should be 0 (1.5 divider)");
-
-    /* Step 2: acc=512 >= 384? Yes -> execute, acc=512-384=128 */
-    pio_step();
-    ASSERT_EQ(5, s->x, "Step 2: X should be 5 (first exec at 1.5 divider)");
-
-    /* Step 3: acc=128+256=384 >= 384? Yes -> execute, acc=0 */
-    pio_step();
-    ASSERT_EQ(6, s->x, "Step 3: X should be 6 (second exec at 1.5 divider)");
-
-    /* Step 4: acc=256 >= 384? No */
-    pio_step();
-    ASSERT_EQ(6, s->x, "Step 4: X should still be 6");
-
-    /* Step 5: acc=512 >= 384? Yes -> execute */
-    pio_step();
-    ASSERT_EQ(7, s->x, "Step 5: X should be 7 (third exec at 1.5 divider)");
-    PASS();
-}
-
-TEST(test_pio_clkdiv_restart_resets_accumulator) {
-    reset_cpu();
-    pio_block_t *p = &pio_state[0];
-    pio_sm_t *s = &p->sm[0];
-
-    /* Set clkdiv=2 and accumulate some */
-    s->clkdiv = 2u << 16;
-    s->clk_frac_acc = 200;
-
-    /* CLKDIV_RESTART for SM0 (bit 8 of CTRL) */
-    pio_write32(0, PIO_CTRL, (1u << 8));
-
-    ASSERT_EQ(0, s->clk_frac_acc, "clk_frac_acc should be 0 after CLKDIV_RESTART");
-    PASS();
-}
-
-TEST(test_pio_sm_restart_clears_clkdiv_acc) {
-    reset_cpu();
-    pio_block_t *p = &pio_state[0];
-    pio_sm_t *s = &p->sm[0];
-
-    s->clk_frac_acc = 500;
-
-    /* SM_RESTART for SM0 (bit 4 of CTRL) */
-    pio_write32(0, PIO_CTRL, (1u << 4));
-
-    ASSERT_EQ(0, s->clk_frac_acc, "clk_frac_acc should be 0 after SM_RESTART");
-    PASS();
-}
-
-TEST(test_pio_force_exec_bypasses_clkdiv) {
-    reset_cpu();
-    pio_block_t *p = &pio_state[0];
-    pio_sm_t *s = &p->sm[0];
-
-    /* Set very slow clock: INT=100 */
-    s->clkdiv = 100u << 16;
-    s->clk_frac_acc = 0;
-
-    /* Enable SM0 */
-    p->ctrl = 1;
-
-    /* Force-exec SET X, 9 via SM_INSTR write */
-    uint16_t set_x_9 = pio_enc(PIO_OP_SET, 0, (5 << 5) | 9);
-    pio_write32(0, PIO_SM0_CLKDIV + 0x10, set_x_9);
-
-    /* One step should execute the forced instruction despite slow clock */
-    pio_step();
-    ASSERT_EQ(9, s->x, "Force-exec should bypass clock divider");
     PASS();
 }
 
@@ -7142,6 +6993,8 @@ static void gspi_begin(uint32_t wrap_top) {
     pio_write32(0, PIO_SM0_SHIFTCTRL, 3u << 16);  /* autopull, autopush, shift left */
     pio_write32(0, PIO_SM0_PINCTRL, (1u << 29) | (1u << 26) | (1u << 20) |
                 (24u << 15) | (29u << 10) | (24u << 5) | 24u);
+    gpio_set_function(24, GPIO_FUNC_PIO0);
+    gpio_set_function(29, GPIO_FUNC_PIO0);
     gspi_exec(0x0000);  /* both set-ups end with a jump to the program */
 }
 
@@ -7468,6 +7321,878 @@ TEST(test_cyw43_gspi_embassy_dma) { gspi_run(gspi_run_embassy, 1); }
 TEST(test_cyw43_bus_credit) { gspi_run(gspi_run_credit, 0); }
 
 /* ========================================================================
+ * PIO cycle by cycle, as the data sheets have it: RP2040 chapter 3, RP2350
+ * chapter 11
+ * ======================================================================== */
+
+/* The chip after a reset, with the input of every pad on (0x56): so do
+ * pio_gpio_init() and gpio_set_input_enabled() of the SDK. */
+static void pio_fresh(void) {
+    gpio_init();
+    pio_init();
+    for (uint32_t pin = 0; pin < (membus_rp2350_mode ? 48u : 30u); pin++)
+        mem_write32((membus_rp2350_mode ? 0x40038004u : PADS_BANK0_BASE + 4u) + 4 * pin, 0x56);
+}
+
+static void pio_on(int rp2350, void (*body)(void)) {
+    reset_cpu();
+    membus_rp2350_mode = membus_rp2350_arm = rp2350;
+    pio_fresh();
+    body();
+    membus_rp2350_mode = membus_rp2350_arm = 0;
+    gpio_init();
+    pio_init();
+}
+
+/* What both chips do alike, and what only the RP2350 has. */
+#define PIO_TEST_RP2350(name) \
+    static void name##_body(void); \
+    TEST(name##_rp2350) { pio_on(1, name##_body); } \
+    static void name##_body(void)
+#define PIO_TEST(name) \
+    static void name##_body(void); \
+    TEST(name##_rp2040) { pio_on(0, name##_body); } \
+    TEST(name##_rp2350) { pio_on(1, name##_body); } \
+    static void name##_body(void)
+
+#define PIO_CODE(b, at, ...) do { \
+    static const uint16_t code_[] = { __VA_ARGS__ }; \
+    for (uint32_t i_ = 0; i_ < sizeof(code_) / sizeof(code_[0]); i_++) \
+        pio_write32(b, PIO_INSTR_MEM0 + 4 * ((at) + i_), code_[i_]); \
+} while (0)
+
+#define PIO_AUTOPULL  (1u << 17)
+#define PIO_AUTOPUSH  (1u << 16)
+#define PIO_TO_RIGHT  (3u << 18)
+
+static void pio_set(int b, int sm, uint32_t reg, uint32_t val) { pio_write32(b, reg + (uint32_t)sm * PIO_SM_STRIDE, val); }
+static uint32_t pio_get(int b, int sm, uint32_t reg) { return pio_read32(b, reg + (uint32_t)sm * PIO_SM_STRIDE); }
+static uint32_t pio_pc(int b, int sm) { return pio_get(b, sm, PIO_SM0_ADDR); }
+static uint32_t pio_tx_level(int sm) { return pio_read32(0, PIO_FLEVEL) >> (8 * sm) & 15u; }
+static uint32_t pio_rx_level(int sm) { return pio_read32(0, PIO_FLEVEL) >> (8 * sm + 4) & 15u; }
+static void pio_cycles(int n) { while (n--) pio_step(); }
+
+static void pio_force(int b, int sm, uint16_t instr) {
+    pio_set(b, sm, PIO_SM0_INSTR, instr);
+    pio_forced_step();
+}
+
+/* State machine `sm` of block `b` stands at `from`, where it comes back to
+ * from `to`. */
+static void pio_machine(int b, int sm, uint32_t from, uint32_t to, uint32_t shiftctrl, uint32_t pinctrl) {
+    pio_set(b, sm, PIO_SM0_EXECCTRL, from << 7 | to << 12);
+    pio_set(b, sm, PIO_SM0_SHIFTCTRL, shiftctrl);
+    pio_set(b, sm, PIO_SM0_PINCTRL, pinctrl);
+    pio_force(b, sm, (uint16_t)from); /* jmp */
+}
+
+/* GPIO `pin` belongs to block `b`, which drives it: pio_gpio_init() and
+ * pio_sm_set_consecutive_pindirs() of the SDK, by the last machine. */
+static void pio_drives(int b, uint32_t pin) {
+    uint32_t pinctrl = pio_get(b, 3, PIO_SM0_PINCTRL);
+    gpio_set_function((uint8_t)pin, (uint8_t)(GPIO_FUNC_PIO0 + b));
+    pio_set(b, 3, PIO_SM0_PINCTRL, 1u << 26 | pin << 5);
+    pio_force(b, 3, 0xE081); /* set pindirs, 1 */
+    pio_set(b, 3, PIO_SM0_PINCTRL, pinctrl);
+}
+
+/* The cycles from now (bit 0: the next one) in which a machine runs that has
+ * nothing but "jmp x--" to itself. */
+static uint32_t pio_ticks(int b, int sm, int cycles) {
+    uint32_t ticks = 0;
+    for (int i = 0; i < cycles; i++) {
+        uint32_t x = pio_state[b].sm[sm].x;
+        pio_step();
+        if (pio_state[b].sm[sm].x != x) ticks |= 1u << i;
+    }
+    return ticks;
+}
+
+/* "An IRQ on one state machine is observable to all state machines on the next
+ * cycle" (RP2350 11.1.1), whatever their numbers. */
+PIO_TEST(test_pio_flag_wakes_all_who_wait) {
+    PIO_CODE(0, 0, 0x20C5, 0xE021, 0x0002); /* wait 1 irq 5; set x, 1; jmp 2 */
+    PIO_CODE(0, 3, 0xC005, 0x0004);         /* irq 5; jmp 4 */
+    for (int raises = 0; raises < 4; raises++) {
+        for (int sm = 0; sm < 4; sm++) {
+            pio_machine(0, sm, sm == raises ? 3 : 0, 31, 0, 0);
+            pio_state[0].sm[sm].x = 0;
+        }
+        pio_write32(0, PIO_CTRL, 0xF);
+        pio_step();
+        ASSERT_EQ(1u << 5, pio_read32(0, PIO_IRQ), "raised in the first cycle");
+        for (int sm = 0; sm < 4; sm++) ASSERT_EQ(sm == raises ? 4 : 0, pio_pc(0, sm), "the others still wait");
+        pio_step();
+        ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "taken in the second one");
+        for (int sm = 0; sm < 4; sm++) ASSERT_EQ(sm == raises ? 4 : 1, pio_pc(0, sm), "by all of them");
+        pio_step();
+        for (int sm = 0; sm < 4; sm++) ASSERT_EQ(sm != raises, pio_state[0].sm[sm].x, "and they go on");
+        pio_write32(0, PIO_CTRL, 0);
+    }
+    PASS();
+}
+
+/* "When a flag is both set and cleared on the same cycle, the set takes
+ * precedence and the clear is ignored" (RP2350 11.2.8). */
+PIO_TEST(test_pio_flag_set_and_cleared_at_once) {
+    PIO_CODE(0, 0, 0xC002, 0x0001); /* irq 2; jmp 1 */
+    PIO_CODE(0, 2, 0xC042, 0x0003); /* irq clear 2; jmp 3 */
+    PIO_CODE(0, 4, 0x20C2, 0x0005); /* wait 1 irq 2; jmp 5 */
+    for (int sets = 0; sets < 2; sets++)
+        for (uint32_t clears = 2; clears <= 4; clears += 2) {
+            pio_machine(0, sets, 0, 31, 0, 0);
+            pio_machine(0, 1 - sets, clears, 31, 0, 0);
+            pio_write32(0, PIO_IRQ_FORCE, 1u << 2);
+            pio_write32(0, PIO_CTRL, 3);
+            pio_step();
+            ASSERT_EQ(1u << 2, pio_read32(0, PIO_IRQ), "the flag stays up");
+            ASSERT_EQ(clears + 1, pio_pc(0, 1 - sets), "it was up to be taken");
+            pio_write32(0, PIO_CTRL, 0);
+            pio_write32(0, PIO_IRQ, 0xFF);
+        }
+    PASS();
+}
+
+/* irq wait raises its flag in the first cycle and looks at it from the second
+ * one on: two machines meet in three cycles. */
+PIO_TEST(test_pio_irq_wait_cycles) {
+    PIO_CODE(0, 0, 0xC021, 0x0001); /* irq wait 1; jmp 1 */
+    PIO_CODE(0, 2, 0x20C1, 0x0003); /* wait 1 irq 1; jmp 3 */
+    for (int raises = 0; raises < 2; raises++) {
+        pio_machine(0, raises, 0, 31, 0, 0);
+        pio_machine(0, 1 - raises, 2, 31, 0, 0);
+        pio_write32(0, PIO_CTRL, 3);
+        pio_step();
+        ASSERT_EQ(1u << 1, pio_read32(0, PIO_IRQ), "1: the flag");
+        ASSERT_EQ(2, pio_pc(0, 1 - raises), "1: not seen yet");
+        pio_step();
+        ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "2: the other one takes it");
+        ASSERT_EQ(3, pio_pc(0, 1 - raises), "2: and goes on");
+        ASSERT_EQ(0, pio_pc(0, raises), "2: it was still up");
+        pio_step();
+        ASSERT_EQ(1, pio_pc(0, raises), "3: down");
+        pio_write32(0, PIO_CTRL, 0);
+    }
+    PASS();
+}
+
+/* Of the writes of one cycle to a pin the one of the highest-numbered machine
+ * is applied, and of one machine its side-set (RP2350 11.5.6). */
+PIO_TEST(test_pio_who_writes_a_pin) {
+    PIO_CODE(0, 0, 0xE001, 0xF000, 0xF001, 0xE000, 0x1004); /* set pins, 1 side 0; 0 side 1; 1 side 1; 0 side 0 */
+    PIO_CODE(0, 8, 0xA042, 0xA042, 0xE000, 0xE001, 0x000C); /* nop; nop; set pins, 0; set pins, 1 */
+    pio_drives(0, 4);
+    pio_machine(0, 0, 0, 31, 0, 1u << 29 | 1u << 26 | 4u << 10 | 4u << 5);
+    pio_machine(0, 2, 8, 31, 0, 1u << 26 | 4u << 5);
+    pio_write32(0, PIO_CTRL, 5);
+    pio_step();
+    ASSERT_EQ(0, gpio_get_pin(4), "side 0 beside set pins, 1");
+    pio_step();
+    ASSERT_EQ(1, gpio_get_pin(4), "side 1 beside set pins, 0");
+    pio_step();
+    ASSERT_EQ(0, gpio_get_pin(4), "set pins, 0 of machine 2 beside side 1 of machine 0");
+    pio_step();
+    ASSERT_EQ(1, gpio_get_pin(4), "set pins, 1 of machine 2 beside side 0 of machine 0");
+    PASS();
+}
+
+/* "The MOV itself executes in 1 cycle, and the instruction in Source on the
+ * next cycle. Delay cycles on MOV EXEC are ignored, but the executee may insert
+ * delay cycles as normal" (RP2350 11.4.10). */
+PIO_TEST(test_pio_exec_in_the_next_cycle) {
+    static const struct { uint32_t pc, y; } after[] = { { 1, 0 }, { 1, 1 }, { 1, 1 }, { 1, 1 }, { 2, 2 } };
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0xA381, 0xE042, 0x0002); /* mov exec, x [3]; set y, 2; jmp 2 */
+    pio_machine(0, 0, 0, 31, 0, 0);
+    s->x = 0xE241; /* set y, 1 [2] */
+    pio_write32(0, PIO_CTRL, 1);
+    for (unsigned i = 0; i < 5; i++) {
+        pio_step();
+        ASSERT_EQ(after[i].pc, pio_pc(0, 0), "PC");
+        ASSERT_EQ(after[i].y, s->y, "Y");
+    }
+
+    /* One that has to wait does so as if it stood in the program. */
+    pio_write32(0, PIO_CTRL, 0);
+    pio_machine(0, 0, 0, 31, 0, 0);
+    s->x = 0x80A0; /* pull block */
+    s->y = 0;
+    pio_write32(0, PIO_CTRL, 1);
+    pio_cycles(5);
+    ASSERT_EQ(1, pio_pc(0, 0), "waits for a word");
+    ASSERT_EQ(0, s->y, "before set y, 2");
+    pio_write32(0, PIO_TXF0, 7);
+    pio_step();
+    ASSERT_EQ(7, s->osr, "pulled");
+    ASSERT_EQ(0, s->y, "in a cycle of its own");
+    pio_step();
+    ASSERT_EQ(2, s->y, "and then the program");
+
+    /* A jump out of there, and one that is not taken. */
+    static const struct { uint16_t instr; uint32_t pc; } jumps[] = { { 0x0005, 5 }, { 0x0025, 1 } }; /* jmp 5; jmp !x, 5 */
+    for (unsigned i = 0; i < 2; i++) {
+        pio_write32(0, PIO_CTRL, 0);
+        pio_machine(0, 0, 0, 31, 0, 0);
+        s->x = jumps[i].instr;
+        s->y = 0;
+        pio_write32(0, PIO_CTRL, 1);
+        pio_step();
+        ASSERT_EQ(1, pio_pc(0, 0), "after mov exec");
+        pio_step();
+        ASSERT_EQ(jumps[i].pc, pio_pc(0, 0), "after the jump");
+        ASSERT_EQ(0, s->y, "nothing else in that cycle");
+    }
+    PASS();
+}
+
+/* Two instructions of 16 bits in a word, and a restart between an "out exec"
+ * and what it executes. */
+PIO_TEST(test_pio_out_exec) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0x60F0, 0xE043); /* out exec, 16; set y, 3 */
+    pio_machine(0, 0, 0, 0, PIO_TO_RIGHT, 0);
+    pio_write32(0, PIO_TXF0, 0xE042E041u); /* set y, 1; set y, 2 */
+    pio_force(0, 0, 0x80A0);
+    pio_write32(0, PIO_CTRL, 1);
+    static const uint8_t y[] = { 0, 1, 1, 2 };
+    for (unsigned i = 0; i < 4; i++) {
+        pio_step();
+        ASSERT_EQ(y[i], s->y, "one instruction a cycle");
+    }
+
+    pio_write32(0, PIO_CTRL, 0);
+    pio_machine(0, 0, 0, 1, PIO_TO_RIGHT, 0);
+    s->osr = 0xE041;
+    s->osr_count = 0;
+    s->y = 0;
+    pio_write32(0, PIO_CTRL, 1);
+    pio_step();
+    pio_write32(0, PIO_CTRL, 1u << 4 | 1);
+    pio_step();
+    ASSERT_EQ(3, s->y, "SM_RESTART takes the instruction away");
+    PASS();
+}
+
+/* Figure 53 of the RP2350 data sheet: an OUT that waits gets its word in one
+ * cycle and shifts it out in the next, while the following word comes in. */
+PIO_TEST(test_pio_autopull_cycles) {
+    static const struct { uint8_t tx, rx, pc; } after[] = {
+        { 3, 0, 0 }, { 2, 0, 1 }, { 2, 1, 0 }, { 1, 1, 1 }, { 1, 2, 0 },
+        { 0, 2, 1 }, { 0, 3, 0 }, { 0, 3, 1 }, { 0, 4, 0 }, { 0, 4, 0 },
+    };
+    PIO_CODE(0, 0, 0x6020, 0x4020); /* out x, 32; in x, 32 */
+    pio_machine(0, 0, 0, 1, PIO_AUTOPULL | PIO_AUTOPUSH | PIO_TO_RIGHT, 0);
+    pio_write32(0, PIO_CTRL, 1);
+    pio_cycles(3);
+    ASSERT_EQ(1u << 24, pio_read32(0, PIO_FDEBUG), "TXSTALL");
+    for (uint32_t i = 1; i <= 4; i++) pio_write32(0, PIO_TXF0, 0x11u * i);
+    pio_write32(0, PIO_FDEBUG, 1u << 24);
+    for (unsigned i = 0; i < 9; i++) {
+        pio_step();
+        ASSERT_EQ(after[i].tx, pio_tx_level(0), "TX level");
+        ASSERT_EQ(after[i].rx, pio_rx_level(0), "RX level");
+        ASSERT_EQ(after[i].pc, pio_pc(0, 0), "PC");
+    }
+    ASSERT_EQ(0, pio_read32(0, PIO_FDEBUG), "nothing was missing so far");
+    pio_step();
+    ASSERT_EQ(1u << 24, pio_read32(0, PIO_FDEBUG), "TXSTALL again");
+    for (uint32_t i = 1; i <= 4; i++) ASSERT_EQ(0x11u * i, pio_read32(0, PIO_RXF0), "the words");
+    PASS();
+}
+
+/* "An autopull can therefore occur at any point between two OUTs, depending on
+ * when the data arrives in the FIFO": in a delay cycle, beside a jump. */
+PIO_TEST(test_pio_autopull_between_outs) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0x7F60, 0x0001); /* out null, 32 [31]; jmp 1 */
+    pio_machine(0, 0, 0, 31, PIO_AUTOPULL | PIO_TO_RIGHT, 0);
+    pio_write32(0, PIO_TXF0, 1);
+    pio_write32(0, PIO_CTRL, 1);
+    pio_cycles(4);
+    ASSERT_EQ(1, pio_pc(0, 0), "after the out");
+    pio_write32(0, PIO_TXF0, 2);
+    pio_step();
+    ASSERT_EQ(0, pio_tx_level(0), "in a delay cycle");
+    ASSERT_EQ(2, s->osr, "into the OSR");
+    pio_write32(0, PIO_TXF0, 3);
+    pio_cycles(40);
+    ASSERT_EQ(1, pio_tx_level(0), "not while the OSR is full");
+    pio_write32(0, PIO_CTRL, 1u << 4 | 1); /* the OSR counts as empty after SM_RESTART */
+    pio_step();
+    ASSERT_EQ(0, pio_tx_level(0), "beside a jump");
+    ASSERT_EQ(3, s->osr, "into the OSR");
+    PASS();
+}
+
+/* "When autopull is enabled, any PULL instruction is a no-op when the OSR is
+ * full" (RP2350 11.4.7). */
+PIO_TEST(test_pio_pull_beside_autopull) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0xA0E3, 0x80A0, 0x6020, 0x0003); /* mov osr, null; pull block; out x, 32; jmp 3 */
+    for (int automatic = 0; automatic < 2; automatic++) {
+        pio_machine(0, 0, 0, 31, (automatic ? PIO_AUTOPULL : 0) | PIO_TO_RIGHT, 0);
+        s->x = 5;
+        pio_write32(0, PIO_TXF0, 7);
+        pio_write32(0, PIO_CTRL, 1);
+        pio_cycles(2);
+        ASSERT_EQ(automatic, pio_tx_level(0), "the word is pulled, or left in the FIFO");
+        pio_step();
+        ASSERT_EQ(automatic ? 0 : 7, s->x, "what the OSR held");
+        pio_write32(0, PIO_CTRL, 1u << 4);
+        pio_step();
+    }
+    PASS();
+}
+
+/* A non-blocking PUSH to a full FIFO: "the ISR is still cleared to all-zeroes,
+ * and the FDEBUG_RXSTALL flag is set" (RP2350 11.4.6). */
+PIO_TEST(test_pio_push_to_a_full_fifo) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0x8000); /* push noblock */
+    pio_machine(0, 0, 0, 0, 0, 0);
+    pio_write32(0, PIO_CTRL, 1);
+    for (uint32_t i = 1; i <= 5; i++) {
+        s->isr = i;
+        s->isr_count = 8;
+        ASSERT_EQ(0, pio_read32(0, PIO_FDEBUG), "no word lost so far");
+        pio_step();
+    }
+    ASSERT_EQ(0, s->isr, "ISR");
+    ASSERT_EQ(0, s->isr_count, "its count");
+    ASSERT_EQ(1, pio_read32(0, PIO_FDEBUG), "RXSTALL");
+    for (uint32_t i = 1; i <= 4; i++) ASSERT_EQ(i, pio_read32(0, PIO_RXF0), "the four words before");
+    PASS();
+}
+
+/* mov x, status: "all-ones if TX FIFO level < N, otherwise all-zeroes", or of
+ * the RX FIFO. */
+PIO_TEST(test_pio_mov_status) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    const uint32_t rx = membus_rp2350_mode ? 1u << 5 : 1u << 4;
+    PIO_CODE(0, 0, 0xA025); /* mov x, status */
+    pio_machine(0, 0, 0, 0, 0, 0);
+    pio_write32(0, PIO_CTRL, 1);
+    for (uint32_t level = 0; level < 4; level++) {
+        pio_write32(0, PIO_SM0_EXECCTRL, 2);
+        pio_step();
+        ASSERT_EQ(level < 2 ? ~0u : 0u, s->x, "TX level below 2");
+        pio_write32(0, PIO_SM0_EXECCTRL, rx | 3);
+        pio_step();
+        ASSERT_EQ(level < 3 ? ~0u : 0u, s->x, "RX level below 3");
+        pio_write32(0, PIO_TXF0, level);
+        pio_force(0, 0, 0x8000); /* push noblock */
+    }
+    PASS();
+}
+
+/* Figures 54 to 56 of the RP2350 data sheet: the first cycle of a machine comes
+ * at once and the others at the multiples of the divisor. */
+PIO_TEST(test_pio_clock_divider) {
+    static const struct { uint32_t clkdiv, ticks; } runs[] = {
+        { 1u << 16, 0xFFF }, { 2u << 16, 0x555 }, { 3u << 16, 0x249 },
+        { 2u << 16 | 128u << 8, 0x4A5 }, /* 2.5: after 2, 3, 2 and 3 cycles */
+        { 1u << 16 | 128u << 8, 0x6DB }, /* 1.5: after 1, 2, 1 and 2 cycles */
+    };
+    PIO_CODE(0, 0, 0x0040); /* jmp x--, 0 */
+    pio_machine(0, 0, 0, 0, 0, 0);
+    for (unsigned i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        pio_write32(0, PIO_SM0_CLKDIV, runs[i].clkdiv);
+        pio_write32(0, PIO_CTRL, 1u << 8 | 1);
+        ASSERT_EQ(runs[i].ticks, pio_ticks(0, 0, 12), "the cycles in which it runs");
+        pio_write32(0, PIO_CTRL, 0);
+    }
+    PASS();
+}
+
+/* "Clock dividers are free-running": neither SM_ENABLE nor SM_RESTART touches
+ * them, and a new divisor counts from the end of the present period. */
+PIO_TEST(test_pio_clock_divider_runs_free) {
+    PIO_CODE(0, 0, 0x0040); /* jmp x--, 0 */
+    pio_machine(0, 0, 0, 0, 0, 0);
+    pio_write32(0, PIO_SM0_CLKDIV, 8u << 16);
+    for (int at_once = 0; at_once < 2; at_once++) {
+        pio_write32(0, PIO_CTRL, 1u << 8);
+        if (at_once) pio_rest(3);
+        else pio_cycles(3);
+        pio_write32(0, PIO_CTRL, 1);
+        ASSERT_EQ(1u << 5 | 1u << 13, pio_ticks(0, 0, 16), "3 cycles went by before SM_ENABLE");
+        pio_write32(0, PIO_CTRL, 1u << 4 | 1);
+        ASSERT_EQ(1u << 5 | 1u << 13, pio_ticks(0, 0, 16), "the same after SM_RESTART");
+        pio_write32(0, PIO_CTRL, 0);
+    }
+    pio_write32(0, PIO_CTRL, 1u << 8 | 1);
+    pio_cycles(4);
+    pio_write32(0, PIO_SM0_CLKDIV, 2u << 16);
+    ASSERT_EQ(0x550, pio_ticks(0, 0, 12), "by the new divisor after the old period");
+    PASS();
+}
+
+/* A pin mapping goes on at GPIO 0 after GPIO 31; of a chip with fewer pins
+ * "the PIO input is padded with zeroes up to 32 bits". */
+PIO_TEST(test_pio_pins_wrap_after_31) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    const uint32_t levels = 0x1234567Du, there = membus_rp2350_mode ? 0xC0000000u : 0;
+    for (uint32_t pin = 0; pin < 4; pin++) pio_drives(0, pin);
+    pio_machine(0, 0, 0, 31, 0, 30u | 4u << 20);
+    pio_force(0, 0, 0xA00B); /* mov pins, ~null */
+    ASSERT_EQ(3, gpio_effective_pins() & 15u, "four pins from GPIO 30: 30, 31, 0 and 1");
+
+    pio_fresh();
+    for (uint8_t pin = 0; pin < 32; pin++) gpio_set_input_pin(pin, (uint8_t)((levels | 0xC0000000u) >> pin & 1u));
+    pio_machine(0, 0, 0, 31, 0, 30u << 15);
+    pio_force(0, 0, 0xA020); /* mov x, pins */
+    ASSERT_EQ((levels | there) >> 30 | levels << 2, s->x, "from GPIO 30 on");
+    PIO_CODE(0, 0, 0x20A3, 0x20A2, 0x0002); /* wait 1 pin, 3; wait 1 pin, 2; jmp 2 */
+    pio_write32(0, PIO_CTRL, 1);
+    pio_step();
+    ASSERT_EQ(0, pio_pc(0, 0), "GPIO 1 is low");
+    gpio_set_input_pin(1, 1);
+    pio_cycles(2);
+    ASSERT_EQ(2, pio_pc(0, 0), "GPIO 1, then GPIO 0");
+    PASS();
+}
+
+PIO_TEST(test_pio_registers_after_a_reset) {
+    for (int b = 0; b < (membus_rp2350_mode ? 3 : 2); b++) {
+        for (int sm = 0; sm < 4; sm++) {
+            ASSERT_EQ(0x00010000, pio_get(b, sm, PIO_SM0_CLKDIV), "CLKDIV");
+            ASSERT_EQ(0x0001F000, pio_get(b, sm, PIO_SM0_EXECCTRL), "EXECCTRL");
+            ASSERT_EQ(0x000C0000, pio_get(b, sm, PIO_SM0_SHIFTCTRL), "SHIFTCTRL");
+            ASSERT_EQ(0, pio_get(b, sm, PIO_SM0_ADDR), "ADDR");
+            ASSERT_EQ(0x14000000, pio_get(b, sm, PIO_SM0_PINCTRL), "PINCTRL: SET_COUNT is 5");
+        }
+        ASSERT_EQ(membus_rp2350_mode ? 0x10200404 : 0x00200404, pio_read32(b, PIO_DBG_CFGINFO), "DBG_CFGINFO");
+    }
+    PASS();
+}
+
+/* The SIO and each PIO have output registers of their own, and FUNCSEL picks
+ * the one that the pad follows. */
+PIO_TEST(test_pio_outputs_of_its_own) {
+    const uint32_t sio_oe_clr = SIO_BASE + (membus_rp2350_mode ? 0x40 : 0x28), sio_out = SIO_BASE + 0x10;
+    pio_drives(0, 5);
+    for (int b = 0; b < 2; b++) pio_machine(b, 0, 0, 31, 0, 1u << 26 | 5u << 5);
+    pio_force(0, 0, 0xE001); /* set pins, 1 */
+    ASSERT_EQ(1, gpio_get_pin(5), "PIO0 drives it high");
+    ASSERT_EQ(1u << 5, pio_read32(0, PIO_DBG_PADOUT), "DBG_PADOUT");
+    ASSERT_EQ(1u << 5, pio_read32(0, PIO_DBG_PADOE), "DBG_PADOE");
+    ASSERT_EQ(0, mem_read32(sio_out), "GPIO_OUT of the SIO is another register");
+    mem_write32(sio_oe_clr, 1u << 5); /* gpio_init() begins so */
+    mem_write32(sio_out, 0);
+    ASSERT_EQ(1, gpio_get_pin(5), "the SIO has no say");
+    pio_force(1, 0, 0xE081); /* set pindirs, 1 */
+    ASSERT_EQ(1, gpio_get_pin(5), "nor has PIO1");
+    gpio_set_function(5, GPIO_FUNC_PIO1);
+    ASSERT_EQ(0, gpio_get_pin(5), "PIO1 drives it low");
+    ASSERT_EQ(0, pio_read32(1, PIO_DBG_PADOUT), "its own DBG_PADOUT");
+    gpio_set_function(5, GPIO_FUNC_SIO);
+    gpio_set_input_pin(5, 0);
+    ASSERT_EQ(0, gpio_get_pin(5), "the SIO does not drive it: the level from outside");
+    gpio_set_function(5, GPIO_FUNC_PIO0);
+    ASSERT_EQ(1, gpio_get_pin(5), "PIO0 still holds its level");
+    PASS();
+}
+
+/* OUT_STICKY: "continuously assert the most recent OUT/SET to the pins". */
+PIO_TEST(test_pio_sticky_outputs) {
+    PIO_CODE(0, 0, 0xE001, 0x0001);                 /* set pins, 1; jmp 1 */
+    PIO_CODE(0, 2, 0xA042, 0xE000, 0x0004);         /* nop; set pins, 0; jmp 4 */
+    pio_drives(0, 4);
+    for (int sticky = 0; sticky < 2; sticky++) {
+        /* The machine with the higher number holds its level against the other. */
+        pio_machine(0, 0, 2, 31, 0, 1u << 26 | 4u << 5);
+        pio_machine(0, 1, 0, 31, 0, 1u << 26 | 4u << 5);
+        pio_set(0, 1, PIO_SM0_EXECCTRL, 31u << 12 | (uint32_t)sticky << 17);
+        pio_write32(0, PIO_CTRL, 3);
+        pio_step();
+        ASSERT_EQ(1, gpio_get_pin(4), "set");
+        pio_step();
+        ASSERT_EQ(sticky, gpio_get_pin(4), "machine 1 over machine 0");
+        pio_write32(0, PIO_CTRL, 0);
+        pio_cycles(2);
+        ASSERT_EQ(sticky, gpio_get_pin(4), "still");
+        pio_write32(0, PIO_CTRL, 2u << 4); /* SM_RESTART lets go */
+        pio_force(0, 0, 0xE000);
+        ASSERT_EQ(0, gpio_get_pin(4), "after SM_RESTART");
+
+        /* The one with the lower number has its level back a cycle later. */
+        pio_machine(0, 0, 0, 31, 0, 1u << 26 | 4u << 5);
+        pio_machine(0, 1, 2, 31, 0, 1u << 26 | 4u << 5);
+        pio_set(0, 0, PIO_SM0_EXECCTRL, 31u << 12 | (uint32_t)sticky << 17);
+        pio_write32(0, PIO_CTRL, 3);
+        pio_cycles(2);
+        ASSERT_EQ(0, gpio_get_pin(4), "machine 1 for its cycle");
+        pio_step();
+        ASSERT_EQ(sticky, gpio_get_pin(4), "machine 0 again");
+        pio_write32(0, PIO_CTRL, 1u << 4);
+        pio_force(0, 0, 0xE000);
+    }
+    PASS();
+}
+
+/* INLINE_OUT_EN: "use a bit of OUT data as an auxiliary write enable"; with
+ * OUT_STICKY "writes with an enable of 0 will deassert the latest pin write". */
+PIO_TEST(test_pio_inline_out_enable) {
+    PIO_CODE(0, 0, 0x6002);                 /* out pins, 2: bit 0 the level, bit 1 the enable */
+    PIO_CODE(0, 1, 0xE000);                 /* set pins, 0 */
+    pio_drives(0, 4);
+    for (uint32_t sticky = 0; sticky < 2; sticky++) {
+        pio_machine(0, 1, 0, 0, PIO_TO_RIGHT, 1u << 20 | 4u);
+        pio_set(0, 1, PIO_SM0_EXECCTRL, 1u << 19 | 1u << 18 | sticky << 17);
+        pio_write32(0, PIO_TXF1, 0x0B); /* 11, 10, 00 */
+        pio_force(0, 1, 0x80A0);
+        pio_write32(0, PIO_CTRL, 2);
+        pio_step();
+        ASSERT_EQ(1, gpio_get_pin(4), "enabled, 1");
+        pio_step();
+        ASSERT_EQ(0, gpio_get_pin(4), "enabled, 0");
+        pio_write32(0, PIO_CTRL, 0);
+        pio_machine(0, 1, 0, 0, PIO_TO_RIGHT, 1u << 20 | 4u);
+        pio_set(0, 1, PIO_SM0_EXECCTRL, 1u << 19 | 1u << 18 | sticky << 17);
+        pio_write32(0, PIO_TXF1, 0x03); /* 11, 00 */
+        pio_force(0, 1, 0x80A0);
+        pio_write32(0, PIO_CTRL, 2);
+        pio_cycles(2);
+        ASSERT_EQ(1, gpio_get_pin(4), "not enabled: as it was");
+        pio_machine(0, 0, 1, 1, 0, 1u << 26 | 4u << 5);
+        pio_write32(0, PIO_CTRL, 1);
+        pio_step();
+        ASSERT_EQ(0, gpio_get_pin(4), "nothing is held any more");
+        pio_write32(0, PIO_CTRL, 0);
+    }
+    PASS();
+}
+
+/* An instruction written to SMx_INSTR runs at once, whatever the divider, its
+ * delay is ignored and PC does not move, by a jump that is not taken either; one
+ * that has to wait is kept (RP2350 11.5.7). */
+PIO_TEST(test_pio_forced_instructions) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0x0040); /* jmp x--, 0 */
+    pio_machine(0, 0, 0, 31, 0, 0);
+    s->x = 1000;
+    pio_write32(0, PIO_SM0_CLKDIV, 4u << 16);
+    pio_write32(0, PIO_CTRL, 1u << 8 | 1);
+    pio_cycles(2);
+    ASSERT_EQ(999, s->x, "one cycle of the program");
+    pio_set(0, 0, PIO_SM0_INSTR, 0xFF45); /* set y, 5 [31] */
+    pio_step();
+    ASSERT_EQ(5, s->y, "between two cycles of the program");
+    ASSERT_EQ(0, pio_pc(0, 0), "PC");
+    ASSERT_EQ(0x22, pio_ticks(0, 0, 8), "the program goes on in its cycles, without a delay");
+    pio_set(0, 0, PIO_SM0_INSTR, 0x0027); /* jmp !x, 7 */
+    pio_step();
+    ASSERT_EQ(0, pio_pc(0, 0), "a jump that is not taken");
+
+    /* One that waits keeps the program from running. */
+    pio_set(0, 0, PIO_SM0_INSTR, 0x80A0); /* pull block */
+    ASSERT_EQ(0, pio_ticks(0, 0, 12), "the program waits");
+    ASSERT_EQ(1, pio_get(0, 0, PIO_SM0_EXECCTRL) >> 31, "EXEC_STALLED");
+    pio_write32(0, PIO_TXF0, 9);
+    pio_step();
+    ASSERT_EQ(9, s->osr, "done");
+    ASSERT_EQ(0, pio_get(0, 0, PIO_SM0_EXECCTRL) >> 31, "EXEC_STALLED is gone");
+    ASSERT_TRUE(pio_ticks(0, 0, 4), "the program runs");
+    for (int restart = 0; restart < 2; restart++) {
+        pio_set(0, 0, PIO_SM0_INSTR, 0x80A0);
+        pio_cycles(5);
+        if (restart) pio_write32(0, PIO_CTRL, 1u << 4 | 1);
+        else pio_set(0, 0, PIO_SM0_INSTR, 0xA042); /* nop */
+        pio_step();
+        ASSERT_EQ(0, pio_get(0, 0, PIO_SM0_EXECCTRL) >> 31, "taken away");
+        ASSERT_TRUE(pio_ticks(0, 0, 4), "the program runs again");
+    }
+
+    /* The bit counts of the CYW43 driver: into a stopped machine with autopull. */
+    pio_write32(0, PIO_CTRL, 1u << 4);
+    pio_set(0, 0, PIO_SM0_SHIFTCTRL, PIO_AUTOPULL | PIO_TO_RIGHT);
+    pio_write32(0, PIO_TXF0, 31);
+    pio_set(0, 0, PIO_SM0_INSTR, 0x6020); /* out x, 32 */
+    pio_step();
+    ASSERT_EQ(1, pio_get(0, 0, PIO_SM0_EXECCTRL) >> 31, "the word comes in first");
+    pio_step();
+    ASSERT_EQ(31, s->x, "out x, 32");
+    ASSERT_EQ(0, pio_get(0, 0, PIO_SM0_EXECCTRL) >> 31, "in the second cycle");
+    PASS();
+}
+
+/* The drain loop of the pico-sdk as GCC compiles it for both chips: "str" to
+ * SMx_INSTR and right behind it "ldr" of FSTAT. The load comes too early to see
+ * what the instruction did, so one "out null, 32" more than there are words runs,
+ * and the loop leaves an empty OSR. pio/i2c of pico-examples lives on that after
+ * a NAK: a word left in the OSR would run as an instruction. */
+PIO_TEST(test_pio_drain_empties_the_osr) {
+    static const uint16_t loop[] = {
+        0x6023, 0x6842, 0x4211, 0xD0FB, 0xE7FE /* str r3, [r4]; ldr r2, [r0, #4]; tst r1, r2; beq; b . */
+    };
+    const uint32_t code = 0x20000100, pio = 0x50200000;
+    pio_sm_t *s = &pio_state[0].sm[0];
+    PIO_CODE(0, 0, 0xC020); /* irq wait 0 */
+    for (int words = 1; words <= 4; words++) {
+        pio_write32(0, PIO_CTRL, 1u << 4);
+        pio_machine(0, 0, 0, 0, PIO_AUTOPULL | 16u << 25, 0);
+        pio_write32(0, PIO_CTRL, 1);
+        for (int i = 0; i <= words; i++) {
+            pio_write32(0, PIO_TXF0, 0xFF81FF81);
+            pio_step();
+        }
+        ASSERT_EQ((uint32_t)words, pio_tx_level(0), "words in the FIFO");
+        ASSERT_EQ(0, s->osr_count, "and one in the OSR");
+        for (uint32_t i = 0; i < 5; i++) mem_write16(code + 2 * i, loop[i]);
+        cpu.r[0] = pio;
+        cpu.r[1] = 1u << 24; /* TXEMPTY of state machine 0 */
+        cpu.r[3] = 0x6060;   /* out null, 32 */
+        cpu.r[4] = pio + PIO_SM0_INSTR;
+        cpu.r[15] = code;
+        int runs = 0;
+        for (int i = 0; i < 100 && cpu.r[15] != code + 8; i++) {
+            runs += cpu.r[15] == code;
+            cpu_step();
+            pio_cycles(2);
+        }
+        ASSERT_EQ(code + 8, cpu.r[15], "the loop ends");
+        ASSERT_EQ(words + 1, runs, "one more than words");
+        ASSERT_EQ(0, pio_tx_level(0), "the FIFO is empty");
+        ASSERT_EQ(32, s->osr_count, "and so is the OSR");
+    }
+    PASS();
+}
+
+/* CTRL of one block starts, stops and synchronises machines of the blocks
+ * beside it (RP2350 11.7, bits 26:16). */
+PIO_TEST(test_pio_ctrl_of_the_neighbours) {
+    const int b1 = membus_rp2350_mode; /* the RP2040 has these bits reserved */
+    pio_write32(1, PIO_CTRL, 1u << 24 | 3u << 20 | 8u << 16 | 4u);
+    ASSERT_EQ(b1 ? 8 : 0, pio_read32(0, PIO_CTRL), "PREV_PIO_MASK of PIO1");
+    ASSERT_EQ(4, pio_read32(1, PIO_CTRL), "PIO1 itself");
+    if (!b1) { PASS(); return; }
+    ASSERT_EQ(3, pio_read32(2, PIO_CTRL), "NEXT_PIO_MASK of PIO1");
+    pio_write32(2, PIO_CTRL, 1u << 24 | 1u << 20 | 3u << 16);
+    ASSERT_EQ(9, pio_read32(0, PIO_CTRL), "PIO0 follows PIO2");
+    ASSERT_EQ(7, pio_read32(1, PIO_CTRL), "PIO1 comes before it");
+    ASSERT_EQ(0, pio_read32(2, PIO_CTRL), "PIO2 itself");
+    pio_write32(0, PIO_CTRL, 3u << 24 | 6u << 20 | 6u << 16);
+    ASSERT_EQ(1, pio_read32(1, PIO_CTRL), "disabled, though enabled in the same write");
+    ASSERT_EQ(0, pio_read32(2, PIO_CTRL), "PIO2 comes before PIO0");
+    ASSERT_EQ(0, pio_read32(0, PIO_CTRL), "the masks read 0");
+
+    pio_write32(1, PIO_CTRL, 0);
+    for (int b = 0; b < 3; b++) {
+        PIO_CODE(b, 0, 0x0040); /* jmp x--, 0 */
+        pio_machine(b, 0, 0, 0, 0, 0);
+        pio_set(b, 0, PIO_SM0_CLKDIV, 8u << 16);
+        pio_cycles(3);
+    }
+    pio_write32(1, PIO_CTRL, 1u << 26 | 1u << 24 | 1u << 20 | 1u << 16 | 1u << 8 | 1);
+    uint32_t x[3];
+    for (int b = 0; b < 3; b++) x[b] = pio_state[b].sm[0].x;
+    pio_step();
+    for (int b = 0; b < 3; b++) ASSERT_EQ(1, x[b] - pio_state[b].sm[0].x, "all three in the same cycle");
+    pio_cycles(7);
+    for (int b = 0; b < 3; b++) ASSERT_EQ(1, x[b] - pio_state[b].sm[0].x, "and not before");
+    pio_step();
+    for (int b = 0; b < 3; b++) ASSERT_EQ(2, x[b] - pio_state[b].sm[0].x, "the next one");
+    PASS();
+}
+
+/* irq and wait irq with "prev" and "next": flags of another block, seen on the
+ * next cycle like the own ones. */
+PIO_TEST_RP2350(test_pio_flags_of_the_neighbours) {
+    static const struct { uint16_t set, wait; } to[] = { { 0xC018, 0x20C8 }, { 0xC008, 0x20D8 } }; /* next / prev */
+    for (int from = 0; from < 3; from++)
+        for (int back = 0; back < 2; back++) {
+            int other = (from + (back ? 2 : 1)) % 3;
+            pio_init();
+            pio_write32(from, PIO_INSTR_MEM0, to[back].set | 3u);       /* irq next 3, irq prev 3 */
+            pio_write32(from, PIO_INSTR_MEM0 + 4, 0x0001);
+            pio_write32(other, PIO_INSTR_MEM0, 0x20C3);                 /* wait 1 irq 3 */
+            pio_write32(other, PIO_INSTR_MEM0 + 4, to[back].wait | 6u); /* wait 1 irq prev 6, next 6 */
+            pio_write32(other, PIO_INSTR_MEM0 + 8, 0x0002);
+            pio_machine(from, 0, 0, 31, 0, 0);
+            pio_machine(other, 2, 0, 31, 0, 0);
+            pio_write32(from, PIO_CTRL, 1);
+            pio_write32(other, PIO_CTRL, 4);
+            pio_step();
+            ASSERT_EQ(0, pio_read32(from, PIO_IRQ), "not the own flag");
+            ASSERT_EQ(1u << 3, pio_read32(other, PIO_IRQ), "the one of the neighbour");
+            ASSERT_EQ(0, pio_pc(other, 2), "seen on the next cycle");
+            pio_step();
+            ASSERT_EQ(1, pio_pc(other, 2), "there it is");
+            ASSERT_EQ(0, pio_read32(other, PIO_IRQ), "and is taken");
+            pio_write32(from, PIO_IRQ_FORCE, 1u << 6);
+            pio_step();
+            ASSERT_EQ(2, pio_pc(other, 2), "the flag of the neighbour");
+            ASSERT_EQ(0, pio_read32(from, PIO_IRQ), "is taken as well");
+        }
+    /* The interrupt of the block whose flag it is comes at once. */
+    pio_init();
+    nvic_reset();
+    pio_write32(2, 0x170, 1u << 11); /* IRQ0_INTE: flag 3 */
+    pio_machine(0, 0, 0, 31, 0, 0);
+    pio_set(0, 0, PIO_SM0_INSTR, 0xC00B); /* irq prev 3 */
+    pio_step();
+    ASSERT_TRUE(nvic_states[0].pending[0] & (1u << 19), "PIO2_IRQ_0");
+    nvic_reset();
+    PASS();
+}
+
+/* mov x, status with a flag of this block, of the one before or after it. */
+PIO_TEST_RP2350(test_pio_status_of_a_flag) {
+    pio_sm_t *s = &pio_state[1].sm[0];
+    for (int b = 0; b < 3; b++) {
+        for (int i = 0; i < 3; i++) pio_write32(i, PIO_IRQ, 0xFF);
+        pio_write32(b, PIO_IRQ_FORCE, 1u << 5);
+        for (uint32_t whose = 0; whose < 3; whose++) { /* own, prev, next of PIO1 */
+            static const uint8_t block[] = { 1, 0, 2 };
+            pio_write32(1, PIO_SM0_EXECCTRL, 2u << 5 | whose << 3 | 5u);
+            pio_force(1, 0, 0xA025); /* mov x, status */
+            ASSERT_EQ(block[whose] == b ? ~0u : 0u, s->x, "flag 5");
+            pio_write32(1, PIO_SM0_EXECCTRL, 2u << 5 | whose << 3 | 4u);
+            pio_force(1, 0, 0xA025);
+            ASSERT_EQ(0, s->x, "flag 4");
+        }
+    }
+    PASS();
+}
+
+/* FJOIN_RX_PUT and FJOIN_RX_GET turn the RX FIFO into four registers between
+ * the program and the system (RP2350 11.4.8, 11.4.9). */
+PIO_TEST_RP2350(test_pio_rx_fifo_as_registers) {
+    enum { PUT = 1u << 15, GET = 1u << 14 };
+    const uint32_t putget0 = 0x128, sm1 = 4 * 4;
+    pio_sm_t *s = &pio_state[0].sm[1];
+    pio_set(0, 1, PIO_SM0_SHIFTCTRL, 3u << 30 | PUT | PIO_TO_RIGHT);
+    ASSERT_EQ(PUT | PIO_TO_RIGHT, pio_get(0, 1, PIO_SM0_SHIFTCTRL), "clears FJOIN_TX and FJOIN_RX");
+    ASSERT_EQ(1u << 1 | 1u << 9, pio_read32(0, PIO_FSTAT) & 0x0202u, "the RX FIFO is full and empty");
+    ASSERT_EQ(0, pio_read32(0, PIO_FSTAT) >> 17 & 1u, "the TX FIFO works");
+    for (uint32_t i = 0; i < 4; i++) {
+        s->isr = 0x100u + i;
+        s->y = i ^ 0xFFFFFFFCu; /* only its two low bits count */
+        pio_force(0, 1, i & 1 ? 0x8010 : (uint16_t)(0x8018 | i)); /* mov rxfifo[y], isr; mov rxfifo[i], isr */
+        ASSERT_EQ(0x100u + i, s->isr, "the ISR keeps its word");
+    }
+    for (uint32_t i = 0; i < 4; i++) ASSERT_EQ(0x100u + i, pio_read32(0, putget0 + sm1 + 4 * i), "RXF1_PUTGETi");
+    pio_write32(0, putget0 + sm1, 5);
+    ASSERT_EQ(0x100, pio_read32(0, putget0 + sm1), "the system can only read them");
+
+    pio_set(0, 1, PIO_SM0_SHIFTCTRL, GET | PIO_TO_RIGHT);
+    for (uint32_t i = 0; i < 4; i++) pio_write32(0, putget0 + sm1 + 4 * i, 0x200u + i);
+    ASSERT_EQ(0, pio_read32(0, putget0 + sm1), "the system can only write them");
+    for (uint32_t i = 0; i < 4; i++) {
+        s->osr_count = 32;
+        s->y = i;
+        pio_force(0, 1, i & 1 ? 0x8090 : (uint16_t)(0x8098 | i)); /* mov osr, rxfifo[y]; mov osr, rxfifo[i] */
+        ASSERT_EQ(0x200u + i, s->osr, "the OSR");
+        ASSERT_EQ(0, s->osr_count, "is full");
+    }
+
+    pio_set(0, 1, PIO_SM0_SHIFTCTRL, PUT | GET);
+    s->isr = 0x300;
+    pio_force(0, 1, 0x801A); /* mov rxfifo[2], isr */
+    ASSERT_EQ(0, pio_read32(0, putget0 + sm1 + 8), "no way in for the system");
+    pio_write32(0, putget0 + sm1 + 8, 1);
+    pio_force(0, 1, 0x809A); /* mov osr, rxfifo[2] */
+    ASSERT_EQ(0x300, s->osr, "a register more for the program");
+    PASS();
+}
+
+/* IN_COUNT hides the pins above it from "mov x, pins", "in pins" and "wait
+ * pin"; "wait jmppin" has a mapping of its own. */
+PIO_TEST_RP2350(test_pio_in_count_and_jmppin) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    for (uint8_t pin = 0; pin < 32; pin++) gpio_set_input_pin(pin, 1);
+    pio_machine(0, 0, 0, 31, 5, 8u << 15);
+    pio_force(0, 0, 0xA020); /* mov x, pins */
+    ASSERT_EQ(0x1F, s->x, "five pins");
+    pio_force(0, 0, 0x4008); /* in pins, 8 */
+    ASSERT_EQ(0x1F, s->isr, "of the eight");
+    PIO_CODE(0, 0, 0x20A4, 0x2025, 0x20A5, 0xA042); /* wait 1 pin, 4; wait 0 pin, 5; wait 1 pin, 5; nop */
+    pio_write32(0, PIO_CTRL, 1);
+    pio_cycles(6);
+    ASSERT_EQ(2, pio_pc(0, 0), "pin 5 of the group is masked: always low");
+    pio_write32(0, PIO_CTRL, 0);
+
+    PIO_CODE(0, 0, 0x20E0, 0x20E3, 0x2061, 0xA042); /* wait 1 jmppin; 1 jmppin + 3; 0 jmppin + 1; nop */
+    pio_machine(0, 0, 0, 31, 0, 0);
+    pio_write32(0, PIO_SM0_EXECCTRL, 30u << 24 | 31u << 12);
+    for (uint8_t pin = 0; pin < 32; pin++) gpio_set_input_pin(pin, 0);
+    pio_write32(0, PIO_CTRL, 1);
+    pio_cycles(2);
+    ASSERT_EQ(0, pio_pc(0, 0), "GPIO 30 is low");
+    gpio_set_input_pin(30, 1);
+    pio_cycles(2);
+    ASSERT_EQ(1, pio_pc(0, 0), "GPIO 30, JMP_PIN");
+    gpio_set_input_pin(1, 1);
+    gpio_set_input_pin(31, 1);
+    pio_cycles(2);
+    ASSERT_EQ(2, pio_pc(0, 0), "GPIO 1, three pins on");
+    gpio_set_input_pin(31, 0);
+    pio_step();
+    ASSERT_EQ(3, pio_pc(0, 0), "GPIO 31, one pin on");
+    PASS();
+}
+
+/* GPIOBASE: GPIO 0 of the block is GPIO 16 of the chip. */
+PIO_TEST_RP2350(test_pio_gpiobase) {
+    pio_sm_t *s = &pio_state[0].sm[0];
+    pio_write32(0, 0x168, 0xFFFFFFFFu);
+    ASSERT_EQ(16, pio_read32(0, 0x168), "only bit 4 is there");
+    ASSERT_EQ(0, pio_read32(1, 0x168), "each block has its own");
+    gpio_set_function(20, GPIO_FUNC_PIO0);
+    gpio_set_function(4, GPIO_FUNC_PIO0);
+    gpio_set_input_pin(4, 1);
+    pio_machine(0, 0, 0, 31, 0, 1u << 26 | 4u << 5 | 4u << 15);
+    pio_force(0, 0, 0xE081); /* set pindirs, 1 */
+    ASSERT_EQ(0, gpio_get_pin(20), "GPIO 20 is low");
+    pio_force(0, 0, 0xE001); /* set pins, 1 */
+    ASSERT_EQ(1, gpio_get_pin(20), "GPIO 20 is high");
+    ASSERT_EQ(1u << 4, pio_read32(0, PIO_DBG_PADOUT), "GPIO 4 for the block");
+    pio_force(0, 0, 0xE000);
+    ASSERT_EQ(0, gpio_get_pin(20), "and low");
+    ASSERT_EQ(1, gpio_get_pin(4), "GPIO 4 is not driven");
+    for (uint8_t pin = 16; pin < 48; pin++) if (pin != 20) gpio_set_input_pin(pin, pin & 1);
+    pio_force(0, 0, 0xA020); /* mov x, pins */
+    ASSERT_EQ(0xAAAAAAAAu, s->x, "from GPIO 20 to 47, then 16 to 19");
+    PIO_CODE(0, 0, 0x2085, 0x20E0, 0x00C5, 0x0003); /* wait 1 gpio 5; wait 1 jmppin; jmp pin, 5; jmp 3 */
+    pio_write32(0, PIO_SM0_EXECCTRL, 7u << 24 | 31u << 12);
+    pio_write32(0, PIO_CTRL, 1);
+    pio_cycles(3);
+    ASSERT_EQ(5, pio_pc(0, 0), "GPIO 21 and GPIO 23");
+    pio_write32(0, 0x168, 0);
+    ASSERT_EQ(0, gpio_get_pin(4), "now it is GPIO 4 again");
+    PASS();
+}
+
+/* mov pindirs: "changing the direction of all OUT-mapped pins with a single
+ * instruction". */
+PIO_TEST_RP2350(test_pio_mov_pindirs) {
+    pio_machine(0, 0, 0, 31, 0, 3u << 20 | 6u);
+    pio_force(0, 0, 0xA06B); /* mov pindirs, ~null */
+    ASSERT_EQ(7u << 6, pio_read32(0, PIO_DBG_PADOE), "three outputs");
+    pio_force(0, 0, 0xA063); /* mov pindirs, null */
+    ASSERT_EQ(0, pio_read32(0, PIO_DBG_PADOE), "three inputs");
+    PASS();
+}
+
+/* The SDK clears the FIFOs of a machine by changing FJOIN_RX there and back
+ * (pio_sm_clear_fifos). */
+PIO_TEST(test_pio_fifos_flushed_by_a_join) {
+    pio_write32(0, PIO_TXF0, 1);
+    pio_force(0, 0, 0x8000); /* push noblock */
+    ASSERT_EQ(1, pio_tx_level(0), "a word for the program");
+    ASSERT_EQ(1, pio_rx_level(0), "and one from it");
+    pio_write32(0, PIO_SM0_SHIFTCTRL, 1u << 31);
+    ASSERT_EQ(1u << 16 | 1u << 24, pio_read32(0, PIO_FSTAT) & 0x01010000u, "the TX FIFO is full and empty");
+    pio_write32(0, PIO_SM0_SHIFTCTRL, 0);
+    ASSERT_EQ(0, pio_tx_level(0), "TX");
+    ASSERT_EQ(0, pio_rx_level(0), "RX");
+    pio_write32(0, PIO_TXF0, 2);
+    pio_force(0, 0, 0x80A0); /* pull block */
+    ASSERT_EQ(2, pio_state[0].sm[0].osr, "and it works on");
+    PASS();
+}
+
+/* ========================================================================
  * Rest: waiting state machines and requests of the serial blocks let the run
  * loop of the product bridge pass the time of a sleeping guest in one step
  * ======================================================================== */
@@ -7508,7 +8233,7 @@ static int rest_first_bit(int pause, int at_once) {
     /* 800 kHz at 125 MHz: divider 15 160/256; autopull at 24 bits, shift left,
      * joined TX FIFO; side-set of one pin from GPIO2. */
     rest_begin(rest_ws2812, 4, (15u << 16) | (160u << 8), (1u << 30) | (24u << 25) | (1u << 17), (1u << 29) | (2u << 10));
-    gpio_state.gpio_oe |= 1u << 2;
+    pio_drives(0, 2);
     if (rest_settle(1000) >= 1000) return -1;
     if (at_once) pio_rest((uint64_t)pause);
     else for (int i = 0; i < pause; i++) pio_step();
@@ -7550,7 +8275,7 @@ TEST(test_pio_rest_wakes_on_pins_and_flags) {
     static const uint16_t on_pin[2] = { 0x2005, 0xE001 };
     rest_begin(on_pin, 2, 1u << 16, 0, (1u << 26) | (3u << 5));
     gpio_set_input_pin(5, 1);
-    gpio_state.gpio_oe |= 1u << 3;
+    pio_drives(0, 3);
     ASSERT_TRUE(rest_settle(10) < 10, "waits for the pin");
     pio_rest(1000000);
     ASSERT_EQ(0, pio_has_work(), "still waits");
@@ -7569,7 +8294,7 @@ TEST(test_pio_rest_wakes_on_pins_and_flags) {
     pio_write32(0, PIO_SM0_INSTR + PIO_SM_STRIDE, 0x0002);  /* jmp 2 */
     pio_forced_step();
     pio_write32(0, PIO_CTRL, 3);
-    gpio_state.gpio_oe |= 1u << 3;
+    pio_drives(0, 3);
     ASSERT_TRUE(rest_settle(1000) < 1000, "both wait");
     ASSERT_EQ(0, gpio_get_pin(3), "nothing yet");
     pio_write32(0, PIO_TXF1, 1);
@@ -7608,9 +8333,10 @@ TEST(test_pio_forced_out_of_irq_wait) {
 }
 
 /* A machine on its own ticks shows nothing outside. Random programs, 1 to 3
- * machines of a block at a time, with what a program and the circuit do to them
- * meanwhile: the same edges, flags and words at the same cycles whether each
- * cycle runs or the quiet ones pass at once. */
+ * machines of a block at a time and often a second block that sees the pins and,
+ * on the RP2350, the flags of the first, with what a program and the circuit do
+ * to them meanwhile: the same edges, flags and words at the same cycles whether
+ * each cycle runs or the quiet ones pass at once. */
 static uint32_t quiet_seed;
 static uint32_t quiet_random(uint32_t n) {
     quiet_seed ^= quiet_seed << 13;
@@ -7629,16 +8355,17 @@ static uint16_t quiet_instr(uint32_t at) {
         0xA000, 0x4000, 0x6000, 0x6020, 0x6040,         /* mov, in, out, out x, out y */
         0xE000, 0xE000, 0xE080,                         /* set pins, set pindirs */
         0x8000, 0x8080, 0x80A0, 0x2000, 0xC000,         /* push, pull, pull block, wait, irq */
+        0xA025, 0x8010, 0x8090,                         /* mov x, status; mov rxfifo[], isr; mov osr, rxfifo[] */
     };
     uint16_t instr = kinds[quiet_random(sizeof(kinds) / sizeof(kinds[0]))];
     uint32_t low = quiet_random(32), any = quiet_random(256);
     switch (instr >> 13) {
     case PIO_OP_JMP: instr |= quiet_random(8) ? (at - quiet_random(5)) & 31u : low; break;
-    case PIO_OP_MOV: if (instr == 0xA000) instr |= any; break;
+    case PIO_OP_MOV: if (instr == 0xA000) instr |= any; else if (instr == 0xA025) instr ^= any & 0x68; break;
     case PIO_OP_IN: case PIO_OP_WAIT: instr |= any; break;
     case PIO_OP_IRQ: instr |= any & 0x7F; break;
     case PIO_OP_OUT: instr |= instr & 0xE0 ? low : any; break;
-    case PIO_OP_PUSH_PULL: if (instr != 0x80A0) instr |= any & 0x60; break;
+    case PIO_OP_PUSH_PULL: if (instr != 0x80A0) instr |= any & (instr & 0x10 ? 0x0F : 0x60); break;
     default: instr |= low; break;
     }
     return quiet_random(2) ? instr : (uint16_t)(instr | quiet_random(32) << 8);
@@ -7650,10 +8377,13 @@ typedef struct { uint64_t log, end; uint32_t steps; } quiet_run_t;
 static void quiet_log(uint64_t *log, uint64_t value) { *log = (*log ^ value) * 0x100000001B3ull; *log ^= *log >> 29; }
 
 static uint64_t quiet_visible(void) {
-    const pio_block_t *p = &pio_state[0];
-    uint64_t seen = (uint64_t)gpio_state.gpio_oe << 32 | gpio_state.gpio_out;
-    quiet_log(&seen, (uint64_t)p->fdebug << 32 | p->irq);
-    for (int i = 0; i < PIO_NUM_SM; i++) quiet_log(&seen, p->sm[i].tx_fifo.count | p->sm[i].rx_fifo.count << 8);
+    uint64_t seen = 0;
+    for (int b = 0; b < PIO_NUM_BLOCKS; b++) {
+        const pio_block_t *p = &pio_state[b];
+        quiet_log(&seen, (uint64_t)p->oe << 32 | p->out);
+        quiet_log(&seen, (uint64_t)p->fdebug << 32 | p->irq);
+        for (int i = 0; i < PIO_NUM_SM; i++) quiet_log(&seen, p->sm[i].tx_fifo.count | p->sm[i].rx_fifo.count << 8);
+    }
     return seen;
 }
 
@@ -7665,45 +8395,78 @@ static uint32_t quiet_clkdiv(void) {
     }
 }
 
+static uint32_t quiet_execctrl(void) {
+    uint32_t bottom = quiet_random(28), top = bottom + quiet_random(32 - bottom);
+    uint32_t odd = quiet_random(4) ? 0 : quiet_random(128) << 17; /* OUT_STICKY, INLINE_OUT_EN, OUT_EN_SEL */
+    return bottom << 7 | top << 12 | quiet_random(16) << 24 | quiet_random(128) | odd | quiet_random(4) << 29;
+}
+
+/* Now and then the RX FIFO as registers, whose bits the RP2040 does not have. */
+static uint32_t quiet_shiftctrl(void) {
+    uint32_t random = quiet_random(4) ? 0 : quiet_random(4) << 14;
+    return quiet_random(16) << 16 | quiet_random(1024) << 20 | quiet_random(3) << 30 | random | (quiet_random(3) ? 0 : quiet_random(32));
+}
+
 /* What the program and the circuit do between two cycles. */
 static void quiet_act(uint64_t *log) {
     uint32_t sm = quiet_random(3), at = sm * PIO_SM_STRIDE;
     uint32_t word = quiet_random(3) ? quiet_random(500) : quiet_random(UINT32_MAX);
-    switch (quiet_random(12)) {
+    int b = quiet_random(3) == 0;
+    switch (quiet_random(16)) {
     case 0: gpio_set_input_pin((uint8_t)(8 + quiet_random(4)), (int)(word & 1)); break;
-    case 1: quiet_log(log, pio_read32(0, PIO_RXF0 + 4 * sm)); break;
-    case 2: pio_write32(0, PIO_IRQ, 1u << (word & 7)); break;
-    case 3: pio_write32(0, PIO_IRQ_FORCE, 1u << (word & 7)); break;
-    case 4: mem_write32(SIO_BASE + (membus_rp2350_mode ? 0x28 : 0x1C), 1u << (word & 7)); break;
-    case 5: quiet_log(log, pio_read32(0, PIO_SM0_ADDR + at) << 16 | pio_read32(0, PIO_SM0_INSTR + at)); break;
-    case 6: pio_write32(0, PIO_SM0_INSTR + at, quiet_instr(word & 31)); break;
-    case 7: pio_write32(0, PIO_SM0_CLKDIV + at, quiet_clkdiv()); break;
-    case 8: pio_write32(0, PIO_CTRL, (quiet_random(3) ? 7u : word & 7) | (word >> 3 & 7) << 8); break;
-    default: pio_write32(0, PIO_TXF0 + 4 * sm, word); break;
+    case 1: quiet_log(log, pio_read32(b, PIO_RXF0 + 4 * sm)); break;
+    case 2: pio_write32(b, PIO_IRQ, 1u << (word & 7)); break;
+    case 3: pio_write32(b, PIO_IRQ_FORCE, 1u << (word & 7)); break;
+    case 4: mem_write32(SIO_BASE + (membus_rp2350_mode ? 0x28 : 0x1C), 1u << (word & 15)); break;
+    case 5: quiet_log(log, pio_read32(b, PIO_SM0_ADDR + at) << 16 | pio_read32(b, PIO_SM0_INSTR + at)); break;
+    case 6: pio_write32(b, PIO_SM0_INSTR + at, quiet_instr(word & 31)); break;
+    case 7: pio_write32(b, PIO_SM0_CLKDIV + at, quiet_clkdiv()); break;
+    case 8: /* SM_ENABLE, CLKDIV_RESTART, SM_RESTART, the blocks beside */
+        pio_write32(b, PIO_CTRL, (quiet_random(3) ? 7u : word & 7) | (word >> 3 & 7) << 8 |
+                    (quiet_random(4) ? 0 : (word >> 6 & 7) << 4) | (quiet_random(4) ? 0 : quiet_random(1u << 11) << 16));
+        break;
+    case 9:
+        if (quiet_random(3)) quiet_log(log, pio_read32(b, 0x128 + 16 * sm + 4 * (word & 3))); /* RXFx_PUTGETy */
+        else pio_write32(b, 0x128 + 16 * sm + 4 * (word & 3), word);
+        break;
+    case 10:
+        if (quiet_random(4)) pio_write32(b, PIO_SM0_SHIFTCTRL + at, quiet_shiftctrl());
+        else if (membus_rp2350_mode) pio_write32(b, 0x168, word & 0x10); /* GPIOBASE */
+        break;
+    case 11: pio_write32(b, PIO_SM0_EXECCTRL + at, quiet_execctrl()); break;
+    default: pio_write32(b, PIO_TXF0 + 4 * sm, word); break;
     }
+}
+
+/* PIO0 has GPIO 0-3 and PIO1 4-7, 8-11 are inputs and 12-15 of the SIO: the
+ * machines write to the first eight and read all of them. */
+static void quiet_begin(uint32_t seed) {
+    pio_fresh();
+    quiet_seed = seed * 2654435761u | 1u;
+    for (uint8_t pin = 0; pin < 16; pin++)
+        gpio_set_function(pin, pin < 4 ? GPIO_FUNC_PIO0 : pin < 8 ? GPIO_FUNC_PIO1 : GPIO_FUNC_SIO);
+    mem_write32(SIO_BASE + (membus_rp2350_mode ? 0x38 : 0x24), 0xF000); /* GPIO_OE_SET */
+    for (int b = 0; b < 2; b++) {
+        for (uint32_t i = 0; i < PIO_INSTR_MEM_SIZE; i++) pio_write32(b, PIO_INSTR_MEM0 + 4 * i, quiet_instr(i));
+        for (uint32_t i = 0; i < 3; i++) {
+            uint32_t at = i * PIO_SM_STRIDE, execctrl = quiet_execctrl();
+            uint32_t side = quiet_random(2) ? 0 : 1 + quiet_random(3);
+            pio_write32(b, PIO_SM0_CLKDIV + at, quiet_clkdiv());
+            pio_write32(b, PIO_SM0_EXECCTRL + at, execctrl);
+            pio_write32(b, PIO_SM0_SHIFTCTRL + at, quiet_shiftctrl());
+            pio_write32(b, PIO_SM0_PINCTRL + at, quiet_random(8) | quiet_random(8) << 5 | quiet_random(8) << 10 |
+                        quiet_random(16) << 15 | quiet_random(4) << 20 | quiet_random(4) << 26 | side << 29);
+            pio_write32(b, PIO_SM0_INSTR + at, execctrl >> 7 & 31u); /* jmp */
+        }
+    }
+    pio_forced_step();
+    pio_write32(0, PIO_CTRL, (2u << quiet_random(3)) - 1u);
+    if (quiet_random(2)) pio_write32(1, PIO_CTRL, (2u << quiet_random(2)) - 1u);
 }
 
 static quiet_run_t quiet_run(uint32_t seed, int at_once) {
     quiet_run_t run = { 0xCBF29CE484222325ull, 0xCBF29CE484222325ull, 0 };
-    pio_block_t *p = &pio_state[0];
-    gpio_init();
-    pio_init();
-    quiet_seed = seed * 2654435761u | 1u;
-    for (uint32_t i = 0; i < PIO_INSTR_MEM_SIZE; i++) pio_write32(0, PIO_INSTR_MEM0 + 4 * i, quiet_instr(i));
-    for (uint32_t i = 0; i < 3; i++) {
-        uint32_t at = i * PIO_SM_STRIDE, bottom = quiet_random(28);
-        uint32_t side = quiet_random(2) ? 0 : 1 + quiet_random(3);
-        pio_write32(0, PIO_SM0_CLKDIV + at, quiet_clkdiv());
-        pio_write32(0, PIO_SM0_EXECCTRL + at, bottom << 7 | (bottom + quiet_random(32 - bottom)) << 12 |
-                    quiet_random(12) << 24 | (side ? quiet_random(4) << 29 : 0));
-        pio_write32(0, PIO_SM0_SHIFTCTRL + at, quiet_random(16) << 16 | quiet_random(1024) << 20 | quiet_random(3) << 30);
-        pio_write32(0, PIO_SM0_PINCTRL + at, quiet_random(8) | quiet_random(8) << 5 | quiet_random(8) << 10 |
-                    quiet_random(12) << 15 | quiet_random(4) << 20 | quiet_random(4) << 26 | side << 29);
-        pio_write32(0, PIO_SM0_INSTR + at, bottom); /* jmp */
-    }
-    pio_forced_step();
-    gpio_state.gpio_oe = 0x0F;
-    pio_write32(0, PIO_CTRL, (2u << quiet_random(3)) - 1u);
+    quiet_begin(seed);
     uint64_t seen = quiet_visible();
     for (uint32_t cycle = 0, next = 0; cycle < QUIET_CYCLES;) {
         if (cycle == next) {
@@ -7729,18 +8492,24 @@ static quiet_run_t quiet_run(uint32_t seed, int at_once) {
         quiet_log(&run.log, cycle);
         quiet_log(&run.log, now);
     }
-    for (uint32_t i = 0; i < 3; i++) {
-        quiet_log(&run.end, pio_read32(0, PIO_SM0_ADDR + i * PIO_SM_STRIDE));
-        const pio_sm_t *s = &p->sm[i];
-        quiet_log(&run.end, (uint64_t)s->x << 32 | s->y);
-        quiet_log(&run.end, (uint64_t)s->isr << 32 | s->osr);
-        quiet_log(&run.end, (uint64_t)s->clk_frac_acc << 32 | (uint32_t)s->pc << 16 | (uint32_t)s->stalled << 8 | s->delay_count);
-        quiet_log(&run.end, (uint32_t)s->isr_count << 8 | s->osr_count);
+    for (int b = 0; b < 2; b++) {
+        quiet_log(&run.end, pio_read32(b, PIO_CTRL));
+        quiet_log(&run.end, pio_state[b].cycles);
+        for (uint32_t i = 0; i < 3; i++) {
+            const pio_sm_t *s = &pio_state[b].sm[i];
+            quiet_log(&run.end, (uint64_t)s->x << 32 | s->y);
+            quiet_log(&run.end, (uint64_t)s->isr << 32 | s->osr);
+            quiet_log(&run.end, (uint64_t)s->clk_frac_acc << 32 | (uint32_t)s->pc << 16 | (uint32_t)s->stalled << 8 | s->delay_count);
+            quiet_log(&run.end, (uint32_t)s->isr_count << 8 | s->osr_count);
+            quiet_log(&run.end, (uint32_t)s->latched << 18 | (uint32_t)s->exec_pending << 17 | (uint32_t)s->irq_waiting << 16 | s->latch);
+            quiet_log(&run.end, (uint64_t)s->held_mask << 32 | s->held_value);
+            for (int word = 0; word < 8; word++) quiet_log(&run.end, (uint64_t)s->tx_fifo.data[word] << 32 | s->rx_fifo.data[word]);
+        }
     }
     return run;
 }
 
-static void pio_quiet_time(void) {
+PIO_TEST(test_pio_quiet_time) {
     uint32_t all = 0, once = 0, moved = 0;
     for (uint32_t seed = 1; seed <= 2000; seed++) {
         quiet_run_t one = quiet_run(seed, 0), quiet = quiet_run(seed, 1);
@@ -7802,13 +8571,47 @@ TEST(test_pio_counting_loops) {
     PASS();
 }
 
-TEST(test_pio_quiet_time_rp2040) { reset_cpu(); pio_quiet_time(); }
-TEST(test_pio_quiet_time_rp2350) {
-    reset_cpu();
-    membus_rp2350_mode = 1;
-    pio_quiet_time();
-    membus_rp2350_mode = 0;
-    pio_init();
+/* Machines that go round for ever and leave everything as it is: most programs
+ * that watch a pin do. The edge they watch for shows in the same cycle whether
+ * the rounds before it pass one by one or at once. */
+static uint32_t quiet_rounds(const uint16_t *program, uint32_t n, uint32_t edge, int at_once, uint32_t *steps) {
+    rest_begin(program, n, 1u << 16, 0, 1u << 26 | 8u << 15 | 2u << 5);
+    pio_write32(0, PIO_SM0_EXECCTRL, 8u << 24 | (n - 1) << 12); /* JMP_PIN 8 */
+    pio_drives(0, 2);
+    gpio_set_input_pin(8, 0);
+    gpio_set_input_pin(9, 0);
+    uint32_t cycle = 0;
+    while (cycle < 2 * edge && !pio_state[0].irq) {
+        if (cycle == edge) gpio_set_input_pin(8, 1);
+        uint32_t left = (cycle < edge ? edge : 2 * edge) - cycle;
+        uint64_t quiet = at_once ? pio_quiet_cycles() : 0;
+        if (quiet > left) quiet = left;
+        if (quiet) pio_rest(quiet);
+        else { pio_step(); ++*steps; }
+        cycle += quiet ? (uint32_t)quiet : 1;
+    }
+    return cycle;
+}
+
+TEST(test_pio_quiet_rounds) {
+    static const struct { uint16_t code[6]; uint32_t n; const char *name; } rounds[] = {
+        { { 0x00C2, 0x0000, 0xC000 }, 3, "jmp pin" },
+        { { 0xE001, 0x00C3, 0x0000, 0xC000 }, 4, "a level that stands already" },
+        { { 0x2021, 0x00C3, 0x0000, 0xC000 }, 4, "a wait that is over at once" },
+        { { 0xA0C3, 0x4002, 0xA026, 0x00A5, 0x0000, 0xC000 }, 6, "two pins against the last sample" },
+        { { 0x8000, 0x8080, 0x00C4, 0x0000, 0xC000 }, 5, "push and pull that only lose words" },
+    };
+    for (uint32_t i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
+        for (uint32_t edge = 10000; edge < 10008; edge++) {
+            uint32_t stepped = 0, quiet = 0;
+            uint32_t all = quiet_rounds(rounds[i].code, rounds[i].n, edge, 0, &stepped);
+            uint32_t once = quiet_rounds(rounds[i].code, rounds[i].n, edge, 1, &quiet);
+            if (all != once || quiet >= 200) printf("%s, edge %u: %u, at once %u in %u steps\n", rounds[i].name, edge, all, once, quiet);
+            ASSERT_TRUE(all > edge && all < edge + 20, "the edge is seen");
+            ASSERT_TRUE(all == once, "in the same cycle");
+            ASSERT_TRUE(quiet < 200, "without a step for each cycle");
+        }
+    PASS();
 }
 
 /* pwm.pio of pico-examples, which the Servo library of Arduino-Pico uses, at
@@ -7831,7 +8634,7 @@ TEST(test_pio_servo_pulse_at_once) {
     pio_forced_step();
     pio_write32(0, PIO_SM0_INSTR, 0x60C0); /* out isr, 32 */
     pio_forced_step();
-    gpio_state.gpio_oe |= 1u << 2;
+    pio_drives(0, 2);
     pio_write32(0, PIO_TXF0, 75000);
     pio_write32(0, PIO_CTRL, 1);
     uint64_t cycle = 0, rise = 0, fall = 0, period = 0;
@@ -11902,10 +12705,10 @@ TEST(test_rv_bootrom_init) {
     rv_membus_init(&bus, cpu.flash, FLASH_SIZE, 1);
     uint32_t entry = rv_bootrom_init(bus.rom, bus.rom_size, 0x10000000, 0x20082000);
     ASSERT_EQ(0x00000000, entry, "Entry should be ROM address 0");
-    /* Check magic */
-    ASSERT_EQ('R', bus.rom[0x10], "ROM magic[0] should be 'R'");
-    ASSERT_EQ('P', bus.rom[0x11], "ROM magic[1] should be 'P'");
-    ASSERT_EQ(0x02, bus.rom[0x12], "ROM magic[2] should be 0x02");
+    ASSERT_EQ('M', bus.rom[0x10], "the header begins as that of the RP2040");
+    ASSERT_EQ('u', bus.rom[0x11], "its second letter");
+    ASSERT_EQ(2, bus.rom[0x12], "the ROM of the RP2350");
+    ASSERT_EQ(4, bus.rom[0x13], "of stepping A4");
     PASS();
 }
 
@@ -12585,6 +13388,8 @@ static void pulls_hold_free_pins(void) {
 
     gpio_set_pin(6, 1);
     gpio_set_direction(6, 1);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "no output without a function");
+    gpio_set_function(6, GPIO_FUNC_SIO);
     ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "driven high");
     gpio_set_direction(6, 0);
     ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "released to its pull");
@@ -12627,13 +13432,23 @@ CHIP_TEST(test_input_buffer_rp2350, ON_RP2350) { input_buffer(); }
 static void driven_pin_reads_back(void) {
     uint32_t bit = 1u << 14, status = by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE) + 8 * 14;
     mem_write32(by_chip(PADS_BANK0_BASE, RP2350_PADS_BANK0_BASE) + 4 + 4 * 14, 0x56);
-    gpio_set_direction(14, 1);
-    gpio_set_pin(14, 1);
-    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "high");
-    ASSERT_EQ(by_chip(0x000A3300u, 0x00022200u), mem_read32(status), "STATUS: out, enabled, in");
-    gpio_set_pin(14, 0);
-    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "low");
-    ASSERT_EQ(by_chip(0x00003000u, 0x00002000u), mem_read32(status), "STATUS: enabled");
+    for (int by_pio = 0; by_pio < 2; by_pio++) {
+        gpio_set_function(14, by_pio ? GPIO_FUNC_PIO0 : GPIO_FUNC_SIO);
+        if (by_pio) {
+            pio_drives(0, 14);
+            pio_set(0, 0, PIO_SM0_PINCTRL, 1u << 26 | 14u << 5);
+            pio_force(0, 0, 0xE001); /* set pins, 1 */
+        } else {
+            gpio_set_direction(14, 1);
+            gpio_set_pin(14, 1);
+        }
+        ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "high");
+        ASSERT_EQ(by_chip(0x000A3300u, 0x00022200u), mem_read32(status), "STATUS: out, enabled, in");
+        if (by_pio) pio_force(0, 0, 0xE000);
+        else gpio_set_pin(14, 0);
+        ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "low");
+        ASSERT_EQ(by_chip(0x00003000u, 0x00002000u), mem_read32(status), "STATUS: enabled");
+    }
     PASS();
 }
 CHIP_TEST(test_driven_pin_reads_back_rp2040, ON_RP2040) { driven_pin_reads_back(); }
@@ -12744,24 +13559,33 @@ static void pin_output_overrides(void) {
     ASSERT_EQ(1, READS(), "held high");
 
     /* The output is low; whether it is enabled says the line now. */
+#define SET_PINDIRS(dir) pio_force(0, 3, 0xE080 | (dir))
+    pio_set(0, 3, PIO_SM0_PINCTRL, 1u << 26 | pin << 5);
     mem_write32(ctrl, GPIO_FUNC_PIO0 | 1u << oe);
     gpio_set_input_pin(pin, 1);
-    gpio_set_direction(pin, 1);
+    SET_PINDIRS(1);
     ASSERT_EQ(1, READS(), "enabled is let go: the pull-up outside");
     ASSERT_EQ(1, pio_sees(pin), "for the PIO");
     gpio_set_input_pin(pin, 0);
     ASSERT_EQ(0, pio_sees(pin), "a slave pulls the line down");
     gpio_set_input_pin(pin, 1);
-    gpio_set_direction(pin, 0);
+    SET_PINDIRS(0);
     ASSERT_EQ(0, READS(), "not enabled is a low output");
     ASSERT_EQ(0, pio_sees(pin), "for the PIO");
-    gpio_set_direction(pin, 1);
+    SET_PINDIRS(1);
     ASSERT_EQ(1, pio_sees(pin), "let go again");
     mem_write32(ctrl, GPIO_FUNC_PIO0 | 2u << oe);
     ASSERT_EQ(1, READS(), "held off");
     mem_write32(ctrl, GPIO_FUNC_PIO0 | 3u << oe);
-    gpio_set_direction(pin, 0);
+    SET_PINDIRS(0);
     ASSERT_EQ(0, READS(), "held on");
+
+    /* PADS.OD: "Output disable. Has priority over output enable from peripherals". */
+    mem_write32(pad_of(pin), 0xD6);
+    ASSERT_EQ(1, READS(), "the output of the pad is off");
+    mem_write32(pad_of(pin), 0x56);
+    ASSERT_EQ(0, READS(), "and on again");
+#undef SET_PINDIRS
 #undef READS
 #undef LEVEL
     PASS();
@@ -13005,6 +13829,9 @@ static void run_from_xosc(void) {
     timing_config.cycle_accumulator = 0;
     mem_write32(xosc() + 0x0C, 47);
     mem_write32(xosc(), OSC_ENABLE);
+    global_cycle_count += 47 * 256;
+    power_poll();
+    mem_write32(clocks + 0x34, by_chip(1u << 8, 1u << 16));
     mem_write32(clocks + 0x30, 2);
     mem_write32(clocks + 0x3C, 0);
     mem_write32(clocks + 0x48, CLK_ON);                           /* clk_peri */
@@ -13296,6 +14123,113 @@ static void oscillator_status(void) {
 CHIP_TEST(test_oscillator_status_rp2040, ON_RP2040) { oscillator_status(); }
 CHIP_TEST(test_oscillator_status_rp2350, ON_RP2350) { oscillator_status(); }
 
+static int khz_of(int from) { return (int)(power_clock_mhz(from) * 1000 + 0.5); }
+
+/* What the boot ROM leaves to the program: RP2040 datasheet 2.17.4 and the registers of 2.17.8. On
+ * the RP2350 "the bootrom quadruples the ROSC base frequency by reducing DIV to 2 ... clk_ref is
+ * maintained at a nominal 11 MHz by increasing its divisor" (8.3.1), and from A3 on clk_sys takes
+ * the ring oscillator itself (C.2.1). "The XOSC is disabled on chip startup". */
+static void clocks_at_the_start(void) {
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE);
+    power_set_followed(1);
+    ASSERT_EQ(OSC_ENABLE, mem_read32(rosc()), "the ring oscillator is on, in its lowest range");
+    ASSERT_EQ(by_chip(0xAB0, 0xAA02), mem_read32(rosc() + by_chip(0x10, 0x14)), "its divider");
+    ASSERT_EQ(by_chip(0, 0x88), mem_read32(rosc() + 4), "FREQA");
+    ASSERT_EQ(8, mem_read32(rosc() + by_chip(0x14, 0x18)), "PHASE");
+    ASSERT_EQ(by_chip(0, 0x41), mem_read32(clocks + 0x3C), "CLK_SYS_CTRL");
+    ASSERT_EQ(by_chip(1u << 8, 4u << 16), mem_read32(clocks + 0x34), "CLK_REF_DIV");
+    ASSERT_EQ(by_chip(6500, 44000), khz_of(FROM_SYS), "clk_sys");
+    ASSERT_EQ(by_chip(6500, 11000), khz_of(FROM_REF), "clk_ref");
+    ASSERT_EQ(0, khz_of(FROM_XOSC), "the crystal is off");
+    ASSERT_EQ(0, mem_read32(xosc() + 4), "as its STATUS says");
+    PASS();
+}
+CHIP_TEST(test_clocks_at_the_start_rp2040, ON_RP2040) { clocks_at_the_start(); }
+CHIP_TEST(test_clocks_at_the_start_rp2350, ON_RP2350) { clocks_at_the_start(); }
+
+/* DIV and FREQ_RANGE: "the MEDIUM range will be approximately 1.33 times the LOW range, the HIGH
+ * range will be 2 times ... and the TOOHIGH range will be 4 times" (2.17.3, 8.3.5) */
+static void ring_oscillator_frequency(void) {
+    uint32_t div = rosc() + by_chip(0x10, 0x14), pass = by_chip(0xAA0, 0xAA00);
+    mem_write32(div, pass + 4);
+    ASSERT_EQ(by_chip(26000, 22000), khz_of(FROM_ROSC), "by 4");
+    mem_write32(div, pass);
+    ASSERT_EQ(by_chip(3250, 344), khz_of(FROM_ROSC), "0 divides by 32, by 256 on the RP2350");
+    mem_write32(div, 4);
+    ASSERT_EQ(by_chip(3355, 344), khz_of(FROM_ROSC), "without the password by 31, by 256");
+    mem_write32(div, pass + by_chip(16, 8));
+    ASSERT_EQ(by_chip(6500, 11000), khz_of(FROM_ROSC), "the nominal frequency");
+    mem_write32(rosc(), 0xFABu << 12 | 0xFA5);
+    ASSERT_EQ(by_chip(8667, 14667), khz_of(FROM_ROSC), "MEDIUM, six stages of eight");
+    mem_write32(rosc(), 0xFABu << 12 | 0xFA7);
+    ASSERT_EQ(by_chip(13000, 22000), khz_of(FROM_ROSC), "HIGH, four");
+    mem_write32(rosc(), 0xFABu << 12 | 0xFA6);
+    ASSERT_EQ(by_chip(26000, 44000), khz_of(FROM_ROSC), "TOOHIGH, two");
+    mem_write32(rosc(), 0xFABu << 12 | 0xFA4);
+    ASSERT_EQ(by_chip(6500, 11000), khz_of(FROM_ROSC), "LOW");
+    PASS();
+}
+CHIP_TEST(test_ring_oscillator_frequency_rp2040, ON_RP2040) { ring_oscillator_frequency(); }
+CHIP_TEST(test_ring_oscillator_frequency_rp2350, ON_RP2350) { ring_oscillator_frequency(); }
+
+/* "The clock generators require 2 cycles of the source clock to stop the output and 2 cycles of the
+ * new source to restart the output" (2.15.3.2, 8.1.3.2) */
+static void clk_sys_on_a_stopped_oscillator(void) {
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE);
+    power_set_followed(1);
+    timing_set_clock_mhz(12);
+    timing_config.cycle_accumulator = 0;
+    mem_write32(clocks + 0x3C, 0);
+    ASSERT_EQ(POWER_RUN, power_state, "clk_sys from clk_ref, the ring oscillator");
+    mem_write32(clocks + 0x30, 2);
+    ASSERT_EQ(POWER_DORMANT, power_state, "clk_ref from the crystal, which nobody has started");
+    ASSERT_EQ(5000000, power_dormant(5000000), "the processor stands");
+    ASSERT_EQ(POWER_DORMANT, power_state, "for good");
+    clocks_init();
+    ASSERT_EQ(POWER_RUN, power_state, "up to a reset");
+    mem_write32(clocks + 0x3C, 0);
+    mem_write32(xosc() + 0x0C, 47);
+    mem_write32(xosc(), OSC_ENABLE);
+    mem_write32(clocks + 0x30, 2);
+    ASSERT_EQ(POWER_DORMANT, power_state, "a crystal that starts gives no edges yet");
+    ASSERT_EQ(47 * 256, power_dormant(5000000), "until it is stable");
+    ASSERT_EQ(POWER_RUN, power_state, "and the program goes on");
+    PASS();
+}
+CHIP_TEST(test_clk_sys_on_a_stopped_oscillator_rp2040, ON_RP2040) { clk_sys_on_a_stopped_oscillator(); }
+CHIP_TEST(test_clk_sys_on_a_stopped_oscillator_rp2350, ON_RP2350) { clk_sys_on_a_stopped_oscillator(); }
+
+/* PLL_PWR: PD, VCOPD and POSTDIVPD each take the output away */
+static void pll_without_its_dividers(void) {
+    uint32_t pll = by_chip(PLL_SYS_BASE, RP2350_PLL_SYS_BASE);
+    pll_on(pll, 125, 6, 2);
+    ASSERT_EQ(125000, khz_of(FROM_PLL_SYS), "on");
+    mem_write32(pll + 4, 1u << 3);
+    ASSERT_EQ(0, khz_of(FROM_PLL_SYS), "POSTDIVPD");
+    ASSERT_TRUE(mem_read32(pll) >> 31, "it stays locked");
+    PASS();
+}
+CHIP_TEST(test_pll_without_its_dividers_rp2040, ON_RP2040) { pll_without_its_dividers(); }
+CHIP_TEST(test_pll_without_its_dividers_rp2350, ON_RP2350) { pll_without_its_dividers(); }
+
+/* The reference of a PLL is the crystal: a program that has not started it waits for LOCK for ever */
+static void pll_without_the_crystal(void) {
+    uint32_t pll = by_chip(PLL_SYS_BASE, RP2350_PLL_SYS_BASE);
+    power_set_followed(1);
+    timing_set_clock_mhz(12);
+    pll_on(pll, 125, 6, 2);
+    ASSERT_EQ(0, mem_read32(pll) >> 31, "nothing to lock to");
+    mem_write32(xosc() + 0x0C, 47);
+    mem_write32(xosc(), OSC_ENABLE);
+    ASSERT_EQ(0, mem_read32(pll) >> 31, "nor to a crystal that starts");
+    global_cycle_count += 47 * 256;
+    power_poll();
+    ASSERT_EQ(1, mem_read32(pll) >> 31, "LOCK");
+    PASS();
+}
+CHIP_TEST(test_pll_without_the_crystal_rp2040, ON_RP2040) { pll_without_the_crystal(); }
+CHIP_TEST(test_pll_without_the_crystal_rp2350, ON_RP2350) { pll_without_the_crystal(); }
+
 /* The frequency counter: RP2040 datasheet 2.15.4 and Table 207, RP2350 8.1.4 */
 static uint32_t fc0(int reg) { return by_chip(CLOCKS_BASE + 0x80, RP2350_CLOCKS_BASE + 0x8C) + 4 * reg; }
 
@@ -13319,8 +14253,8 @@ static void frequency_counter(void) {
     timing_set_clock_mhz(25);
     ASSERT_EQ(125000, count_khz(1), "PLL_SYS");
     ASSERT_EQ(48000, count_khz(2), "PLL_USB");
-    ASSERT_EQ(by_chip(6500, 11000), count_khz(3), "the ring oscillator, nominal");
-    ASSERT_EQ(by_chip(6500, 11000), count_khz(4), "its other output");
+    ASSERT_EQ(by_chip(6500, 44000), count_khz(3), "the ring oscillator, nominal");
+    ASSERT_EQ(by_chip(6500, 44000), count_khz(4), "its other output");
     ASSERT_EQ(12000, count_khz(5), "the crystal");
     ASSERT_EQ(12000, count_khz(8), "clk_ref");
     ASSERT_EQ(25000, count_khz(9), "clk_sys");
@@ -13401,6 +14335,143 @@ static void clock_generators_off(void) {
 }
 CHIP_TEST(test_clock_generators_off_rp2040, ON_RP2040) { clock_generators_off(); }
 CHIP_TEST(test_clock_generators_off_rp2350, ON_RP2350) { clock_generators_off(); }
+
+/* The clock outputs, clk_gpout0-3: RP2040 datasheet 2.15.3 and Tables 209-210, RP2350 8.1.3 and
+ * Tables 576-577 */
+static int gpout_hz(int n) {
+    double high;
+    return (int)(power_gpout_mhz(n, &high) * 1e6 + 0.5);
+}
+/* The part of the period that is high, of 1000 */
+static int gpout_high(int n) {
+    double high;
+    power_gpout_mhz(n, &high);
+    return (int)(high * 1000 + 0.5);
+}
+static uint32_t gpout(int n) { return by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE) + 12u * n; }
+/* AUXSRC of the crystal */
+static uint32_t gpout_xosc(void) { return by_chip(5, 6) << 5; }
+
+static void clock_output_sources(void) {
+    static const int rp2040[] = { 125000000, 0, 0, 48000000, 6500000, 12000000, 25000000, 48000000,
+                                  24000000, 46875, 6000000 };
+    static const int rp2350[] = { 125000000, 0, 0, 48000000, 0, 44000000, 12000000, 32768, 25000000,
+                                  48000000, 24000000, 6000000, 12500000, 8333333, 0 };
+    uint32_t clocks = by_chip(CLOCKS_BASE, RP2350_CLOCKS_BASE), one = by_chip(1u << 8, 1u << 16);
+    run_from_xosc();
+    pll_on(by_chip(PLL_SYS_BASE, RP2350_PLL_SYS_BASE), 125, 6, 2);
+    pll_on(by_chip(PLL_USB_BASE, RP2350_PLL_USB_BASE), 100, 5, 5);
+    mem_write32(clocks + 0x34, 2 * one);                     /* clk_ref, the crystal by 2 */
+    mem_write32(clocks + 0x40, 5 * one);                     /* clk_sys, PLL_SYS by 5 */
+    mem_write32(clocks + 0x3C, 1);
+    mem_write32(clocks + by_chip(0x54, 0x60), CLK_ON);       /* clk_usb, PLL_USB */
+    mem_write32(clocks + by_chip(0x64, 0x70), 2 * one);      /* clk_adc, PLL_USB by 2 */
+    mem_write32(clocks + by_chip(0x60, 0x6C), CLK_ON);
+    if (membus_rp2350_mode) {
+        mem_write32(clocks + 0x4C, 2 * one);                 /* clk_peri, clk_sys by 2 */
+        mem_write32(clocks + 0x58, 3 * one);                 /* clk_hstx, clk_sys by 3 */
+        mem_write32(clocks + 0x54, CLK_ON);
+    } else mem_write32(clocks + 0x70, 256 * one);            /* clk_rtc, the crystal by 256 */
+    for (int n = 0; n < 4; n++) {
+        for (uint32_t aux = 0; aux < by_chip(11, 15); aux++) {
+            mem_write32(gpout(n), CLK_ON | aux << 5);
+            ASSERT_EQ(membus_rp2350_mode ? rp2350[aux] : rp2040[aux], gpout_hz(n), "the clock that AUXSRC names");
+        }
+        mem_write32(gpout(n), 0);
+        ASSERT_EQ(0, gpout_hz(n), "off");
+    }
+    PASS();
+}
+CHIP_TEST(test_clock_output_sources_rp2040, ON_RP2040) { clock_output_sources(); }
+CHIP_TEST(test_clock_output_sources_rp2350, ON_RP2350) { clock_output_sources(); }
+
+/* INT and FRAC of each generator: the registers CLK_x_DIV of both datasheets. "0 -> divide by
+ * 2^16", on the RP2350 "0 -> max+1". */
+static void clock_divider_registers(void) {
+    static const uint32_t rp2040[] = { ~0u, ~0u, ~0u, ~0u, 0x300, ~0u, 0, 0x300, 0x300, ~0u };
+    static const uint32_t rp2350[] = { ~0u, ~0u, ~0u, ~0u, 0xFF0000, ~0u, 0x30000, 0x30000, 0xF0000, 0xF0000 };
+    run_from_xosc();
+    int narrow = by_chip(CLK_ADC, CLK_PERI); /* 12 MHz both */
+    mem_write32(gpout(0), CLK_ON | by_chip(8, 12) << 5);
+    ASSERT_EQ(12000000, gpout_hz(0), "by 1");
+    mem_write32(gpout(narrow) + 4, 0);
+    ASSERT_EQ(by_chip(183, 3000000), gpout_hz(0), "by 0");
+    for (int g = 0; g < NUM_CLOCK_GENERATORS; g++) {
+        mem_write32(gpout(g) + 4, 0xFFFFFFFF);
+        ASSERT_EQ(membus_rp2350_mode ? rp2350[g] : rp2040[g], mem_read32(gpout(g) + 4), "the bits there are");
+    }
+    PASS();
+}
+CHIP_TEST(test_clock_divider_registers_rp2040, ON_RP2040) { clock_divider_registers(); }
+CHIP_TEST(test_clock_divider_registers_rp2350, ON_RP2350) { clock_divider_registers(); }
+
+/* "Divide by 3 will give a duty cycle of 33.3%, divide by 5 will be 40%", 50% with DC50; "when
+ * dividing by 2.4 the divider will divide by 2 for 3 cycles and by 3 for 2 cycles" */
+static void clock_output_divider(void) {
+    const uint32_t dc50 = 1u << 12;
+    const int point = by_chip(8, 16);
+    run_from_xosc();
+    mem_write32(gpout(1), CLK_ON | gpout_xosc());
+    ASSERT_EQ(12000000, gpout_hz(1), "by 1 after reset");
+    ASSERT_EQ(500, gpout_high(1), "the crystal itself");
+    mem_write32(gpout(1) + 4, 3u << point);
+    ASSERT_EQ(4000000, gpout_hz(1), "by 3");
+    ASSERT_EQ(333, gpout_high(1), "is high for one cycle of three");
+    mem_write32(gpout(1) + ALIAS_SET, dc50);
+    ASSERT_EQ(500, gpout_high(1), "DC50 moves its falling edge");
+    mem_write32(gpout(1) + ALIAS_CLR, dc50);
+    mem_write32(gpout(1) + 4, 5u << point);
+    ASSERT_EQ(400, gpout_high(1), "by 5");
+    mem_write32(gpout(1) + 4, 10u << point);
+    ASSERT_EQ(1200000, gpout_hz(1), "by 10");
+    ASSERT_EQ(500, gpout_high(1), "an even divisor");
+    mem_write32(gpout(1) + 4, 5u << (point - 1));
+    ASSERT_EQ(4800000, gpout_hz(1), "by 2.5");
+    ASSERT_EQ(400, gpout_high(1), "one cycle of two, then one of three");
+    mem_write32(gpout(1) + 4, 0);
+    ASSERT_EQ(183, gpout_hz(1), "INT 0 divides by 65536");
+    ASSERT_EQ(500, gpout_high(1), "which is even");
+    mem_write32(gpout(1) + 4, 0xFFFFu << point);
+    ASSERT_EQ(183, gpout_hz(1), "by 65535");
+    if (!membus_rp2350_mode) {
+        mem_write32(gpout(1) + 4, 6000000u << 8);
+        ASSERT_EQ(2, gpout_hz(1), "INT of the RP2040 has 24 bits");
+    }
+    PASS();
+}
+CHIP_TEST(test_clock_output_divider_rp2040, ON_RP2040) { clock_output_divider(); }
+CHIP_TEST(test_clock_output_divider_rp2350, ON_RP2350) { clock_output_divider(); }
+
+static void clock_output_stands(void) {
+    const uint32_t kill = 1u << 10, enabled = by_chip(0, 1u << 28);
+    const uint32_t on_rosc = CLK_ON | by_chip(4, 5) << 5;
+    run_from_xosc();
+    mem_write32(gpout(2), on_rosc);
+    ASSERT_EQ(by_chip(6500000, 44000000), gpout_hz(2), "the ring oscillator");
+    ASSERT_EQ(on_rosc | enabled, mem_read32(gpout(2)), "ENABLED on the RP2350");
+    mem_write32(rosc(), OSC_DISABLE);
+    ASSERT_EQ(0, gpout_hz(2), "its source stands");
+    ASSERT_EQ(on_rosc, mem_read32(gpout(2)), "and it is not enabled");
+    mem_write32(rosc(), OSC_ENABLE);
+    global_cycle_count += 12;
+    power_poll();
+    mem_write32(gpout(2) + ALIAS_SET, kill | 1u << 28);
+    ASSERT_EQ(0, gpout_hz(2), "KILL");
+    ASSERT_EQ(on_rosc | kill, mem_read32(gpout(2)) & ~by_chip(1u << 28, 0), "ENABLED is not the program's");
+    mem_write32(gpout(2) + ALIAS_CLR, kill);
+    ASSERT_EQ(by_chip(6500000, 44000000), gpout_hz(2), "it goes on");
+    mem_write32(gpout(3), CLK_ON | gpout_xosc());
+    power_enter(POWER_SLEEP);
+    ASSERT_EQ(12000000, gpout_hz(3), "a sleep has no gate for it");
+    power_enter(POWER_RUN);
+    mem_write32(xosc() + 8, OSC_DORMANT_KEY);
+    ASSERT_EQ(POWER_DORMANT, power_state, "the crystal drives the processor");
+    ASSERT_EQ(0, gpout_hz(3), "and stands");
+    ASSERT_EQ(by_chip(6500000, 44000000), gpout_hz(2), "the ring oscillator does not");
+    PASS();
+}
+CHIP_TEST(test_clock_output_stands_rp2040, ON_RP2040) { clock_output_stands(); }
+CHIP_TEST(test_clock_output_stands_rp2350, ON_RP2350) { clock_output_stands(); }
 
 /* A block held in reset has its reset values: a PLL is powered down */
 static void pll_in_reset(void) {
@@ -13984,6 +15055,12 @@ static uint32_t rom_find(uint32_t lookup, uint32_t r0, uint32_t r1) {
     return cpu.r[0];
 }
 
+/* RP2350 datasheet, table 464: the letters, the chip, the version (4 for A4 silicon) */
+CHIP_TEST(test_rom_header_rp2350, ON_RP2350) {
+    ASSERT_EQ('M' | 'u' << 8 | 2 << 16 | 4 << 24, mem_read32(0x10), "the header");
+    PASS();
+}
+
 CHIP_TEST(test_rom_finds_rp2350, ON_RP2350) {
     uint32_t lookup = mem_read16(0x16);
     ASSERT_EQ(0x07CB, rom_find(lookup, 'R' | 'B' << 8, 4), "reboot");
@@ -14336,6 +15413,8 @@ CHIP_TEST(test_ssi_flash_commands, ON_RP2040) {
     ASSERT_TRUE(got[1] == 0xEF && got[2] == 0x40 && got[3] == 0x15, "W25Q16JV");
     ASSERT_TRUE(ssi_command((const uint8_t[13]){ 0x4B }, got, 13), "the unique ID comes");
     ASSERT_TRUE(!memcmp(got + 5, "PEMU01\0\1", 8), "after four dummy bytes");
+    ASSERT_TRUE(ssi_command((const uint8_t[6]){ 0x90 }, got, 6), "manufacturer and device");
+    ASSERT_TRUE(got[3] == 0 && got[4] == 0xEF && got[5] == 0x14, "after an address");
     for (int i = 0; i < 8; i++) cpu.flash[0x12345u + i] = (uint8_t)(0xA0 + i);
     ASSERT_TRUE(ssi_command((const uint8_t[12]){ 0x03, 0x01, 0x23, 0x45 }, got, 12), "data comes");
     ASSERT_TRUE(got[4] == 0xA0 && got[11] == 0xA7, "from its address");
@@ -14430,6 +15509,209 @@ CHIP_TEST(test_ssi_back_to_xip, ON_RP2040) {
     ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)) & ~8u, "ready");
     mem_write32(SSI_REG(0x08), 0);
     ASSERT_EQ(SSI_IDLE, mem_read32(SSI_REG(0x28)), "nothing is left in the FIFO");
+    PASS();
+}
+
+/* The flash interface of the RP2350 in direct mode (datasheet 12.14.5) with the
+ * W25Q32RV of the Pico 2 behind it */
+#define QMI_CSR         0x400D0000u
+#define QMI_TX          0x400D0004u
+#define QMI_RX          0x400D0008u
+#define QMI_M0          0x400D000Cu  /* TIMING, RFMT, RCMD, WFMT, WCMD, M1 after them */
+#define QMI_ATRANS      0x400D0034u
+#define QMI_XOR(reg)    ((reg) + 0x1000u)
+#define QMI_SET(reg)    ((reg) + 0x2000u)
+#define QMI_CLR(reg)    ((reg) + 0x3000u)
+#define QMI_EN          (1u << 0)
+#define QMI_BUSY        (1u << 1)
+#define QMI_ASSERT_CS0N (1u << 2)
+#define QMI_AUTO_CS0N   (1u << 6)
+#define QMI_TXFULL      (1u << 10)
+#define QMI_RXEMPTY     (1u << 16)
+#define QMI_CLKDIV(n)   ((uint32_t)(n) << 22)
+#define QMI_IDLE        (QMI_RXEMPTY | 1u << 11) /* and TXEMPTY */
+#define QMI_LEVELS      0x001F7C00u  /* both FIFOs: full, empty, level */
+#define QMI_NOPUSH      (1u << 20)
+#define QMI_16_BITS     (1u << 18)
+
+/* flash_do_cmd() of the Pico SDK: CSn by hand, a byte back for every byte sent */
+static int qmi_command(const uint8_t *tx, uint8_t *rx, int count) {
+    int sent = 0, got = 0;
+    rom_run(rom_find(mem_read16(0x16), 'E' | 'X' << 8, 4));
+    mem_write32(QMI_SET(QMI_CSR), QMI_ASSERT_CS0N);
+    mem_write32(QMI_SET(QMI_CSR), QMI_EN);
+    for (int i = 0; i < 10000 && got < count; i++) {
+        uint32_t flags = mem_read32(QMI_CSR);
+        if (!(flags & QMI_TXFULL) && sent < count) mem_write32(QMI_TX, tx[sent++]);
+        if (!(flags & QMI_RXEMPTY)) rx[got++] = (uint8_t)mem_read32(QMI_RX);
+        global_cycle_count += 10;
+    }
+    mem_write32(QMI_CLR(QMI_CSR), QMI_EN);
+    mem_write32(QMI_CLR(QMI_CSR), QMI_ASSERT_CS0N);
+    return got == count;
+}
+
+CHIP_TEST(test_qmi_flash_commands, ON_RP2350) {
+    uint8_t got[16];
+    ASSERT_TRUE(qmi_command((const uint8_t[]){ 0x9F, 0, 0, 0 }, got, 4), "the JEDEC ID comes");
+    ASSERT_TRUE(got[0] == 0 && got[1] == 0xEF && got[2] == 0x40 && got[3] == 0x16, "W25Q32RV");
+    ASSERT_TRUE(qmi_command((const uint8_t[13]){ 0x4B }, got, 13), "the unique ID comes");
+    ASSERT_TRUE(!memcmp(got + 5, "PEMU01\0\1", 8), "after four dummy bytes");
+    ASSERT_TRUE(qmi_command((const uint8_t[7]){ 0x90 }, got, 7), "manufacturer and device");
+    ASSERT_TRUE(got[3] == 0 && got[4] == 0xEF && got[5] == 0x15 && got[6] == 0xEF, "in turns");
+    ASSERT_TRUE(qmi_command((const uint8_t[6]){ 0xAB }, got, 6), "the device alone");
+    ASSERT_TRUE(got[3] == 0 && got[4] == 0x15 && got[5] == 0x15, "after three dummy bytes");
+    for (int i = 0; i < 8; i++) cpu.flash[0x212345u + i] = (uint8_t)(0xA0 + i);
+    ASSERT_TRUE(qmi_command((const uint8_t[12]){ 0x03, 0x21, 0x23, 0x45 }, got, 12), "data comes");
+    ASSERT_TRUE(got[4] == 0xA0 && got[11] == 0xA7, "from its address in the upper half of 4 MB");
+    ASSERT_TRUE(qmi_command((const uint8_t[]){ 0x35, 0 }, got, 2), "status 2");
+    ASSERT_EQ(0x02, got[1], "QE, as the chip of the Pico 2 comes");
+    ASSERT_EQ(QMI_CLKDIV(12) | QMI_IDLE, mem_read32(QMI_CSR), "off, idle and empty again");
+    PASS();
+}
+
+/* The boot ROM starts the program with the first mode that works, EBh at a
+ * third of clk_sys, and leaves a function in boot RAM that brings it back
+ * (datasheet 5.2.7, 5.4.8.14). */
+CHIP_TEST(test_qmi_modes_of_the_rom, ON_RP2350) {
+    static const uint32_t quad[5] = { 0x60007203, 0x000492A8, 0xEB, 0x1000, 0xA002 };
+    static const uint32_t serial[5] = { 0x6000720C, 0x00001000, 0x03, 0x1000, 0xA002 };
+    const uint32_t lookup = mem_read16(0x16);
+    ASSERT_EQ(QMI_CLKDIV(3) | QMI_IDLE, mem_read32(QMI_CSR), "the divisor is that of direct mode too");
+    for (int i = 0; i < 10; i++) ASSERT_EQ(quad[i % 5], mem_read32(QMI_M0 + 4u * i), "a window at the start");
+    for (int i = 0; i < 8; i++)
+        ASSERT_EQ(0x04000000u | (i % 4) * 0x400u, mem_read32(QMI_ATRANS + 4u * i), "no translation");
+
+    for (int turn = 0; turn < 2; turn++) {
+        mem_write32(QMI_CSR, QMI_CLKDIV(30) | QMI_EN | QMI_ASSERT_CS0N);
+        ASSERT_TRUE(rom_run(rom_find(lookup, turn ? 'C' | 'X' << 8 : 'E' | 'X' << 8, 4)), "the call returns");
+        ASSERT_EQ(QMI_CLKDIV(12) | QMI_IDLE, mem_read32(QMI_CSR), "direct mode is off, CSn is high");
+        for (int i = 0; i < 10; i++) ASSERT_EQ(serial[i % 5], mem_read32(QMI_M0 + 4u * i), "a serial window");
+        if (turn) {
+            cpu.r[0] = 3;
+            cpu.r[1] = 3;
+            uint32_t select = rom_find(lookup, 'X' | 'M' << 8, 4);
+            cpu.r[0] = 3;
+            cpu.r[1] = 3;
+            ASSERT_TRUE(rom_run(select), "flash_select_xip_read_mode");
+        } else {
+            for (uint32_t i = 0; i < 256; i += 4) mem_write32(RAM_BASE + 0x1000 + i, mem_read32(0x400E0000u + i));
+            ASSERT_TRUE(rom_run(RAM_BASE + 0x1000), "the function in boot RAM, from a copy");
+        }
+        ASSERT_EQ(QMI_CLKDIV(3) | QMI_IDLE, mem_read32(QMI_CSR), "the divisor of the start");
+        for (int i = 0; i < 10; i++) ASSERT_EQ(quad[i % 5], mem_read32(QMI_M0 + 4u * i), "a window of the start");
+    }
+    PASS();
+}
+
+/* A frame takes its bits, BUSY half a clock more; it begins with something to
+ * send and room for the answer. */
+CHIP_TEST(test_qmi_frames, ON_RP2350) {
+    mem_write32(QMI_CSR, QMI_CLKDIV(6) | QMI_ASSERT_CS0N);
+    mem_write32(QMI_TX, 0x9F | QMI_NOPUSH);
+    global_cycle_count += 1000;
+    ASSERT_EQ(QMI_CLKDIV(6) | QMI_ASSERT_CS0N | QMI_RXEMPTY | 1u << 12, mem_read32(QMI_CSR), "it waits for EN");
+    mem_write32(QMI_XOR(QMI_CSR), QMI_EN);
+    for (int i = 0; i < 6; i++) mem_write32(QMI_TX, i);
+    ASSERT_EQ(QMI_RXEMPTY | QMI_TXFULL | 4u << 12, mem_read32(QMI_CSR) & QMI_LEVELS, "one goes, four wait, two are lost");
+    global_cycle_count += 95;
+    ASSERT_EQ(QMI_RXEMPTY | 3u << 12, mem_read32(QMI_CSR) & QMI_LEVELS, "a byte takes 48 cycles");
+    global_cycle_count += 1;
+    ASSERT_EQ(1u << 18 | 2u << 12, mem_read32(QMI_CSR) & QMI_LEVELS, "NOPUSH: only the second one came back");
+    ASSERT_EQ(0xEF, mem_read32(QMI_RX), "the manufacturer");
+    global_cycle_count += 3 * 48 - 1;
+    ASSERT_TRUE(mem_read32(QMI_CSR) & QMI_BUSY, "the last one is on its way");
+    global_cycle_count += 1;
+    ASSERT_EQ(3u << 18 | 1u << 11, mem_read32(QMI_CSR) & QMI_LEVELS, "all are here");
+    global_cycle_count += 2;
+    ASSERT_TRUE(mem_read32(QMI_CSR) & QMI_BUSY, "half a clock more");
+    global_cycle_count += 1;
+    ASSERT_EQ(0, mem_read32(QMI_CSR) & QMI_BUSY, "then it is done");
+    ASSERT_EQ(0x40, mem_read32(QMI_RX), "the type");
+    ASSERT_EQ(0x16, mem_read32(QMI_RX), "the size");
+    ASSERT_EQ(0, mem_read32(QMI_RX), "nothing follows");
+    ASSERT_EQ(QMI_IDLE, mem_read32(QMI_CSR) & QMI_LEVELS, "empty");
+
+    /* The interface waits when four words are not read. */
+    for (int i = 0; i < 4; i++) mem_write32(QMI_TX, 0);
+    global_cycle_count += 4 * 48;
+    for (int i = 0; i < 2; i++) mem_write32(QMI_TX, 0);
+    global_cycle_count += 5000;
+    ASSERT_EQ(4u << 18 | 1u << 17 | 2u << 12, mem_read32(QMI_CSR) & QMI_LEVELS, "full, two wait");
+    ASSERT_TRUE(mem_read32(QMI_CSR) & QMI_BUSY, "and it is busy all the time");
+    (void)mem_read32(QMI_RX);
+    global_cycle_count += 47;
+    ASSERT_EQ(3u << 18, mem_read32(QMI_CSR) & 7u << 18, "the next one goes when one is read");
+    global_cycle_count += 1;
+    ASSERT_EQ(4u << 18, mem_read32(QMI_CSR) & 7u << 18, "and takes its time");
+    PASS();
+}
+
+/* 16 bits: the low byte first, both ways. The divisor 0 is 256. */
+CHIP_TEST(test_qmi_16_bits, ON_RP2350) {
+    for (int i = 0; i < 4; i++) cpu.flash[0x123456u + i] = (uint8_t)(0xB0 + i);
+    mem_write32(QMI_CSR, QMI_CLKDIV(0) | QMI_ASSERT_CS0N | QMI_EN);
+    mem_write32(QMI_TX, 0x1203 | QMI_16_BITS | QMI_NOPUSH);
+    mem_write32(QMI_TX, 0x5634 | QMI_16_BITS | QMI_NOPUSH);
+    mem_write32(QMI_TX, QMI_16_BITS);
+    mem_write32(QMI_TX, 0);
+    global_cycle_count += 48 * 256 - 1;
+    ASSERT_EQ(0, mem_read32(QMI_CSR) & 7u << 18, "16 clocks each");
+    global_cycle_count += 1;
+    ASSERT_EQ(0xB1B0, mem_read32(QMI_RX), "two bytes of the flash");
+    global_cycle_count += 8 * 256;
+    ASSERT_EQ(0xB2, mem_read32(QMI_RX), "and one");
+    PASS();
+}
+
+/* A command of the flash ends when CSn goes high: by hand, with the end of
+ * BUSY, by the override of its pin. */
+CHIP_TEST(test_qmi_chip_select, ON_RP2350) {
+    const uint32_t ss_ctrl = 0x4003001Cu;
+    static const uint8_t jedec[4] = { 0x9F, 0, 0, 0 }, answer[4] = { 0, 0xEF, 0x40, 0x16 };
+    mem_write32(QMI_CSR, QMI_CLKDIV(6) | QMI_AUTO_CS0N | QMI_EN);
+    for (int turn = 0; turn < 3; turn++) {
+        for (int i = 0; i < 4; i++) mem_write32(QMI_TX, jedec[i]);
+        global_cycle_count += 4 * 48 + 3;
+        for (int i = 0; i < 4; i++) ASSERT_EQ(answer[i], mem_read32(QMI_RX), "a command of its own");
+    }
+    mem_write32(QMI_TX, 0x9F);
+    global_cycle_count += 48 + 2;
+    mem_write32(QMI_TX, 0);
+    global_cycle_count += 48;
+    (void)mem_read32(QMI_RX);
+    ASSERT_EQ(0xEF, mem_read32(QMI_RX), "the next byte came before BUSY fell");
+    global_cycle_count += 1000;
+    mem_write32(QMI_TX, 0);
+    global_cycle_count += 1000;
+    ASSERT_EQ(0, mem_read32(QMI_RX), "this one is a new command");
+
+    mem_write32(QMI_CSR, QMI_CLKDIV(6) | QMI_EN);
+    mem_write32(QMI_TX, 0x9F | QMI_NOPUSH);
+    mem_write32(QMI_TX, 0);
+    global_cycle_count += 1000;
+    ASSERT_EQ(0, mem_read32(QMI_RX), "nobody is selected");
+    mem_write32(ss_ctrl, 2u << 12);
+    mem_write32(QMI_TX, 0x9F | QMI_NOPUSH);
+    mem_write32(QMI_TX, 0);
+    global_cycle_count += 1000;
+    ASSERT_EQ(0xEF, mem_read32(QMI_RX), "OUTOVER of the pin selects the flash");
+    mem_write32(ss_ctrl, 0);
+    PASS();
+}
+
+/* The FIFOs of direct mode on the fast bus (datasheet 4.4.6) */
+CHIP_TEST(test_qmi_fifos_of_xip_aux, ON_RP2350) {
+    mem_write32(QMI_CSR, QMI_CLKDIV(3) | QMI_ASSERT_CS0N | QMI_EN);
+    mem_write32(0x50500004u, 0x9F | QMI_NOPUSH);
+    for (int i = 0; i < 3; i++) mem_write32(0x50500004u, 0);
+    global_cycle_count += 4 * 24;
+    ASSERT_EQ(3u << 18, mem_read32(QMI_CSR) & 7u << 18, "three bytes came back");
+    ASSERT_EQ(0xEF, mem_read32(0x50500008u), "the manufacturer");
+    ASSERT_EQ(0x40, mem_read32(QMI_RX), "from the same FIFO");
+    ASSERT_EQ(0x16, mem_read32(0x50500008u), "the size");
+    mem_write32(QMI_CLR(QMI_RX), 0);
+    ASSERT_EQ(QMI_IDLE, mem_read32(QMI_CSR) & QMI_LEVELS, "nothing is left");
     PASS();
 }
 
@@ -15464,7 +16746,6 @@ int main(void) {
     RUN_TEST(test_pio_instr_mem_readback);
     RUN_TEST(test_pio_sm_register_readback);
     RUN_TEST(test_pio_ctrl_enable);
-    RUN_TEST(test_pio_dbg_cfginfo);
     RUN_TEST(test_pio1_independent);
     RUN_TEST(test_pio_irq_write_clear);
     RUN_TEST(test_pio_tx_rx_fifo_stubs);
@@ -15493,18 +16774,65 @@ int main(void) {
     RUN_TEST(test_pio_sideset_plain);
     RUN_TEST(test_pio_sideset_opt);
     RUN_TEST(test_pio_delay_burn);
-    RUN_TEST(test_pio_autopull_refill);
     RUN_TEST(test_pio_wait_irq);
     END_CATEGORY("PIO Execution");
 
     BEGIN_CATEGORY("PIO Clock Division");
     RUN_TEST(test_pio_clkdiv_default_runs_every_cycle);
-    RUN_TEST(test_pio_clkdiv_divide_by_2);
-    RUN_TEST(test_pio_clkdiv_fractional);
-    RUN_TEST(test_pio_clkdiv_restart_resets_accumulator);
-    RUN_TEST(test_pio_sm_restart_clears_clkdiv_acc);
-    RUN_TEST(test_pio_force_exec_bypasses_clkdiv);
     END_CATEGORY("PIO Clock Division");
+
+    BEGIN_CATEGORY("PIO Cycle by Cycle");
+    RUN_TEST(test_pio_flag_wakes_all_who_wait_rp2040);
+    RUN_TEST(test_pio_flag_wakes_all_who_wait_rp2350);
+    RUN_TEST(test_pio_flag_set_and_cleared_at_once_rp2040);
+    RUN_TEST(test_pio_flag_set_and_cleared_at_once_rp2350);
+    RUN_TEST(test_pio_irq_wait_cycles_rp2040);
+    RUN_TEST(test_pio_irq_wait_cycles_rp2350);
+    RUN_TEST(test_pio_who_writes_a_pin_rp2040);
+    RUN_TEST(test_pio_who_writes_a_pin_rp2350);
+    RUN_TEST(test_pio_exec_in_the_next_cycle_rp2040);
+    RUN_TEST(test_pio_exec_in_the_next_cycle_rp2350);
+    RUN_TEST(test_pio_out_exec_rp2040);
+    RUN_TEST(test_pio_out_exec_rp2350);
+    RUN_TEST(test_pio_autopull_cycles_rp2040);
+    RUN_TEST(test_pio_autopull_cycles_rp2350);
+    RUN_TEST(test_pio_autopull_between_outs_rp2040);
+    RUN_TEST(test_pio_autopull_between_outs_rp2350);
+    RUN_TEST(test_pio_pull_beside_autopull_rp2040);
+    RUN_TEST(test_pio_pull_beside_autopull_rp2350);
+    RUN_TEST(test_pio_push_to_a_full_fifo_rp2040);
+    RUN_TEST(test_pio_push_to_a_full_fifo_rp2350);
+    RUN_TEST(test_pio_mov_status_rp2040);
+    RUN_TEST(test_pio_mov_status_rp2350);
+    RUN_TEST(test_pio_clock_divider_rp2040);
+    RUN_TEST(test_pio_clock_divider_rp2350);
+    RUN_TEST(test_pio_clock_divider_runs_free_rp2040);
+    RUN_TEST(test_pio_clock_divider_runs_free_rp2350);
+    RUN_TEST(test_pio_pins_wrap_after_31_rp2040);
+    RUN_TEST(test_pio_pins_wrap_after_31_rp2350);
+    RUN_TEST(test_pio_registers_after_a_reset_rp2040);
+    RUN_TEST(test_pio_registers_after_a_reset_rp2350);
+    RUN_TEST(test_pio_outputs_of_its_own_rp2040);
+    RUN_TEST(test_pio_outputs_of_its_own_rp2350);
+    RUN_TEST(test_pio_sticky_outputs_rp2040);
+    RUN_TEST(test_pio_sticky_outputs_rp2350);
+    RUN_TEST(test_pio_inline_out_enable_rp2040);
+    RUN_TEST(test_pio_inline_out_enable_rp2350);
+    RUN_TEST(test_pio_forced_instructions_rp2040);
+    RUN_TEST(test_pio_forced_instructions_rp2350);
+    RUN_TEST(test_pio_drain_empties_the_osr_rp2040);
+    RUN_TEST(test_pio_drain_empties_the_osr_rp2350);
+    RUN_TEST(test_pio_ctrl_of_the_neighbours_rp2040);
+    RUN_TEST(test_pio_ctrl_of_the_neighbours_rp2350);
+    RUN_TEST(test_pio_fifos_flushed_by_a_join_rp2040);
+    RUN_TEST(test_pio_fifos_flushed_by_a_join_rp2350);
+    RUN_TEST(test_pio_flags_of_the_neighbours_rp2350);
+    RUN_TEST(test_pio_status_of_a_flag_rp2350);
+    RUN_TEST(test_pio_rx_fifo_as_registers_rp2350);
+    RUN_TEST(test_pio_in_count_and_jmppin_rp2350);
+    RUN_TEST(test_pio_gpiobase_rp2350);
+    RUN_TEST(test_pio_mov_pindirs_rp2350);
+    END_CATEGORY("PIO Cycle by Cycle");
 
     BEGIN_CATEGORY("SRAM Aliasing");
     RUN_TEST(test_sram_alias_write_read);
@@ -15631,6 +16959,7 @@ int main(void) {
     RUN_TEST(test_pio_rest_wakes_on_pins_and_flags);
     RUN_TEST(test_pio_forced_out_of_irq_wait);
     RUN_TEST(test_pio_counting_loops);
+    RUN_TEST(test_pio_quiet_rounds);
     RUN_TEST(test_pio_quiet_time_rp2040);
     RUN_TEST(test_pio_quiet_time_rp2350);
     RUN_TEST(test_pio_servo_pulse_at_once);
@@ -15901,6 +17230,24 @@ int main(void) {
     RUN_TEST(test_frequency_counter_status_rp2350);
     RUN_TEST(test_clock_generators_off_rp2040);
     RUN_TEST(test_clock_generators_off_rp2350);
+    RUN_TEST(test_clocks_at_the_start_rp2040);
+    RUN_TEST(test_clocks_at_the_start_rp2350);
+    RUN_TEST(test_ring_oscillator_frequency_rp2040);
+    RUN_TEST(test_ring_oscillator_frequency_rp2350);
+    RUN_TEST(test_clk_sys_on_a_stopped_oscillator_rp2040);
+    RUN_TEST(test_clk_sys_on_a_stopped_oscillator_rp2350);
+    RUN_TEST(test_pll_without_its_dividers_rp2040);
+    RUN_TEST(test_pll_without_its_dividers_rp2350);
+    RUN_TEST(test_pll_without_the_crystal_rp2040);
+    RUN_TEST(test_pll_without_the_crystal_rp2350);
+    RUN_TEST(test_clock_output_sources_rp2040);
+    RUN_TEST(test_clock_output_sources_rp2350);
+    RUN_TEST(test_clock_divider_registers_rp2040);
+    RUN_TEST(test_clock_divider_registers_rp2350);
+    RUN_TEST(test_clock_output_divider_rp2040);
+    RUN_TEST(test_clock_output_divider_rp2350);
+    RUN_TEST(test_clock_output_stands_rp2040);
+    RUN_TEST(test_clock_output_stands_rp2350);
     RUN_TEST(test_pll_in_reset_rp2040);
     RUN_TEST(test_pll_in_reset_rp2350);
     RUN_TEST(test_dormant_wake_registers_rp2040);
@@ -15928,6 +17275,7 @@ int main(void) {
     RUN_TEST(test_use_of_the_clocks_rp2350);
     RUN_TEST(test_use_of_a_dormant_chip);
     RUN_TEST(test_use_of_a_chip_powered_down);
+    RUN_TEST(test_rom_header_rp2350);
     RUN_TEST(test_rom_finds_rp2350);
     RUN_TEST(test_rom_usb_boot);
     RUN_TEST(test_rom_float_tables);
@@ -15939,6 +17287,12 @@ int main(void) {
     RUN_TEST(test_ssi_eeprom_read);
     RUN_TEST(test_ssi_transfers_are_commands);
     RUN_TEST(test_ssi_back_to_xip);
+    RUN_TEST(test_qmi_flash_commands);
+    RUN_TEST(test_qmi_modes_of_the_rom);
+    RUN_TEST(test_qmi_frames);
+    RUN_TEST(test_qmi_16_bits);
+    RUN_TEST(test_qmi_chip_select);
+    RUN_TEST(test_qmi_fifos_of_xip_aux);
     RUN_TEST(test_even_address_rp2040);
     RUN_TEST(test_even_address_rp2350);
     RUN_TEST(test_sensor_needs_its_bias_rp2040);

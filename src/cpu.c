@@ -2271,6 +2271,8 @@ void cpu_leave_live(void) {
     live_core = -1;
 }
 
+uint64_t cpu_instruction_id(void) { return (uint64_t)get_active_core() << 32 | cpu.step_count; }
+
 /* Host-poll hook for the WFI/WFE fast-forward path (see emulator.h).
  * Set by the owner (main.c cooperative loop); NULL in threaded mode. */
 void (*picoemu_ff_poll_hook)(void) = NULL;

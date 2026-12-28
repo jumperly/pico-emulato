@@ -15,13 +15,10 @@
 #ifdef __EMSCRIPTEN__
 /* A host-side ring captures every SIO/PIO output or output-enable edge in
  * emulated-cycle order. Input stimulus is deliberately not emitted. */
-extern void picoemu_bridge_gpio_changed(uint32_t old_out, uint32_t old_oe,
-                                         uint32_t new_out, uint32_t new_oe);
-#define PICOEMU_BRIDGE_GPIO(old_out, old_oe) \
-    picoemu_bridge_gpio_changed((old_out), (old_oe), \
-                                gpio_state.gpio_out, gpio_state.gpio_oe)
+extern void picoemu_bridge_gpio_changed(void);
+#define PICOEMU_BRIDGE_GPIO() picoemu_bridge_gpio_changed()
 #else
-#define PICOEMU_BRIDGE_GPIO(old_out, old_oe) ((void)(old_out), (void)(old_oe))
+#define PICOEMU_BRIDGE_GPIO() ((void)0)
 #endif
 
 /* pico-eth (W5500-EVB-Pico) GPIO hook. w5500.c is always linked into
@@ -66,8 +63,13 @@ static uint32_t gpio_driven_mask = 0;
 #define PADS_PDE  (1u << 2)
 #define PADS_PUE  (1u << 3)
 #define PADS_IE   (1u << 6)
+#define PADS_OD   (1u << 7)
 #define PADS_ISO  (1u << 8)
 static uint64_t gpio_input_on;
+
+/* Pads whose output is off, whatever wants to drive them (PADS.OD), and those
+ * of the RP2350 that ISO keeps as they are. */
+static uint64_t gpio_output_off, gpio_iso;
 
 /* Pins with a level from outside (the host, a board, a slave on the line) and
  * that level; the others stand where the pull of their pad holds them. */
@@ -82,6 +84,28 @@ static uint64_t gpio_seen;
 static int gpio_isolated;
 void gpio_isolate(void) { gpio_isolated = 1; }
 
+/* GPIOx_CTRL.FUNCSEL gives a pin to one peripheral, whose level and output
+ * enable reach the pad. The SIO has the registers in gpio_state, and each block
+ * of the PIO its own: "a 32-bit register for the output levels of each GPIO it
+ * can drive, and another register for the output enables" (RP2040 datasheet
+ * 3.5.6, RP2350 11.5.6), here with a bit for each GPIO of the chip. The others
+ * have none here: with a circuit around the chip its host drives their pins
+ * (gpio_set_wired), and on the bare core these, and those nobody has, are the
+ * SIO's. */
+static uint64_t gpio_by_sio, gpio_by_pio[PIO_NUM_BLOCKS];
+static uint64_t gpio_pio_out[PIO_NUM_BLOCKS], gpio_pio_oe[PIO_NUM_BLOCKS];
+
+static uint64_t gpio_signal(uint64_t sio, const uint64_t pio[PIO_NUM_BLOCKS]) {
+    uint64_t pins = gpio_wired ? gpio_by_sio : ~(gpio_by_pio[0] | gpio_by_pio[1] | gpio_by_pio[2]);
+    return (sio & pins) | (pio[0] & gpio_by_pio[0]) | (pio[1] & gpio_by_pio[1]) | (pio[2] & gpio_by_pio[2]);
+}
+static uint64_t gpio_signal_out(void) {
+    return gpio_signal(gpio_state.gpio_out | (uint64_t)gpio_state.gpio_out_hi << 32, gpio_pio_out);
+}
+static uint64_t gpio_signal_oe(void) {
+    return gpio_signal(gpio_state.gpio_oe | (uint64_t)gpio_state.gpio_oe_hi << 32, gpio_pio_oe);
+}
+
 /* GPIOx_CTRL stands between a pad and what uses it: OUTOVER, OEOVER, INOVER
  * and IRQOVER invert a signal (1) or hold it low (2) or high (3). One set of
  * masks for each of the four (RP2040 datasheet 2.19.6.1, RP2350 9.11.1). */
@@ -92,9 +116,13 @@ static uint64_t gpio_override(uint64_t signal, int kind) {
     return ((signal ^ gpio_over[kind].invert) & ~gpio_over[kind].low) | gpio_over[kind].high;
 }
 
-static void gpio_read_overrides(uint32_t pin) {
+static void gpio_read_ctrl(uint32_t pin) {
     static const uint8_t field[2][OVERRIDES] = { { 8, 12, 16, 28 }, { 12, 14, 16, 28 } };
     const uint64_t bit = 1ull << pin;
+    const uint32_t function = gpio_state.pins[pin].ctrl & 0x1Fu;
+    gpio_by_sio = function == GPIO_FUNC_SIO ? gpio_by_sio | bit : gpio_by_sio & ~bit;
+    for (uint32_t b = 0; b < (membus_rp2350_mode ? PIO_NUM_BLOCKS : 2u); b++)
+        gpio_by_pio[b] = function == GPIO_FUNC_PIO0 + b ? gpio_by_pio[b] | bit : gpio_by_pio[b] & ~bit;
     for (int kind = 0; kind < OVERRIDES; kind++) {
         uint32_t how = gpio_state.pins[pin].ctrl >> field[membus_rp2350_mode != 0][kind] & 3u;
         gpio_over[kind].invert = how == 1 ? gpio_over[kind].invert | bit : gpio_over[kind].invert & ~bit;
@@ -104,12 +132,9 @@ static void gpio_read_overrides(uint32_t pin) {
 }
 
 /* What the chip puts on its pads, and the pads it drives. */
-static uint64_t gpio_pad_out(void) {
-    return gpio_override(gpio_state.gpio_out | (uint64_t)gpio_state.gpio_out_hi << 32, OVER_OUT);
-}
+static uint64_t gpio_pad_out(void) { return gpio_override(gpio_signal_out(), OVER_OUT); }
 static uint64_t gpio_pad_oe(void) {
-    return gpio_override(gpio_state.gpio_oe | (uint64_t)gpio_state.gpio_oe_hi << 32, OVER_OE) &
-           ~(uint64_t)gpio_driven_mask;
+    return gpio_override(gpio_signal_oe(), OVER_OE) & ~gpio_output_off & ~(uint64_t)gpio_driven_mask;
 }
 
 static void gpio_put_in(uint32_t pin, uint32_t level) {
@@ -158,10 +183,13 @@ static void gpio_outputs_changed(uint64_t out, uint64_t oe) {
 }
 
 static void gpio_pad_changed(uint32_t pin) {
+    const uint64_t bit = 1ull << pin, out = gpio_pad_out(), oe = gpio_pad_oe();
     uint32_t pad = gpio_state.pads[pin];
-    if (membus_rp2350_mode && (pad & PADS_ISO)) return;
-    uint64_t bit = 1ull << pin;
+    gpio_iso = membus_rp2350_mode && (pad & PADS_ISO) ? gpio_iso | bit : gpio_iso & ~bit;
+    if (gpio_iso & bit) return;
     gpio_input_on = pad & PADS_IE ? gpio_input_on | bit : gpio_input_on & ~bit;
+    gpio_output_off = pad & PADS_OD ? gpio_output_off | bit : gpio_output_off & ~bit;
+    gpio_outputs_changed(out, oe);
     gpio_undriven(pin);
 }
 
@@ -189,12 +217,15 @@ static uint64_t gpio_inputs(void) {
     return gpio_override(in & gpio_input_on, OVER_IN);
 }
 
-/* What the interrupt logic takes from them: the same with IRQOVER. The RP2040
- * has GPIO 0-29; RP2350 mode keeps all 48 pins (the RP2350B; the emulator does
- * not tell the A package apart). */
+/* The RP2040 has GPIO 0-29; RP2350 mode keeps all 48 pins (the RP2350B; the
+ * emulator does not tell the A package apart). */
+static uint64_t gpio_exist(void) { return (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u; }
+
+uint64_t gpio_input_levels(void) { return gpio_inputs() & gpio_exist(); }
+
+/* What the interrupt logic takes from them: the same with IRQOVER. */
 static uint64_t gpio_buffered(void) {
-    uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
-    return gpio_override(gpio_pads() & gpio_input_on, OVER_IRQ) & exist;
+    return gpio_override(gpio_pads() & gpio_input_on, OVER_IRQ) & gpio_exist();
 }
 
 void gpio_set_wired(int wired) {
@@ -223,12 +254,15 @@ void gpio_init(void) {
 
 /* Reset GPIO to power-on defaults */
 void gpio_reset(void) {
-    const uint64_t input_on = gpio_input_on, given = gpio_given, outside = gpio_outside;
+    const uint64_t input_on = gpio_input_on, output_off = gpio_output_off;
+    const uint64_t given = gpio_given, outside = gpio_outside;
     const uint32_t in = gpio_effective_pins(), in_hi = gpio_state.gpio_in_hi;
     const int isolated = gpio_isolated;
     gpio_isolated = 0;
     memset(&gpio_state, 0, sizeof(gpio_state_t));
     memset(gpio_over, 0, sizeof(gpio_over));
+    memset(gpio_by_pio, 0, sizeof(gpio_by_pio));
+    gpio_by_sio = gpio_output_off = gpio_iso = 0;
     gpio_driven_mask = 0;
     gpio_given = gpio_outside = gpio_seen = 0;
     gpio_bank0_line[0] = gpio_bank0_line[1] = 0;
@@ -248,6 +282,7 @@ void gpio_reset(void) {
     }
     if (isolated) {
         gpio_input_on = input_on;
+        gpio_output_off = output_off;
         gpio_given = given;
         gpio_outside = outside;
         gpio_state.gpio_in = in;
@@ -283,8 +318,7 @@ static inline uint32_t gpio_nibble_spread(uint32_t b) {
 static void gpio_refresh_levels(void) {
     uint64_t pins = gpio_buffered();
     if (membus_rp2350_mode && membus_rp2350_periph) rp2350_pins_are(membus_rp2350_periph, pins);
-    uint64_t changed = pins ^ gpio_seen;
-    uint64_t exist = (1ull << (membus_rp2350_mode ? NUM_GPIO_PINS : 30)) - 1u;
+    uint64_t changed = pins ^ gpio_seen, exist = gpio_exist();
     gpio_seen = pins;
     for (int reg = 0; reg < 6; reg++) {
         uint32_t v = (uint32_t)(pins >> (reg * 8)) & 0xFFu;
@@ -402,12 +436,13 @@ uint32_t gpio_effective_pins(void) { return (uint32_t)gpio_pads(); }
  * OETOPAD 13, INFROMPAD 17, and on RP2040 the other side of the overrides,
  * OUTFROMPERI 8, OEFROMPERI 12, INTOPERI 19. The bits of the interrupt stay 0. */
 static uint32_t gpio_status(uint32_t pin) {
-    uint32_t out = (uint32_t)(gpio_pad_out() >> pin) & 1u, oe = (uint32_t)(gpio_pad_oe() >> pin) & 1u;
+    const uint64_t out = gpio_signal_out(), oe = gpio_signal_oe();
     uint32_t in = pin < 32 ? gpio_state.gpio_in >> pin : gpio_state.gpio_in_hi >> (pin - 32);
     in &= (uint32_t)(gpio_input_on >> pin) & 1u;
-    uint32_t status = out << 9 | oe << 13 | in << 17;
+    uint32_t status = (uint32_t)(gpio_override(out, OVER_OUT) >> pin & 1u) << 9 |
+                      (uint32_t)(gpio_override(oe, OVER_OE) >> pin & 1u) << 13 | in << 17;
     if (membus_rp2350_mode) return status;
-    return status | (gpio_state.gpio_out >> pin & 1u) << 8 | (gpio_state.gpio_oe >> pin & 1u) << 12 |
+    return status | (uint32_t)(out >> pin & 1u) << 8 | (uint32_t)(oe >> pin & 1u) << 12 |
            (uint32_t)gpio_input_level((uint8_t)pin) << 19;
 }
 
@@ -509,7 +544,7 @@ uint32_t gpio_read32(uint32_t addr) {
      * active base so RP2350 gpio_set_function writes land (membus
      * routes via gpio_bus_match with the same active base). */
     uint32_t pads_base = membus_rp2350_mode ? 0x40038000u : PADS_BANK0_BASE;
-    uint32_t pads_size = membus_rp2350_mode ? 0xC0u : 0x80u;
+    uint32_t pads_size = membus_rp2350_mode ? 0xCCu : 0x80u;
     if ((addr >= pads_base && addr < pads_base + pads_size) ||
         (addr >= pads_base + REG_ALIAS_XOR_BITS && addr < pads_base + REG_ALIAS_XOR_BITS + pads_size) ||
         (addr >= pads_base + REG_ALIAS_SET_BITS && addr < pads_base + REG_ALIAS_SET_BITS + pads_size) ||
@@ -539,14 +574,45 @@ uint32_t gpio_read32(uint32_t addr) {
     return 0x00000000;
 }
 
+/* pico-eth CSn/RSTn watch: firmware bit-bangs these via OUT with OE set
+ * (gpio_set_dir OUT + gpio_put), so the effective level is the driven level.
+ * pico-w6300 has them on GPIO 16 and 22. */
+static void gpio_tell_boards(void) {
+    if (w5500_board_enabled()) {
+        uint32_t eff = gpio_effective_pins();
+        w5500_board_gpio_write(17, (eff >> 17) & 1u);
+        w5500_board_gpio_write(20, (eff >> 20) & 1u);
+    }
+    if (w6300_board_enabled()) {
+        uint32_t eff = gpio_effective_pins();
+        w6300_board_gpio_write(16, (eff >> 16) & 1u);
+        w6300_board_gpio_write(22, (eff >> 22) & 1u);
+    }
+}
+
+void gpio_pio_drives(int pio_num, uint64_t out, uint64_t oe) {
+    const uint64_t pad_out = gpio_pad_out(), pad_oe = gpio_pad_oe();
+    gpio_pio_out[pio_num] = out;
+    gpio_pio_oe[pio_num] = oe;
+    if (gpio_pad_out() == pad_out && gpio_pad_oe() == pad_oe) return;
+    gpio_outputs_changed(pad_out, pad_oe);
+    gpio_check_irq();
+    PICOEMU_BRIDGE_GPIO();
+    gpio_tell_boards();
+}
+
+void gpio_drivers(uint64_t *out, uint64_t *oe, uint64_t *isolated) {
+    *out = gpio_pad_out();
+    *oe = gpio_pad_oe();
+    *isolated = gpio_iso;
+}
+
 /* Write to GPIO register space */
 void gpio_write32(uint32_t addr, uint32_t val) {
-    pio_touch();  /* the PIO shares the output latches */
     /* SIO GPIO registers (fast access with atomic operations) */
     if (addr >= SIO_BASE_GPIO && addr < SIO_BASE_GPIO + 0x100) {
         uint32_t old_pins = gpio_effective_pins();
         uint32_t old_out = gpio_state.gpio_out;
-        uint32_t old_oe = gpio_state.gpio_oe;
         const uint64_t pad_out = gpio_pad_out(), pad_oe = gpio_pad_oe();
         switch (addr) {
             case SIO_GPIO_OUT:
@@ -614,20 +680,8 @@ void gpio_write32(uint32_t addr, uint32_t val) {
          * board keeps no extra ACKs. */
         i2c_bb_observe(old_pins, gpio_effective_pins());
         gpio_check_irq();
-        /* pico-eth CSn/RSTn watch: firmware bit-bangs these via OUT with
-         * OE set (gpio_set_dir OUT + gpio_put), so the effective level
-         * is the driven level. */
-        if (w5500_board_enabled()) {
-            uint32_t eff = gpio_effective_pins();
-            w5500_board_gpio_write(17, (eff >> 17) & 1u);
-            w5500_board_gpio_write(20, (eff >> 20) & 1u);
-        }
-        if (w6300_board_enabled()) {
-            uint32_t eff = gpio_effective_pins();
-            w6300_board_gpio_write(16, (eff >> 16) & 1u);
-            w6300_board_gpio_write(22, (eff >> 22) & 1u);
-        }
-        PICOEMU_BRIDGE_GPIO(old_out, old_oe);
+        gpio_tell_boards();
+        PICOEMU_BRIDGE_GPIO();
         return;
     }
 
@@ -718,20 +772,20 @@ void gpio_write32(uint32_t addr, uint32_t val) {
                     /* Store full CTRL (FUNCSEL + overrides) */
                     uint32_t *ctrl = &gpio_state.pins[pin].ctrl;
                     const uint32_t old_ctrl = *ctrl;
+                    const uint64_t pad_out = gpio_pad_out(), pad_oe = gpio_pad_oe();
                     switch (ctrl_alias) {
                     case REG_ALIAS_SET_BITS: *ctrl |= val; break;
                     case REG_ALIAS_CLR_BITS: *ctrl &= ~val; break;
                     case REG_ALIAS_XOR_BITS: *ctrl ^= val; break;
                     default:                 *ctrl = val; break;
                     }
-                    if ((old_ctrl ^ *ctrl) & ~0x1Fu) {
-                        const uint64_t pad_out = gpio_pad_out(), pad_oe = gpio_pad_oe();
-                        gpio_read_overrides(pin);
+                    if (old_ctrl != *ctrl) {
+                        gpio_read_ctrl(pin);
                         gpio_outputs_changed(pad_out, pad_oe);
                         gpio_check_irq();
-                        pwm_input_changed((uint8_t)pin);
+                        if ((old_ctrl ^ *ctrl) & ~0x1Fu) pwm_input_changed((uint8_t)pin);
                     }
-                    PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
+                    PICOEMU_BRIDGE_GPIO();
 #ifdef __EMSCRIPTEN__
                     extern void picoemu_bridge_pwm_changed(void);
                     picoemu_bridge_pwm_changed();
@@ -746,7 +800,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
      * per chip, same as the read path above) ===== */
     /* Handle all 4 alias regions: 0x0000, 0x1000, 0x2000, 0x3000 */
     uint32_t wpads_base = membus_rp2350_mode ? 0x40038000u : PADS_BANK0_BASE;
-    uint32_t wpads_size = membus_rp2350_mode ? 0xC0u : 0x80u;
+    uint32_t wpads_size = membus_rp2350_mode ? 0xCCu : 0x80u;
     if ((addr >= wpads_base && addr < wpads_base + wpads_size) ||
         (addr >= wpads_base + REG_ALIAS_XOR_BITS && addr < wpads_base + REG_ALIAS_XOR_BITS + wpads_size) ||
         (addr >= wpads_base + REG_ALIAS_SET_BITS && addr < wpads_base + REG_ALIAS_SET_BITS + wpads_size) ||
@@ -791,7 +845,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
             }
             gpio_pad_changed(pin_idx);
             gpio_check_irq();
-            PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
+            PICOEMU_BRIDGE_GPIO();
 #ifdef __EMSCRIPTEN__
             extern void picoemu_bridge_pwm_changed(void);
             picoemu_bridge_pwm_changed();
@@ -809,7 +863,7 @@ void gpio_write32(uint32_t addr, uint32_t val) {
     }
 }
 
-/* Helper functions for GPIO pin operations */
+/* Helper functions for GPIO pin operations: the registers of the SIO */
 
 void gpio_set_pin(uint8_t pin, uint8_t value) {
     if (pin >= NUM_GPIO_PINS) return;
@@ -820,19 +874,8 @@ void gpio_set_pin(uint8_t pin, uint8_t value) {
     *out = level;
     gpio_outputs_changed(pad_out, pad_oe);
     gpio_check_irq();
-    if (pin < 32) PICOEMU_BRIDGE_GPIO(old, gpio_state.gpio_oe);
-    /* pico-eth CSn/RSTn watch (PIO writes land here). */
-    if ((pin == 17 || pin == 20) && w5500_board_enabled()) {
-        uint32_t eff = gpio_effective_pins();
-        w5500_board_gpio_write(17, (eff >> 17) & 1u);
-        w5500_board_gpio_write(20, (eff >> 20) & 1u);
-    }
-    /* pico-w6300 CSn/RSTn watch (CSn=16/RSTn=22). */
-    if ((pin == 16 || pin == 22) && w6300_board_enabled()) {
-        uint32_t eff = gpio_effective_pins();
-        w6300_board_gpio_write(16, (eff >> 16) & 1u);
-        w6300_board_gpio_write(22, (eff >> 22) & 1u);
-    }
+    PICOEMU_BRIDGE_GPIO();
+    gpio_tell_boards();
 }
 
 /* The level of the pad. */
@@ -867,13 +910,17 @@ void gpio_set_direction(uint8_t pin, uint8_t output) {
     const uint64_t pad_out = gpio_pad_out(), pad_oe = gpio_pad_oe();
     *oe = enabled;
     gpio_outputs_changed(pad_out, pad_oe);
-    if (pin < 32) PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, old);
+    PICOEMU_BRIDGE_GPIO();
     gpio_check_irq();
 }
 
 void gpio_set_function(uint8_t pin, uint8_t func) {
     if (pin >= NUM_GPIO_PINS) return;
 
+    const uint64_t pad_out = gpio_pad_out(), pad_oe = gpio_pad_oe();
     gpio_state.pins[pin].ctrl = (gpio_state.pins[pin].ctrl & ~0x1F) | (func & 0x1F);
-    PICOEMU_BRIDGE_GPIO(gpio_state.gpio_out, gpio_state.gpio_oe);
+    gpio_read_ctrl(pin);
+    gpio_outputs_changed(pad_out, pad_oe);
+    gpio_check_irq();
+    PICOEMU_BRIDGE_GPIO();
 }

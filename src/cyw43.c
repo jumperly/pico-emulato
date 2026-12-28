@@ -115,8 +115,8 @@ static void cyw43_update_irq(void) {
     /* GPIO 24 is WL_DIO (SPI data, output during TX) shared with WL_HOST_WAKE
      * (input when idle). The PIO program does "set pindirs, 0" after RX to
      * switch it back to input, but since we intercept the FIFO without running
-     * instructions, we must do this ourselves so gpio_get(24) returns our IRQ
-     * state rather than the stale PIO output direction.
+     * instructions, the line has to win over the stale PIO output direction
+     * (gpio_mark_driven) so gpio_get(24) returns our IRQ state.
      * LEVEL delivery (not edge-pulse): the guest enables a LEVEL_HIGH
      * interrupt (cyw43_driver.c: gpio_set_irq_enabled(WL_HOST_WAKE,
      * GPIO_IRQ_LEVEL_HIGH)) and its handler disables the line until
@@ -130,7 +130,6 @@ static void cyw43_update_irq(void) {
      * then STALLs forever waiting for bus credit (RV32 wifi_join).
      * The old level-storm fear (gpio_irq never returning) applied to a
      * different (MicroPython GPIO-IRQ) path, not this LEVEL_HIGH one. */
-    gpio_set_direction(WL_HOST_WAKE, 0);  /* 0 = input */
     gpio_mark_driven(WL_HOST_WAKE);  /* guest OE must not clobber the line */
     int pend = (rx_queue_count() > 0 || cyw43.bt_wake_pending) ? 1 : 0;
     if (CYW43_DBG)

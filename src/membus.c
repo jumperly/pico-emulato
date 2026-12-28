@@ -187,8 +187,8 @@ static uint32_t io_qspi_ctrl[8];
 static uint32_t io_qspi_pins(void) { return membus_rp2350_mode ? 8 : 6; }
 /* the CSn of the flash */
 static uint32_t io_qspi_ss(void) { return membus_rp2350_mode ? 3 : 1; }
-static void xip_ssi_run(void);
-static void nor_chip_select(void);
+static void flash_bus_run(void);
+static void nor_look_at_select(void);
 static uint32_t io_qspi_inte;
 static uint32_t io_qspi_intf;
 
@@ -272,9 +272,9 @@ void io_qspi_write(uint32_t offset, uint32_t val) {
         uint32_t pin = offset / 8;
         uint32_t reg = offset % 8;
         if (reg == 4) {
-            xip_ssi_run();
+            flash_bus_run();
             io_qspi_ctrl[pin] = val;
-            nor_chip_select();
+            nor_look_at_select();
         }
         return;
     }
@@ -313,7 +313,7 @@ static int pads_qspi_match(uint32_t addr) {
  * (same 0x40038000 base) and pads stay default — CS17 OE never
  * asserts and the W5500 never sees a frame (M33 eth.begin FAIL). */
 #define PADS_BANK0_BASE_RP2350  0x40038000
-#define PADS_BANK0_BLOCK_RP2350 0xC0
+#define PADS_BANK0_BLOCK_RP2350 0xCC  /* GPIO47 0xC0, SWCLK 0xC4, SWD 0xC8 */
 
 static uint32_t pads_bank0_active_base(void) {
     return membus_rp2350_mode ? PADS_BANK0_BASE_RP2350 : PADS_BANK0_BASE;
@@ -405,7 +405,9 @@ void pads_qspi_write(uint32_t offset, uint32_t val) {
 #define FLASH_CMD_WRITE_ENABLE       0x06
 #define FLASH_CMD_READ_STATUS2       0x35
 #define FLASH_CMD_READ_UNIQUE_ID     0x4B
+#define FLASH_CMD_READ_IDS           0x90
 #define FLASH_CMD_READ_JEDEC_ID      0x9F
+#define FLASH_CMD_READ_DEVICE_ID     0xAB
 
 typedef struct {
     uint32_t ctrlr0;
@@ -428,38 +430,43 @@ typedef struct {
 
 static xip_ssi_state_t xip_ssi;
 
-/* The W25Q16JV of the Pico, as far as commands reach it here: programming and
- * erasing go through the functions of the boot ROM (rom.c). */
+/* The W25Q16JV of the Pico and the W25Q32RV of the Pico 2, as far as commands
+ * reach them here: programming and erasing go through the functions of the boot
+ * ROM (rom.c). */
 #define NOR_WEL                      0x02u   /* status register 1 */
 #define NOR_QE                       0x02u   /* status register 2; boot2 sets it once */
 
 static struct {
+    bool asked;          /* the interface holds CSn low */
     uint8_t command;
     uint8_t status[2];
     uint32_t bytes;      /* since CSn went low */
     uint32_t address;
 } nor = { .status = { 0, NOR_QE } };
 
-/* CSn is low during a transfer unless OUTOVER of its pin says otherwise. */
+/* CSn is as the interface drives it unless OUTOVER of its pin says otherwise. */
 static bool nor_selected(void) {
-    switch (io_qspi_outover(io_qspi_ss())) {
-    case 0: return xip_ssi.busy;
-    case 1: return !xip_ssi.busy;
-    default: return io_qspi_outover(io_qspi_ss()) == 2u;
-    }
+    const uint32_t over = io_qspi_outover(io_qspi_ss());
+    return over >= 2u ? over == 2u : nor.asked != (over == 1u);
 }
 
 /* A command lasts until CSn goes high. */
-static void nor_chip_select(void) {
+static void nor_look_at_select(void) {
     if (!nor.bytes || nor_selected()) return;
     if (nor.command == FLASH_CMD_WRITE_STATUS) nor.status[0] &= (uint8_t)~NOR_WEL;
     nor.bytes = 0;
 }
 
-/* A byte each way */
-static uint8_t nor_exchange(uint8_t in) {
-    static const uint8_t jedec_id[3] = { 0xEF, 0x40, 0x15 };
+void nor_chip_select(int low) {
+    nor.asked = low != 0;
+    nor_look_at_select();
+}
+
+uint8_t nor_exchange(uint8_t in) {
     static const uint8_t unique_id[8] = { 0x50, 0x45, 0x4D, 0x55, 0x30, 0x31, 0x00, 0x01 };
+    const uint8_t capacity = membus_rp2350_mode ? 0x16 : 0x15;  /* 2 to this power, in bytes */
+    const uint8_t jedec_id[3] = { 0xEF, 0x40, capacity };
+    const uint8_t ids[2] = { 0xEF, (uint8_t)(capacity - 1u) };
 
     if (!nor_selected()) return 0;
     uint32_t n = nor.bytes++;
@@ -472,7 +479,7 @@ static uint8_t nor_exchange(uint8_t in) {
     }
     switch (nor.command) {
     case FLASH_CMD_READ_DATA:
-        if (n > 3) return cpu.flash[nor.address++ % FLASH_SIZE_2MB];
+        if (n > 3) return cpu.flash[nor.address++ & ((1u << capacity) - 1u)];
         nor.address = nor.address << 8 | in;
         return 0;
     case FLASH_CMD_READ_STATUS1: return nor.status[0];
@@ -483,6 +490,8 @@ static uint8_t nor_exchange(uint8_t in) {
         return 0;
     case FLASH_CMD_READ_UNIQUE_ID: return n >= 5 ? unique_id[(n - 5) % 8] : 0;  /* four dummy bytes first */
     case FLASH_CMD_READ_JEDEC_ID: return n <= 3 ? jedec_id[n - 1] : 0;
+    case FLASH_CMD_READ_IDS: return n >= 4 ? ids[n % 2] : 0;  /* an address first */
+    case FLASH_CMD_READ_DEVICE_ID: return n >= 4 ? ids[1] : 0;  /* three dummy bytes first */
     default: return 0;
     }
 }
@@ -528,13 +537,14 @@ static bool xip_ssi_next_frame(void) {
 static void xip_ssi_start(void) {
     if (xip_ssi.busy || !xip_ssi.ssienr || !xip_ssi.ser || !xip_ssi.baudr || !xip_ssi_next_frame()) return;
     xip_ssi.busy = true;
+    nor_chip_select(1);
     xip_ssi.frame_end = global_cycle_count + xip_ssi_frame_cycles();
 }
 
 static void xip_ssi_stop(void) {
     xip_ssi.busy = false;
     xip_ssi.receiving = false;
-    nor_chip_select();
+    nor_chip_select(0);
 }
 
 /* Bring the bus up to the present cycle. */
@@ -625,7 +635,7 @@ static void xip_ssi_setup(uint32_t baudr, uint32_t ctrlr0, uint32_t spi_ctrlr0) 
 void xip_ssi_release_chip_select(void) {
     xip_ssi_run();
     io_qspi_ctrl[io_qspi_ss()] = 0;
-    nor_chip_select();
+    nor_look_at_select();
 }
 
 /* flash_exit_xip of the boot ROM: a byte back for every byte sent */
@@ -645,11 +655,23 @@ void xip_ssi_command_xip(void) {
 static void xip_ssi_reset(void) {
     memset(&xip_ssi, 0, sizeof(xip_ssi));
     memset(io_qspi_ctrl, 0, sizeof(io_qspi_ctrl));
+    nor.asked = false;
     nor.bytes = 0;
     nor.status[0] = 0;
     xip_ssi.rx_sample_dly = 1;
     xip_ssi_setup(2, 2u << 21 | XIP_SSI_FRAME(32u) | XIP_SSI_EEPROM_READ << 8,
                   0xA0u << 24 | 4u << 11 | 32u / 4u << 2 | 2u);
+}
+
+/* The interface of the RP2350, the QMI, is in rp2350_periph.c. */
+void xip_qmi_select(uint32_t mode, uint32_t clkdiv) {
+    if (get_rp2350_periph()) rp2350_qmi_select_xip(&get_rp2350_periph()->qmi, mode, clkdiv);
+}
+
+/* Bring the bus of the flash up to the present cycle. */
+static void flash_bus_run(void) {
+    if (!membus_rp2350_mode) xip_ssi_run();
+    else if (get_rp2350_periph()) rp2350_qmi_run(&get_rp2350_periph()->qmi);
 }
 
 /* A stream: STREAM_CTR words of flash from STREAM_ADDR on go through a FIFO
@@ -690,10 +712,15 @@ static int xip_ctrl_offset(uint32_t addr) {
     return addr >= XIP_CTRL_BASE && addr < XIP_CTRL_BASE + 0x20 ? (int)(addr - XIP_CTRL_BASE) : -1;
 }
 
-/* STREAM of XIP_AUX. On RP2350 the QMI direct mode FIFOs follow it: not
- * modelled. */
+/* STREAM of XIP_AUX */
 static int xip_aux_match(uint32_t addr) {
     return addr == (membus_rp2350_arm ? XIP_AUX_BASE_RP2350 : XIP_AUX_BASE_RP2040);
+}
+
+/* On the RP2350 DIRECT_TX and DIRECT_RX of the QMI follow it, at their offsets. */
+static int xip_aux_is_qmi(uint32_t addr) {
+    return membus_rp2350_arm && get_rp2350_periph() &&
+           (addr == XIP_AUX_BASE_RP2350 + 4u || addr == XIP_AUX_BASE_RP2350 + 8u);
 }
 
 static uint32_t xip_ctrl_read(uint32_t offset) {
@@ -1454,6 +1481,10 @@ void mem_write32(uint32_t addr, uint32_t val) {
         xip_ctrl_bus_write(addr, (uint32_t)xip_offset, val);
         return;
     }
+    if (xip_aux_is_qmi(addr)) {
+        rp2350_periph_write32(get_rp2350_periph(), RP2350_QMI_BASE + (addr & 0xFu), val);
+        return;
+    }
 
     /* XIP SRAM (cache as SRAM) */
     if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {
@@ -1997,6 +2028,8 @@ uint32_t mem_read32(uint32_t addr) {
     int xip_offset = xip_ctrl_offset(addr);
     if (xip_offset >= 0) return xip_ctrl_read((uint32_t)xip_offset);
     if (xip_aux_match(addr)) return xip_stream_pop();
+    if (xip_aux_is_qmi(addr))
+        return rp2350_periph_read32(get_rp2350_periph(), RP2350_QMI_BASE + (addr & 0xFu));
 
     /* XIP SRAM */
     if (addr >= XIP_SRAM_BASE && addr < XIP_SRAM_BASE + XIP_SRAM_SIZE) {

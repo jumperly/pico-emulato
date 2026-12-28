@@ -58,24 +58,24 @@ typedef struct {
 
 /* ========================================================================
  * QMI (0x400D0000)
- * QSPI Memory Interface — controls flash access (replaces XIP SSI on RP2350).
+ * QSPI Memory Interface: the flash interface of the RP2350, where the RP2040
+ * has its SSI.
  * ======================================================================== */
 
+/* The datasheet names no depth. Both levels have three bits. */
+#define QMI_FIFO_DEPTH  4u
+
 typedef struct {
-    uint32_t direct_csr;       /* Direct-mode control */
-    uint32_t direct_tx;        /* Direct TX data */
-    uint32_t direct_rx;        /* Direct RX data */
-    uint32_t m0_timing;        /* Memory 0 timing */
-    uint32_t m0_rfmt;          /* Memory 0 read format */
-    uint32_t m0_rcmd;          /* Memory 0 read command */
-    uint32_t m0_wfmt;          /* Memory 0 write format */
-    uint32_t m0_wcmd;          /* Memory 0 write command */
-    uint32_t m1_timing;        /* Memory 1 timing */
-    uint32_t m1_rfmt;          /* Memory 1 read format */
-    uint32_t m1_rcmd;          /* Memory 1 read command */
-    uint32_t m1_wfmt;          /* Memory 1 write format */
-    uint32_t m1_wcmd;          /* Memory 1 write command */
-    uint32_t atrans[8];        /* Address translation */
+    uint32_t direct_csr;       /* the bits a program can write */
+    uint32_t window[2][5];     /* TIMING, RFMT, RCMD, WFMT, WCMD of both memories */
+    uint32_t atrans[8];        /* address translation */
+    /* Direct mode */
+    uint32_t tx_fifo[QMI_FIFO_DEPTH], rx_fifo[QMI_FIFO_DEPTH];
+    uint8_t tx_head, tx_count, rx_head, rx_count;
+    uint8_t shifting;          /* a frame is on the bus ... */
+    uint32_t frame;            /* ... this one ... */
+    uint64_t frame_end;        /* ... until this cycle of clk_sys */
+    uint64_t quiet_at;         /* BUSY falls, half a clock after the last frame */
 } rp2350_qmi_state_t;
 
 /* ========================================================================
@@ -142,6 +142,11 @@ typedef struct {
  * ======================================================================== */
 
 void rp2350_periph_init(rp2350_periph_state_t *state, int for_arm);
+
+/* flash_select_xip_read_mode() of the boot ROM (datasheet 5.4.8.14) */
+void rp2350_qmi_select_xip(rp2350_qmi_state_t *q, uint32_t mode, uint32_t clkdiv);
+/* Bring the bus up to the present cycle. */
+void rp2350_qmi_run(rp2350_qmi_state_t *q);
 
 /* Returns 1 if addr is handled, 0 otherwise */
 int rp2350_periph_match(uint32_t addr);

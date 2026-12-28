@@ -464,7 +464,11 @@ int rom_intercept(uint32_t pc) {
         rom_intercept_flash(pc);
         return 0;
     }
-    if (!membus_rp2350_mode) {
+    /* What the functions leave in the flash interface */
+    if (membus_rp2350_mode) {
+        if (pc == ROM_FLASH_EXIT_XIP_ADDR || pc == ROM_FLASH_ENTER_CMD_XIP_ADDR) xip_qmi_select(0, 12);
+        if (pc == ROM_FLASH_SELECT_XIP_ADDR) xip_qmi_select(cpu.r[0], cpu.r[1]);
+    } else {
         if (pc == ROM_FLASH_EXIT_XIP_ADDR) xip_ssi_serial_mode();
         if (pc == ROM_FLASH_FLUSH_CACHE_ADDR) xip_ssi_release_chip_select();
         if (pc == ROM_FLASH_ENTER_CMD_XIP_ADDR) xip_ssi_command_xip();
@@ -555,20 +559,21 @@ int rom_intercept(uint32_t pc) {
 /* ========================================================================
  * RP2350 ARM ROM Patch
  *
- * In RP2350/M33 mode, the ROM must use RP2350 format:
- * - Magic at 0x10: 'R','P',0x02 (vs RP2040 'M','u',0x01)
+ * In RP2350/M33 mode, the ROM must use RP2350 format (datasheet table 464):
+ * - Header at 0x10: 'M','u',0x02 and the version, 4 for A4 silicon (the RP2040
+ *   has 'M','u',0x01 and 3 for B2)
  * - 32-bit pointers at 0x14/0x18/0x1C (vs 16-bit)
  * - 32-bit function table entries (vs 16-bit)
- * - RP2350-specific function codes: get_sys_info ('GS'), reboot ('RB')
+ * - RP2350-specific function codes: get_sys_info ('GS'), reboot ('RB'), and no
+ *   memory, bit and float functions: the ROM of the RP2350 has none (5.4.8)
  *
  * Called from M33 init path after rom_init().
  * ======================================================================== */
 void rom_patch_rp2350_arm(void) {
-    /* Patch magic to RP2350 format */
-    rom_image[0x10] = 'R';
-    rom_image[0x11] = 'P';
-    rom_image[0x12] = 0x02;
-    rom_image[0x13] = 0x00;
+    rom_image[0x10] = 'M';
+    rom_image[0x11] = 'u';
+    rom_image[0x12] = 2;
+    rom_image[0x13] = 4;
 
     /* RP2350 ROM header pointers:
      * 0x14-0x15: 16-bit func table pointer → keep 0x0100 (16-bit entry table
@@ -620,20 +625,13 @@ void rom_patch_rp2350_arm(void) {
     } while(0)
 
     uint32_t t = 0x0740;
-    RP2350_ADD_FUNC(t, ROM_FUNC_MEMCPY,     0x0301); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_MEMCPY44,   0x0301); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_MEMSET,     0x0321); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_MEMSET4,    0x0321); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_POPCOUNT32, 0x0341); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_CLZ32,      0x0361); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_CTZ32,      0x0381); t += 8;
-    RP2350_ADD_FUNC(t, ROM_FUNC_REVERSE32,  0x03A1); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_CONNECT_INTERNAL_FLASH, 0x03B1); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_EXIT_XIP,         0x03B5); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_RANGE_ERASE,      0x03B9); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_RANGE_PROGRAM,    0x03BD); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_FLUSH_CACHE,      0x03C1); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_ENTER_CMD_XIP,    0x03C5); t += 8;
+    RP2350_ADD_FUNC(t, ROM_FUNC_FLASH_SELECT_XIP, ROM_FLASH_SELECT_XIP_ADDR | 1); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_GET_SYS_INFO,        0x07C9); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_REBOOT,              0x07CB); t += 8;
     RP2350_ADD_FUNC(t, ROM_FUNC_BOOTROM_STATE_RESET, 0x07CD); t += 8;
@@ -647,6 +645,7 @@ void rom_patch_rp2350_arm(void) {
     rom_write16(0x07CA, 0x4770);  /* bx lr - reboot */
     rom_write16(0x07CC, 0x4770);  /* bx lr - bootrom_state_reset (no-op: no secure state) */
     rom_write16(0x07CE, 0xE7FE);  /* b . - reboot waits for the watchdog */
+    rom_write16(ROM_FLASH_SELECT_XIP_ADDR, 0x4770);  /* bx lr - flash_select_xip_read_mode */
 }
 
 /* Read from ROM */

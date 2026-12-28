@@ -425,6 +425,10 @@ void cpu_step_core(int core_id);
 void cpu_step_live(int core_id);
 void cpu_leave_live(void);
 
+/* The instruction that the active core is at: a running number, the core above
+ * bit 32. */
+uint64_t cpu_instruction_id(void);
+
 /* The FP and coprocessor registers in `cpu` become those of the running core:
  * before an instruction uses them. */
 void cpu_take_fpu(void);
@@ -506,6 +510,11 @@ void xip_reset(void);                             /* cache controls and the flas
 void xip_ssi_serial_mode(void);
 void xip_ssi_command_xip(void);
 void xip_ssi_release_chip_select(void);
+/* That of the RP2350: flash_select_xip_read_mode() */
+void xip_qmi_select(uint32_t mode, uint32_t clkdiv);
+/* The flash chip behind them: what the interface gives CSn, a byte each way */
+void nor_chip_select(int low);
+uint8_t nor_exchange(uint8_t in);
 int xip_stream_dreq(void);                        /* the stream FIFO holds a word */
 void membus_set_bootsel(int pressed);             /* the button at CSn of the flash */
 uint32_t membus_qspi_in(void);                    /* its pads: SCLK bit 0, CSn 1, SD0-3 2-5 */
