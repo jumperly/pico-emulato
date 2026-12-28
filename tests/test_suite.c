@@ -7580,6 +7580,33 @@ TEST(test_pio_rest_wakes_on_pins_and_flags) {
     PASS();
 }
 
+/* "irq wait" raises its flag once and waits until it is cleared. A forced jump
+ * ends that wait, and the next "irq wait" raises its flag again: so pio/i2c of
+ * pico-examples goes on after an address that nobody answers. */
+TEST(test_pio_forced_out_of_irq_wait) {
+    static const uint16_t program[3] = { 0xC020, 0xE021, 0x0002 }; /* irq wait 0; set x, 1; jmp 2 */
+    rest_begin(program, 3, 1u << 16, 0, 0);
+    rest_settle(10);
+    ASSERT_EQ(1, pio_read32(0, PIO_IRQ), "the flag is up");
+    pio_write32(0, PIO_SM0_INSTR, 0x0000); /* jmp 0 */
+    pio_write32(0, PIO_IRQ, 1);
+    rest_settle(10);
+    ASSERT_EQ(1, pio_read32(0, PIO_IRQ), "up again");
+    ASSERT_EQ(0, pio_state[0].sm[0].x, "the machine waits");
+    pio_write32(0, PIO_IRQ, 1);
+    rest_settle(10);
+    ASSERT_EQ(0, pio_read32(0, PIO_IRQ), "cleared");
+    ASSERT_EQ(1, pio_state[0].sm[0].x, "the machine goes on");
+
+    pio_write32(0, PIO_SM0_INSTR, 0xC021); /* irq wait 1 */
+    rest_settle(10);
+    ASSERT_EQ(2, pio_read32(0, PIO_IRQ), "a forced wait");
+    pio_write32(0, PIO_SM0_INSTR, 0xC022); /* irq wait 2 */
+    rest_settle(10);
+    ASSERT_EQ(6, pio_read32(0, PIO_IRQ), "one after the other");
+    PASS();
+}
+
 /* A machine on its own ticks shows nothing outside. Random programs, 1 to 3
  * machines of a block at a time, with what a program and the circuit do to them
  * meanwhile: the same edges, flags and words at the same cycles whether each
@@ -12612,6 +12639,136 @@ static void driven_pin_reads_back(void) {
 CHIP_TEST(test_driven_pin_reads_back_rp2040, ON_RP2040) { driven_pin_reads_back(); }
 CHIP_TEST(test_driven_pin_reads_back_rp2350, ON_RP2350) { driven_pin_reads_back(); }
 
+/* What a PIO program makes of a pin: "jmp pin, 5" from 0 */
+static int pio_sees(uint32_t pin) {
+    mem_write32(PIO0_BASE + PIO_SM0_EXECCTRL, pin << 24 | 31u << 12);
+    pio_sm_exec(0, 0, 0x0000);
+    pio_sm_exec(0, 0, 0x00C5);
+    return pio_state[0].sm[0].pc == 5;
+}
+
+/* An output that something outside overpowers (a short to ground) reads the
+ * level of its pad. The same level written once more changes nothing there; a
+ * new one does, until the outside is heard again. */
+static void overpowered_output(void) {
+    const uint32_t pin = 14, bit = 1u << pin;
+    const uint32_t set = SIO_BASE + by_chip(0x14, 0x18), clear = SIO_BASE + by_chip(0x18, 0x20);
+    const uint32_t enable = SIO_BASE + by_chip(0x24, 0x38);
+    mem_write32(pad_of(pin), 0x56);
+    mem_write32(by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE) + 8 * pin + 4, GPIO_FUNC_SIO);
+    mem_write32(set, bit);
+    mem_write32(enable, bit);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "a high output");
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "held low");
+    ASSERT_EQ(0, pio_sees(pin), "for the PIO too");
+    mem_write32(set, bit);
+    mem_write32(enable, bit);
+    ASSERT_EQ(0, mem_read32(SIO_BASE + 4) & bit, "high once more by the SIO");
+    gpio_set_pin(pin, 1);
+    gpio_set_direction(pin, 1);
+    ASSERT_EQ(0, pio_sees(pin), "by the PIO");
+    mem_write32(clear, bit);
+    mem_write32(set, bit);
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 4) & bit, "a new level");
+    PASS();
+}
+CHIP_TEST(test_overpowered_output_rp2040, ON_RP2040) { overpowered_output(); }
+CHIP_TEST(test_overpowered_output_rp2350, ON_RP2350) { overpowered_output(); }
+
+/* GPIOx_CTRL: INOVER and IRQOVER invert (1) what a peripheral or the interrupt
+ * logic takes from the pad, or hold it low (2) or high (3). The pad itself
+ * stays what it is (RP2040 datasheet 2.19.6.1, RP2350 9.11.1). */
+static void pin_input_overrides(void) {
+    const uint32_t pin = 14, bit = 1u << pin, high = GPIO_INTR_LEVEL_HIGH, low = GPIO_INTR_LEVEL_LOW;
+    const uint32_t ctrl = by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE) + 8 * pin + 4, status = ctrl - 4;
+#define READS() (!!(mem_read32(SIO_BASE + 4) & bit))
+#define LEVEL() (pin_intr(pin) & (high | low))
+    mem_write32(pad_of(pin), 0x56);
+    mem_write32(ctrl, GPIO_FUNC_SIO);
+    gpio_set_input_pin(pin, 1);
+    ASSERT_EQ(1, READS(), "as it is");
+    ASSERT_EQ(1, pio_sees(pin), "to the PIO as well");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 1u << 16);
+    ASSERT_EQ(0, READS(), "inverted: the SIO");
+    ASSERT_EQ(0, pio_sees(pin), "the PIO");
+    ASSERT_EQ(0, gpio_input_level(pin), "a peripheral");
+    ASSERT_EQ(1u << 17, mem_read32(status) & (1u << 17 | 1u << 19), "INFROMPAD high, INTOPERI low");
+    ASSERT_EQ(high, LEVEL(), "INOVER is not for the interrupts");
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(1, READS(), "inverted, low outside: the SIO");
+    ASSERT_EQ(1, pio_sees(pin), "the PIO");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 2u << 16);
+    gpio_set_input_pin(pin, 1);
+    ASSERT_EQ(0, READS(), "held low");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 3u << 16);
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(1, READS(), "held high");
+
+    mem_write32(by_chip(IO_BANK0_BASE + 0xF4, IO_BANK0_BASE_RP2350 + 0x234), 0xFu << 24);
+    mem_write32(ctrl, GPIO_FUNC_SIO | 1u << 28);
+    ASSERT_EQ(high | GPIO_INTR_EDGE_HIGH, pin_intr(pin), "IRQOVER inverts: a rising edge");
+    ASSERT_EQ(0, READS(), "but not for the SIO");
+    gpio_set_input_pin(pin, 1);
+    ASSERT_EQ(low, LEVEL(), "high outside, low to the interrupts");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 3u << 28);
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(high, LEVEL(), "held high");
+    mem_write32(ctrl, GPIO_FUNC_SIO);
+    ASSERT_EQ(low, LEVEL(), "as it is");
+    PASS();
+}
+CHIP_TEST(test_pin_input_overrides_rp2040, ON_RP2040) { pin_input_overrides(); }
+CHIP_TEST(test_pin_input_overrides_rp2350, ON_RP2350) { pin_input_overrides(); }
+
+/* OUTOVER and OEOVER stand between the output and its pad, and the input reads
+ * the pad. An inverted OEOVER makes an open drain of the output enable: so the
+ * I2C program of pico-examples (pio/i2c) lets its lines go and reads them. */
+static void pin_output_overrides(void) {
+    const uint32_t pin = 14, bit = 1u << pin, out = by_chip(8, 12), oe = by_chip(12, 14);
+    const uint32_t ctrl = by_chip(IO_BANK0_BASE, RP2350_IO_BANK0_BASE) + 8 * pin + 4;
+    mem_write32(pad_of(pin), 0x56);
+    mem_write32(ctrl, GPIO_FUNC_SIO);
+    mem_write32(SIO_BASE + 0x10 + by_chip(4, 8), bit);   /* GPIO_OUT_SET */
+    mem_write32(SIO_BASE + by_chip(0x24, 0x38), bit);    /* GPIO_OE_SET */
+    ASSERT_EQ(1, READS(), "a high output");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 1u << out);
+    ASSERT_EQ(0, READS(), "OUTOVER inverts it");
+    ASSERT_EQ(0, pio_sees(pin), "for the PIO too");
+    ASSERT_EQ(bit, mem_read32(SIO_BASE + 0x10) & bit, "GPIO_OUT stays");
+    mem_write32(SIO_BASE + by_chip(0x18, 0x20), bit);    /* GPIO_OUT_CLR */
+    ASSERT_EQ(1, READS(), "a low one");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 2u << out);
+    ASSERT_EQ(0, READS(), "held low");
+    mem_write32(ctrl, GPIO_FUNC_SIO | 3u << out);
+    ASSERT_EQ(1, READS(), "held high");
+
+    /* The output is low; whether it is enabled says the line now. */
+    mem_write32(ctrl, GPIO_FUNC_PIO0 | 1u << oe);
+    gpio_set_input_pin(pin, 1);
+    gpio_set_direction(pin, 1);
+    ASSERT_EQ(1, READS(), "enabled is let go: the pull-up outside");
+    ASSERT_EQ(1, pio_sees(pin), "for the PIO");
+    gpio_set_input_pin(pin, 0);
+    ASSERT_EQ(0, pio_sees(pin), "a slave pulls the line down");
+    gpio_set_input_pin(pin, 1);
+    gpio_set_direction(pin, 0);
+    ASSERT_EQ(0, READS(), "not enabled is a low output");
+    ASSERT_EQ(0, pio_sees(pin), "for the PIO");
+    gpio_set_direction(pin, 1);
+    ASSERT_EQ(1, pio_sees(pin), "let go again");
+    mem_write32(ctrl, GPIO_FUNC_PIO0 | 2u << oe);
+    ASSERT_EQ(1, READS(), "held off");
+    mem_write32(ctrl, GPIO_FUNC_PIO0 | 3u << oe);
+    gpio_set_direction(pin, 0);
+    ASSERT_EQ(0, READS(), "held on");
+#undef READS
+#undef LEVEL
+    PASS();
+}
+CHIP_TEST(test_pin_output_overrides_rp2040, ON_RP2040) { pin_output_overrides(); }
+CHIP_TEST(test_pin_output_overrides_rp2350, ON_RP2350) { pin_output_overrides(); }
+
 /* DIVMODE: 1 counts while B is high, 2 its rising edges, 3 its falling ones */
 static void pwm_input(void) {
     uint32_t pwm = by_chip(PWM_BASE, RP2350_PWM_BASE);
@@ -13598,6 +13755,18 @@ CHIP_TEST(test_power_down, ON_RP2350) {
     ASSERT_EQ(0, sram[0x40000], "SRAM1 is lost");
     ASSERT_EQ(12000000, power_dormant(12000000), "a second passes");
     ASSERT_EQ(0, power_up_pending, "nothing wakes it");
+    PASS();
+}
+
+/* Its registers are in the switched core: the board feeds it no longer. */
+CHIP_TEST(test_power_down_stops_the_adc, ON_RP2350) {
+    run_from_xosc();
+    mem_write32(RP2350_ADC_BASE, ADC_CS_EN | ADC_CS_TS_EN);
+    domains_off(0xF);
+    both_wait();
+    ASSERT_EQ(ADC_CS_EN | ADC_CS_TS_EN, adc_state.cs, "on while the core waits");
+    power_enter(POWER_OFF);
+    ASSERT_EQ(0, adc_state.cs, "off with the core");
     PASS();
 }
 
@@ -14669,6 +14838,116 @@ static void even_address(void) {
 CHIP_TEST(test_even_address_rp2040, ON_RP2040) { even_address(); }
 CHIP_TEST(test_even_address_rp2350, ON_RP2350) { even_address(); }
 
+/* "This must be enabled before use": without TS_EN the diode of the temperature
+ * sensor has no current and its input no voltage (RP2040 datasheet 4.9.5,
+ * RP2350 12.4.6). */
+static uint32_t adc_reads(uint32_t cs, uint32_t bits) {
+    mem_write32(cs, bits | ADC_CS_EN | ADC_CS_START_ONCE | ADC_TEMP_CHANNEL << ADC_CS_AINSEL_SHIFT);
+    for (int i = 0; i < 1000 && !(mem_read32(cs) & ADC_CS_READY); i++) adc_tick(125);
+    return mem_read32(cs + 4);
+}
+static void sensor_needs_its_bias(void) {
+    uint32_t cs = by_chip(ADC_BASE, RP2350_ADC_BASE);
+    adc_init();
+    adc_set_timed(1);
+    adc_set_channel_value(ADC_TEMP_CHANNEL, 890);
+    uint32_t without = adc_reads(cs, 0), with = adc_reads(cs, ADC_CS_TS_EN);
+    adc_set_timed(0);
+    adc_init();
+    ASSERT_EQ(0, without, "TS_EN is off");
+    ASSERT_EQ(890, with, "TS_EN is on");
+    PASS();
+}
+CHIP_TEST(test_sensor_needs_its_bias_rp2040, ON_RP2040) { sensor_needs_its_bias(); }
+CHIP_TEST(test_sensor_needs_its_bias_rp2350, ON_RP2350) { sensor_needs_its_bias(); }
+
+/* The BOOTSEL button of the Pico: 1 kOhm from CSn of the flash to ground. A
+ * program sees it, by GPIO_HI_IN, only while the pad does not drive CSn, as in
+ * get_bootsel_button() of pico-examples. */
+static void bootsel_button(void) {
+    /* GPIO_QSPI_SS_CTRL: the RP2350 has the two pins of its USB PHY before SCLK */
+    const uint32_t ctrl = by_chip(0x4001800Cu, 0x4003001Cu), status = ctrl - 4;
+    const uint32_t out = by_chip(8, 12), oe = by_chip(12, 14), cs = by_chip(1u << 1, 1u << 27);
+    const uint32_t others = mem_read32(SIO_BASE + 0x08) & ~cs, from_pad = 1u << 17;
+#define CSN() (!!(mem_read32(SIO_BASE + 0x08) & cs))
+    ASSERT_EQ(1, CSN(), "high at rest");
+    membus_set_bootsel(1);
+    ASSERT_EQ(1, CSN(), "the flash interface drives it");
+    mem_write32(ctrl + ALIAS_SET, 2u << oe);
+    ASSERT_EQ(0, CSN(), "the pad lets go: the button pulls it down");
+    ASSERT_EQ(0, mem_read32(status) & from_pad, "STATUS.INFROMPAD too");
+    ASSERT_EQ(others, mem_read32(SIO_BASE + 0x08) & ~cs, "the other pins stay");
+    membus_set_bootsel(0);
+    ASSERT_EQ(1, CSN(), "released: the pull-up of the pad");
+    ASSERT_EQ(from_pad, mem_read32(status) & from_pad, "INFROMPAD");
+    membus_set_bootsel(1);
+    mem_write32(ctrl + ALIAS_CLR, 3u << oe);
+    ASSERT_EQ(1, CSN(), "back to the flash interface");
+    mem_write32(ctrl, 5);
+    ASSERT_EQ(0, CSN(), "SIO has the pad and drives nothing");
+    membus_set_bootsel(0);
+    mem_write32(ctrl, 2u << out);
+    ASSERT_EQ(0, CSN(), "a command to the flash: OUTOVER low");
+    mem_write32(ctrl, 0);
+    ASSERT_EQ(1, CSN(), "and its end");
+#undef CSN
+    PASS();
+}
+CHIP_TEST(test_bootsel_button_rp2040, ON_RP2040) { bootsel_button(); }
+CHIP_TEST(test_bootsel_button_rp2350, ON_RP2350) { bootsel_button(); }
+
+/* "Resets the RP2040 and uses the watchdog facility to re-start in BOOTSEL
+ * mode" (RP2040 datasheet 2.8.3.1.5) */
+CHIP_TEST(test_reset_usb_boot, ON_RP2040) {
+    uint32_t entry = rom_find(mem_read16(0x18), mem_read16(0x14), 'U' | 'B' << 8) & ~1u;
+    rom_usb_boot_restarts(1);
+    cpu.r[15] = entry;
+    int answered = rom_intercept(entry), pending = watchdog_reboot_pending, boot = rom_take_usb_boot();
+    int again = rom_take_usb_boot();
+    rom_usb_boot_restarts(0);
+    ASSERT_EQ(1, answered, "the function");
+    ASSERT_EQ(entry, cpu.r[15], "waits where it is");
+    ASSERT_EQ(1, pending, "for the watchdog, at once");
+    ASSERT_EQ(2, mem_read32(WATCHDOG_BASE + 0x08), "REASON.FORCE");
+    ASSERT_EQ(1, boot, "into the bootloader");
+    ASSERT_EQ(0, again, "once");
+    PASS();
+}
+
+/* rom_reset_usb_boot_extra() of the SDK: BOOTSEL, NO_RETURN_ON_SUCCESS, 10 ms */
+CHIP_TEST(test_reboot_to_bootsel, ON_RP2350) {
+    rom_usb_boot_restarts(1);
+    cpu.r[0] = 0x102;
+    cpu.r[1] = 10;
+    cpu.r[14] = FLASH_BASE + 0x201;
+    int answered = rom_intercept(0x07CA);
+    uint32_t pc = cpu.r[15];
+    watchdog_advance(150u * 9999u, 150);
+    int early = watchdog_reboot_pending;
+    watchdog_advance(150, 150);
+    int due = watchdog_reboot_pending, boot = rom_take_usb_boot();
+    watchdog_reboot_pending = 0;
+    /* The last call counts. */
+    cpu.r[0] = 0x2;
+    cpu.r[1] = 100;
+    rom_intercept(0x07CA);
+    uint32_t back = cpu.r[15], result = cpu.r[0];
+    cpu.r[0] = 0;
+    cpu.r[1] = 100;
+    rom_intercept(0x07CA);
+    int normal = rom_take_usb_boot();
+    rom_usb_boot_restarts(0);
+    ASSERT_EQ(1, answered, "the reboot function");
+    ASSERT_EQ(0xE7FE, mem_read16(pc), "waits where it is");
+    ASSERT_EQ(0, early, "9.999 ms");
+    ASSERT_EQ(1, due, "10 ms");
+    ASSERT_EQ(1, boot, "into the bootloader");
+    ASSERT_EQ(FLASH_BASE + 0x200, back, "without the flag it returns");
+    ASSERT_EQ(0, result, "BOOTROM_OK");
+    ASSERT_EQ(0, normal, "a normal reboot after it: the image in flash");
+    PASS();
+}
+
 /* RP2350 datasheet 5.4.8.24 */
 CHIP_TEST(test_rom_reboot, ON_RP2350) {
     cpu.r[0] = 0x100; /* REBOOT_TYPE_NORMAL, NO_RETURN_ON_SUCCESS */
@@ -15350,6 +15629,7 @@ int main(void) {
     RUN_TEST(test_cyw43_bus_credit);
     RUN_TEST(test_pio_rest_keeps_the_clock_phase);
     RUN_TEST(test_pio_rest_wakes_on_pins_and_flags);
+    RUN_TEST(test_pio_forced_out_of_irq_wait);
     RUN_TEST(test_pio_counting_loops);
     RUN_TEST(test_pio_quiet_time_rp2040);
     RUN_TEST(test_pio_quiet_time_rp2350);
@@ -15582,6 +15862,12 @@ int main(void) {
     RUN_TEST(test_input_buffer_rp2350);
     RUN_TEST(test_driven_pin_reads_back_rp2040);
     RUN_TEST(test_driven_pin_reads_back_rp2350);
+    RUN_TEST(test_overpowered_output_rp2040);
+    RUN_TEST(test_overpowered_output_rp2350);
+    RUN_TEST(test_pin_input_overrides_rp2040);
+    RUN_TEST(test_pin_input_overrides_rp2350);
+    RUN_TEST(test_pin_output_overrides_rp2040);
+    RUN_TEST(test_pin_output_overrides_rp2350);
     RUN_TEST(test_pwm_input_rp2040);
     RUN_TEST(test_pwm_input_rp2350);
     RUN_TEST(test_pwm_divider_and_top);
@@ -15633,6 +15919,7 @@ int main(void) {
     RUN_TEST(test_dormant_until_the_alarm);
     RUN_TEST(test_power_state_of_the_memories);
     RUN_TEST(test_power_down);
+    RUN_TEST(test_power_down_stops_the_adc);
     RUN_TEST(test_power_up_by_the_alarm);
     RUN_TEST(test_power_up_by_a_pin);
     RUN_TEST(test_power_up_by_an_edge);
@@ -15654,6 +15941,12 @@ int main(void) {
     RUN_TEST(test_ssi_back_to_xip);
     RUN_TEST(test_even_address_rp2040);
     RUN_TEST(test_even_address_rp2350);
+    RUN_TEST(test_sensor_needs_its_bias_rp2040);
+    RUN_TEST(test_sensor_needs_its_bias_rp2350);
+    RUN_TEST(test_bootsel_button_rp2040);
+    RUN_TEST(test_bootsel_button_rp2350);
+    RUN_TEST(test_reset_usb_boot);
+    RUN_TEST(test_reboot_to_bootsel);
     RUN_TEST(test_rom_reboot);
     RUN_TEST(test_waiting_loops_rp2040);
     RUN_TEST(test_waiting_loops_rp2350);

@@ -181,10 +181,14 @@ static void busctrl_write(uint32_t offset, uint32_t val) {
  * (all-zero) and MicroPython hangs polling QSPI SD1 STATUS. */
 #define IO_QSPI_BASE_RP2350 0x40030000
 
-/* Store CTRL registers for 6 QSPI GPIOs + interrupt registers */
-static uint32_t io_qspi_ctrl[6];     /* CTRL for SCLK, SS, SD0-SD3 */
+/* Store CTRL registers for the QSPI GPIOs + interrupt registers: SCLK, SS and
+ * SD0-SD3, on the RP2350 after DP and DM of the USB PHY */
+static uint32_t io_qspi_ctrl[8];
+static uint32_t io_qspi_pins(void) { return membus_rp2350_mode ? 8 : 6; }
+/* the CSn of the flash */
+static uint32_t io_qspi_ss(void) { return membus_rp2350_mode ? 3 : 1; }
 static void xip_ssi_run(void);
-static void nor_chip_select(void);      /* the CSn of the flash is pin 1 */
+static void nor_chip_select(void);
 static uint32_t io_qspi_inte;
 static uint32_t io_qspi_intf;
 
@@ -199,16 +203,37 @@ static int io_qspi_match(uint32_t addr) {
     return (base >= qbase && base < qbase + IO_QSPI_BLOCK_SIZE);
 }
 
+/* OUTOVER and OEOVER of a pin: 9:8 and 13:12 on the RP2040, 13:12 and 15:14 on
+ * the RP2350 */
+static uint32_t io_qspi_outover(uint32_t pin) { return io_qspi_ctrl[pin] >> (membus_rp2350_mode ? 12 : 8) & 3u; }
+static uint32_t io_qspi_oeover(uint32_t pin) { return io_qspi_ctrl[pin] >> (membus_rp2350_mode ? 14 : 12) & 3u; }
+
+static int bootsel_pressed;
+void membus_set_bootsel(int pressed) { bootsel_pressed = pressed != 0; }
+
+/* CSn at its pad: the flash interface drives it, high between two accesses. A
+ * pad that drives nothing has its pull-up and, on the Pico, the BOOTSEL button,
+ * 1 kOhm to ground. */
+static uint32_t io_qspi_csn(void) {
+    uint32_t by_xip = (io_qspi_ctrl[io_qspi_ss()] & 31u) == 0;
+    uint32_t out = io_qspi_outover(io_qspi_ss()), oe = io_qspi_oeover(io_qspi_ss());
+    uint32_t drives = oe >= 2 ? oe == 3 : by_xip ^ oe;
+    if (!drives) return !bootsel_pressed;
+    return out >= 2 ? out == 3 : by_xip ^ out;
+}
+
+uint32_t membus_qspi_in(void) { return 0x3Cu | io_qspi_csn() << 1; }
+
 /* IO_QSPI GPIO STATUS from pad control state. OUTTOPAD = driven output
  * level: explicit override wins, else the peripheral/SIO output, which
  * idles high on the flash bus (pulled MISO). OETOPAD likewise from
- * OEOVER (0 unless forced); INFROMPAD reads pulled-high. This is what
+ * OEOVER (0 unless forced); INFROMPAD reads pulled-high, CSn as its pad has
+ * it. This is what
  * lets RP2350 flash/QMI bring-up poll QSPI SD1 STATUS instead of
  * hanging on a hard-zero stub. */
-static uint32_t io_qspi_status(int pin) {
-    uint32_t ctrl = (pin >= 0 && pin < 6) ? io_qspi_ctrl[pin] : 0;
-    uint32_t outover = (ctrl >> 12) & 3u;
-    uint32_t oeover = (ctrl >> 14) & 3u;
+static uint32_t io_qspi_status(uint32_t pin) {
+    uint32_t outover = io_qspi_outover(pin);
+    uint32_t oeover = io_qspi_oeover(pin);
     uint32_t out;
     if (outover == 3) out = 1;
     else if (outover == 2) out = 0;
@@ -220,19 +245,17 @@ static uint32_t io_qspi_status(int pin) {
     uint32_t v = 0;
     if (out) v |= (1u << 9);   /* OUTTOPAD */
     if (oe) v |= (1u << 13);   /* OETOPAD */
-    v |= (1u << 17);           /* INFROMPAD: pulled high */
+    if (pin != io_qspi_ss() || io_qspi_csn()) v |= (1u << 17);  /* INFROMPAD */
     return v;
 }
 
 uint32_t io_qspi_read(uint32_t offset) {
     /* Pin registers: each pin has STATUS at +0, CTRL at +4, 8 bytes apart */
-    if (offset < 0x30) {
+    if (offset < io_qspi_pins() * 8) {
         uint32_t pin = offset / 8;
         uint32_t reg = offset % 8;
-        if (pin < 6) {
-            if (reg == 0) return io_qspi_status((int)pin);
-            if (reg == 4) return io_qspi_ctrl[pin];
-        }
+        if (reg == 0) return io_qspi_status(pin);
+        if (reg == 4) return io_qspi_ctrl[pin];
         return 0;
     }
     switch (offset) {
@@ -245,10 +268,10 @@ uint32_t io_qspi_read(uint32_t offset) {
 }
 
 void io_qspi_write(uint32_t offset, uint32_t val) {
-    if (offset < 0x30) {
+    if (offset < io_qspi_pins() * 8) {
         uint32_t pin = offset / 8;
         uint32_t reg = offset % 8;
-        if (pin < 6 && reg == 4) {
+        if (reg == 4) {
             xip_ssi_run();
             io_qspi_ctrl[pin] = val;
             nor_chip_select();
@@ -419,10 +442,10 @@ static struct {
 
 /* CSn is low during a transfer unless OUTOVER of its pin says otherwise. */
 static bool nor_selected(void) {
-    switch (io_qspi_ctrl[1] >> 8 & 3u) {
+    switch (io_qspi_outover(io_qspi_ss())) {
     case 0: return xip_ssi.busy;
     case 1: return !xip_ssi.busy;
-    default: return (io_qspi_ctrl[1] >> 8 & 3u) == 2u;
+    default: return io_qspi_outover(io_qspi_ss()) == 2u;
     }
 }
 
@@ -601,7 +624,7 @@ static void xip_ssi_setup(uint32_t baudr, uint32_t ctrlr0, uint32_t spi_ctrlr0) 
 /* CSn back to the SSI */
 void xip_ssi_release_chip_select(void) {
     xip_ssi_run();
-    io_qspi_ctrl[1] = 0;
+    io_qspi_ctrl[io_qspi_ss()] = 0;
     nor_chip_select();
 }
 
@@ -1233,10 +1256,9 @@ static uint32_t sio_rp2350_gpio_offset(uint32_t offset) {
 }
 
 /* RP2350 GPIO_HI_IN: GPIO32-47 in bits 0-15, USB DP / DM 24 / 25, QSPI SCLK
- * 26, CSn 27, SD0-3 28-31. CSn and the data lines rest high, so the BOOTSEL
- * button reads released. */
+ * 26, CSn 27, SD0-3 28-31. */
 static uint32_t sio_rp2350_gpio_hi_in(void) {
-    return 0xF8000000u | gpio_hi_in();
+    return membus_qspi_in() << 26 | gpio_hi_in();
 }
 
 static void sio_write32(uint32_t offset, uint32_t val) {
@@ -1318,9 +1340,7 @@ static uint32_t sio_read32(uint32_t offset) {
         (offset >= 0x30 && offset <= 0x4C)) {
         /* 0x04-0x2C = GPIO bank 0, 0x30-0x4C = GPIO_HI (QSPI) */
         if (offset == SIO_GPIO_HI_IN_OFFSET) {
-            /* QSPI GPIO input: 6 pins (SCLK=0, SS=1, SD0-3=2-5) */
-            /* Default: CS(SS) high, data lines high (pulled up) */
-            return 0x3E;
+            return membus_qspi_in();
         }
         return gpio_read32(SIO_BASE + offset);
     }

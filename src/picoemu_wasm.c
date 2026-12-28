@@ -67,8 +67,9 @@ static int host_buses = 0, servicing_bus = 0;
 static unsigned host_next_core = 0;
 static uint32_t host_retired_offset[2];
 /* What restarted the chip from inside: 1 the watchdog, 2 POWMAN after a
- * power-down, whose pads keep what they had (picoemu_restart) */
-enum { RESTART_WATCHDOG = 1, RESTART_POWER_UP = 2 };
+ * power-down, whose pads keep what they had (picoemu_restart), 3 the watchdog
+ * for a program that asked for the USB bootloader, which the host has to play */
+enum { RESTART_WATCHDOG = 1, RESTART_POWER_UP = 2, RESTART_USB_BOOT = 3 };
 static int host_watchdog_reset = 0;
 int picoemu_bridge_take_watchdog_reset(void) {
     int reset = host_watchdog_reset;
@@ -196,6 +197,7 @@ void picoemu_bridge_deferred_buses(int enabled) {
     dma_set_paced(host_buses);
     adc_set_timed(host_buses);
     power_set_followed(host_buses && current_arch != ARCH_RV32);
+    rom_usb_boot_restarts(host_buses && current_arch != ARCH_RV32);
     host_bus_count = host_bus_drops = 0;
     host_pad_out = host_pad_oe = 0;
     host_next_core = 0;
@@ -414,6 +416,7 @@ int __attribute__((used)) putchar(int c) {
 int picoemu_init(int arch) {
     global_cycle_count = 0;
     picoemu_bridge_deferred_buses(0);
+    membus_set_bootsel(0);
     picoemu_gpio_event_clear();
     picoemu_host_i2c_counts[0] = picoemu_host_i2c_counts[1] = 0;
     current_arch = arch;
@@ -549,6 +552,7 @@ void picoemu_bridge_reset(int cold) {
      * The RP2350 ARM boot ROM does the same (same 0, 0, 1, VTOR, SP, PC). */
     if (current_arch != ARCH_RV32)
         sio_set_core1_reset(0);
+    rom_take_usb_boot();
     host_next_core = 0;
     host_pwm_dirty = 1;
 }
@@ -716,6 +720,9 @@ void picoemu_set_gpio_input(int pin, int val) {
     if (pin >= 0 && pin < 30) gpio_set_input_pin((uint8_t)pin, val ? 1u : 0u);
 }
 
+/* The BOOTSEL button of the board, for a program that reads it */
+void picoemu_set_bootsel(int pressed) { membus_set_bootsel(pressed); }
+
 uint32_t picoemu_mem_read32(uint32_t addr) {
     if (current_arch == ARCH_RV32)
         return rv_mem_read32(&rv_bus, addr);
@@ -755,6 +762,7 @@ void picoemu_mem_write32(uint32_t addr, uint32_t val) {
 static void picoemu_restart(int cause) {
     power_settle(); /* before the memories that were off are on again */
     watchdog_reboot_pending = 0;
+    int usb_boot = rom_take_usb_boot();
     uint32_t scratch[WATCHDOG_NUM_SCRATCH];
     memcpy(scratch, clocks_state.wdog_scratch, sizeof(scratch));
     uint32_t reason = clocks_state.wdog_reason;
@@ -786,7 +794,7 @@ static void picoemu_restart(int cause) {
         host_bus_count = 0;
         host_next_core = 0;
         host_pwm_dirty = 1;
-        host_watchdog_reset = cause;
+        host_watchdog_reset = usb_boot && cause == RESTART_WATCHDOG ? RESTART_USB_BOOT : cause;
         uart_rx_head = uart_rx_tail = 0;
         host_pads_reset = cause == RESTART_WATCHDOG;
         picoemu_bridge_gpio_changed(0, 0, 0, 0);

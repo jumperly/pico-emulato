@@ -86,8 +86,21 @@ static void rom_place_usb_boot(void) {
     rom_write16(ROM_RESET_USB_BOOT, 0xE7FE);  /* b . */
 }
 
+static int usb_boot_restarts, usb_boot_asked;
+
+void rom_usb_boot_restarts(int on) {
+    usb_boot_restarts = on;
+    usb_boot_asked = 0;
+}
+
+int rom_take_usb_boot(void) {
+    int asked = usb_boot_asked;
+    usb_boot_asked = 0;
+    return asked;
+}
+
 /* The chip restarts into the USB bootloader, which waits for a new program:
- * the running one ends here. */
+ * without a host that follows it the running one ends here. */
 static void rom_enter_usb_boot(void) {
     semihost_exit_requested = 1;
     semihost_exit_code = 0;
@@ -512,9 +525,11 @@ int rom_intercept(uint32_t pc) {
      * (datasheet 5.4.8.24, picoboot_constants.h). */
     if (membus_rp2350_mode && (pc == 0x07CA || pc == 0x0752)) {
         uint32_t type = cpu.r[0] & 0xFu;
-        if (type == 0u || type == 4u) {  /* the image in flash, after an update or not */
+        int bootsel = type == 2u && usb_boot_restarts;
+        if (type == 0u || type == 4u || bootsel) {  /* 0, 4: the image in flash, after an update or not */
             uint32_t ms = cpu.r[1] < 16777u ? cpu.r[1] : 16777u;
             int no_return = (cpu.r[0] & 0x100u) != 0;
+            usb_boot_asked = bootsel;
             watchdog_reboot_in(ms * 1000u);
             cpu.r[0] = 0;
             cpu.r[15] = no_return ? 0x07CEu : cpu.r[14] & ~1u;
@@ -527,7 +542,10 @@ int rom_intercept(uint32_t pc) {
     }
 
     if (!membus_rp2350_mode && pc == ROM_RESET_USB_BOOT) {
-        rom_enter_usb_boot();
+        if (usb_boot_restarts) {
+            usb_boot_asked = 1;
+            watchdog_reboot_in(0);
+        } else rom_enter_usb_boot();
         return 1;
     }
 

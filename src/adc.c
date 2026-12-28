@@ -88,10 +88,26 @@ void adc_init(void) {
     adc_reset();
 }
 
+/* The board feeds the converter through a resistor: the host has to know at once
+ * what the program switches on and how often it samples. */
+static void adc_tell_host(uint32_t cs, uint32_t div) {
+#ifdef __EMSCRIPTEN__
+    extern void picoemu_bridge_pwm_changed(void);
+    if (((cs ^ adc_state.cs) & (ADC_CS_EN | ADC_CS_TS_EN | ADC_CS_START_MANY)) ||
+        ((adc_state.cs & ADC_CS_START_MANY) && div != adc_state.div))
+        picoemu_bridge_pwm_changed();
+#else
+    (void)cs;
+    (void)div;
+#endif
+}
+
 /* Reset ADC to power-on defaults */
 void adc_reset(void) {
+    uint32_t cs = adc_state.cs, div = adc_state.div;
     memset(&adc_state, 0, sizeof(adc_state_t));
     adc_cancel();
+    adc_tell_host(cs, div);
 
     /* Default channel values: 0 for GPIO channels */
     for (int i = 0; i < ADC_NUM_CHANNELS; i++) {
@@ -193,6 +209,8 @@ void adc_do_conversion(void) {
     if (ainsel < (timed ? ADC_NUM_CHANNELS_RP2040 : ADC_NUM_CHANNELS)) {
         result = adc_state.channel_values[ainsel] & 0x0FFF;
     }
+    /* TS_EN feeds the diode of the temperature sensor: without it no voltage. */
+    if (timed && ainsel == ADC_TEMP_CHANNEL && !(adc_state.cs & ADC_CS_TS_EN)) result = 0;
     adc_state.result = result;
 
     /* Push to FIFO if enabled */
@@ -301,6 +319,7 @@ void adc_write32(uint32_t addr, uint32_t val) {
     uint32_t offset_full = addr - (addr & ~0x3FFF);
     uint32_t alias = (offset_full >> 12) & 0x3;
     uint32_t offset = addr & 0xFFF;
+    uint32_t cs = adc_state.cs, div = adc_state.div;
 
     switch (offset) {
         case 0x00: { /* CS */
@@ -386,5 +405,6 @@ void adc_write32(uint32_t addr, uint32_t val) {
         default:
             break;
     }
+    adc_tell_host(cs, div);
     adc_refresh_irq();
 }

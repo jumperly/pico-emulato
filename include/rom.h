@@ -108,4 +108,9 @@ int rom_intercept(uint32_t pc);
 /* Patch ROM for RP2350 ARM/M33 mode (call after rom_init in M33 path) */
 void rom_patch_rp2350_arm(void);
 
+/* A program asks for the USB bootloader (reset_usb_boot, reboot): on, the chip
+ * restarts by its watchdog and the host learns why; off, the emulation ends. */
+void rom_usb_boot_restarts(int on);
+int rom_take_usb_boot(void);
+
 #endif /* ROM_H */

@@ -1,5 +1,6 @@
 #include <string.h>
 #include "power.h"
+#include "adc.h"
 #include "clocks.h"
 #include "devtools.h"
 #include "dma.h"
@@ -235,7 +236,10 @@ void power_enter(int state) {
     if (!followed || state == power_state) return;
     power_settle();
     power_state = state;
-    if (state == POWER_OFF) rp2350_power_down(always_on());
+    if (state == POWER_OFF) {
+        rp2350_power_down(always_on());
+        adc_reset(); /* its registers are in the switched core: the board feeds it no longer */
+    }
     power_update();
 }
 

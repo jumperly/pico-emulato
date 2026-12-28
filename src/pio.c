@@ -213,7 +213,7 @@ static uint32_t read_pins(uint8_t base, uint8_t count) {
     uint32_t val = 0;
     for (int i = 0; i < count && i < 32; i++) {
         uint8_t pin = (uint8_t)((base + i) % npins);
-        if (gpio_get_pin(pin))
+        if (gpio_input_level(pin))
             val |= (1u << i);
     }
     return val;
@@ -320,7 +320,7 @@ static void sm_operate(int pio_num, int sm_num, pio_sm_t *s, uint16_t instr) {
         case 6: {
             /* PIN: jump on input pin */
             uint8_t jmp_pin = (s->execctrl >> 24) & 0x1F;
-            take = gpio_get_pin(jmp_pin) ? 1 : 0;
+            take = gpio_input_level(jmp_pin) ? 1 : 0;
             break;
         }
         case 7: take = (s->osr_count < sm_pull_thresh(s)); break; /* !OSRE (OSR not empty) */
@@ -346,7 +346,7 @@ static void sm_operate(int pio_num, int sm_num, pio_sm_t *s, uint16_t instr) {
         switch (source) {
         case 0: /* GPIO (absolute pin number) */
         case 1: /* PIN (relative to IN_BASE) */
-            condition_met = (gpio_get_pin(sm_wait_pin(s, arg)) == polarity);
+            condition_met = (gpio_input_level(sm_wait_pin(s, arg)) == polarity);
             break;
         case 2: /* IRQ flag */
             index = (index & 0x10) ? ((index & 4) | ((index + sm_num) & 3)) : (index & 7);
@@ -801,7 +801,7 @@ static int sm_is_waiting(int b, int sm) {
     if (!s->stalled || s->settled != pio_epoch) return 0;
     uint16_t instr = pio_state[b].instr_mem[s->pc] & 0xFFFF;
     if ((instr >> 13) == PIO_OP_WAIT && !(instr & 0x40))
-        return gpio_get_pin(sm_wait_pin(s, instr & 0xFF)) != ((instr >> 7) & 1);
+        return gpio_input_level(sm_wait_pin(s, instr & 0xFF)) != ((instr >> 7) & 1);
     return 1;
 }
 
@@ -837,7 +837,7 @@ static int pio_gspi_is_parked(int pio_num, int sm) {
         return 1;
     case PIO_OP_WAIT:
         return ((instr >> 5) & 3) == 1 &&
-               gpio_get_pin((uint8_t)((sm_in_base(s) + (instr & 0x1F)) % 30)) != ((instr >> 7) & 1);
+               gpio_input_level((uint8_t)((sm_in_base(s) + (instr & 0x1F)) % 30)) != ((instr >> 7) & 1);
     default:
         return 0;
     }
@@ -1366,6 +1366,7 @@ void pio_write32(int pio_num, uint32_t offset, uint32_t val) {
                     break;
                 }
             }
+            s->irq_waiting = 0;  /* a wait it is taken out of has ended */
             s->exec_pending = 1;
             break;
         case 0x14:

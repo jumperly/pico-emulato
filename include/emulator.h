@@ -507,6 +507,8 @@ void xip_ssi_serial_mode(void);
 void xip_ssi_command_xip(void);
 void xip_ssi_release_chip_select(void);
 int xip_stream_dreq(void);                        /* the stream FIFO holds a word */
+void membus_set_bootsel(int pressed);             /* the button at CSn of the flash */
+uint32_t membus_qspi_in(void);                    /* its pads: SCLK bit 0, CSn 1, SD0-3 2-5 */
 
 /* ========================================================================
  * Firmware Loading
